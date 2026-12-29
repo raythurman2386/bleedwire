@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// MCP stdio server/protocol tests (`server.blood`): negotiation, errors, framing, line bounds.
+namespace bleedwire
+
+test "mcp initialize negotiates protocol version and declares tools capability" {
+    let idx: Index = mcp_test_index()
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+    let resp: str = handle_request(idx, req) ?? ""
+    let v: std.json.Value = std.json.decode<std.json.Value>(resp)?
+    assert v.get("jsonrpc")? == std.json.Value.Str { value: "2.0" }
+    assert v.get("id")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-06-18" }
+    assert v.get("result")?.get("capabilities")?.get("tools")? == std.json.decode<std.json.Value>("{}")?
+    assert v.get("result")?.get("serverInfo")?.get("name")? == std.json.Value.Str { value: "bleedwire" }
+    assert v.get("result")?.get("serverInfo")?.get("version")? == std.json.Value.Str { value: "0.1.0" }
+
+    let req_default: str = "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"initialize\"}"
+    let resp_default: str = handle_request(idx, req_default) ?? ""
+    let vd: std.json.Value = std.json.decode<std.json.Value>(resp_default)?
+    assert vd.get("id")? == std.json.Value.Str { value: "abc" }
+    assert vd.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+
+    let req_bad: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":42}}"
+    let resp_bad: str = handle_request(idx, req_bad) ?? ""
+    let vb: std.json.Value = std.json.decode<std.json.Value>(resp_bad)?
+    assert vb.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+}
+
+test "mcp ping, shutdown, exit and notifications" {
+    let idx: Index = mcp_test_index()
+    let ping: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+    let presp: str = handle_request(idx, ping) ?? ""
+    let pv: std.json.Value = std.json.decode<std.json.Value>(presp)?
+    assert pv.get("id")? == std.json.decode<std.json.Value>("7")?
+    assert pv.get("result")? == std.json.decode<std.json.Value>("{}")?
+
+    let ping_str: str = "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"ping\"}"
+    let psresp: str = handle_request(idx, ping_str) ?? ""
+    let psv: std.json.Value = std.json.decode<std.json.Value>(psresp)?
+    assert psv.get("id")? == std.json.Value.Str { value: "x" }
+
+    let shutdown: str = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}"
+    let sresp: str = handle_request(idx, shutdown) ?? ""
+    let sv: std.json.Value = std.json.decode<std.json.Value>(sresp)?
+    assert sv.get("result")? == std.json.decode<std.json.Value>("{}")?
+
+    assert handle_request(idx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+    assert handle_request(idx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}") is .None
+    assert handle_request(idx, "{\"jsonrpc\":\"2.0\",\"method\":\"something/else\"}") is .None
+    assert handle_request(idx, "") is .None
+    assert handle_request(idx, "   \t  ") is .None
+    assert handle_request(idx, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") is .None
+
+    let exit_req: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"exit\"}"
+    let eresp: str = handle_request(idx, exit_req) ?? ""
+    let ev: std.json.Value = std.json.decode<std.json.Value>(eresp)?
+    assert ev.get("result")? == std.json.decode<std.json.Value>("{}")?
+}
+
+test "mcp protocol errors and JSON escaping of quotes and newlines" {
+    let idx: Index = mcp_test_index()
+
+    let malformed: str = handle_request(idx, "{\"jsonrpc\":") ?? ""
+    let mv: std.json.Value = std.json.decode<std.json.Value>(malformed)?
+    assert mv.get("id")? == std.json.Value.Null
+    assert mv.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32700")?
+
+    let non_object: str = handle_request(idx, "[1,2]") ?? ""
+    let nv: std.json.Value = std.json.decode<std.json.Value>(non_object)?
+    assert nv.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32600")?
+
+    let bad_version: str = handle_request(idx, "{\"jsonrpc\":\"1.0\",\"id\":3,\"method\":\"ping\"}") ?? ""
+    let bv: std.json.Value = std.json.decode<std.json.Value>(bad_version)?
+    assert bv.get("id")? == std.json.decode<std.json.Value>("3")?
+    assert bv.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32600")?
+
+    let bad_method: str = handle_request(idx, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":7}") ?? ""
+    let bm: std.json.Value = std.json.decode<std.json.Value>(bad_method)?
+    assert bm.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32600")?
+
+    let null_id: str = handle_request(idx, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") ?? ""
+    let ni: std.json.Value = std.json.decode<std.json.Value>(null_id)?
+    assert ni.get("id")? == std.json.Value.Null
+    assert ni.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32600")?
+
+    let unknown: str = handle_request(idx, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"nope\"}") ?? ""
+    let uv: std.json.Value = std.json.decode<std.json.Value>(unknown)?
+    assert uv.get("id")? == std.json.decode<std.json.Value>("5")?
+    assert uv.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32601")?
+    assert uv.get("error")?.get("message")? == std.json.Value.Str { value: "method not found" }
+
+    // A name that contains a quote and a newline must still produce valid JSON and escape both.
+    let esc_resp: str = mcp_test_call(idx, "bleedwire_defs", "{\"name\":\"a\\\"b\\nc\"}")
+    assert mcp_test_is_error(esc_resp)?
+    assert esc_resp.contains("\\\"")
+    assert esc_resp.contains("\\n")
+    let esc_text: str = mcp_test_content_text(esc_resp)?
+    assert esc_text == "no definition matches 'a\"b\nc'"
+
+    // Grep pattern containing quotes round-trips through valid JSON.
+    let grep_resp: str = mcp_test_call(idx, "bleedwire_grep", "{\"text\":\"\\\"hi\\\"\"}")
+    assert !mcp_test_is_error(grep_resp)?
+    let grep_text: str = mcp_test_content_text(grep_resp)?
+    assert grep_text.contains("<grep pattern='&quot;hi&quot;'") == false
+    assert grep_text.contains("\"hi\"")
+    let _: std.json.Value = std.json.decode<std.json.Value>(grep_resp)?
+}
+
+test "mcp serve answers pipelined lines, flushes final line, and stops on exit" {
+    let idx: Index = mcp_test_index()
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n{bad\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}\n")
+        let rc: u8 = serve(idx)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        let trimmed: str = out.trim_end().clone()
+        let lines: Vec<str> = trimmed.split("\n")
+        assert lines.len() == 3u64
+        for i in 0..lines.len() {
+            let _: std.json.Value = std.json.decode<std.json.Value>(lines[i])?
+        }
+        let v0: std.json.Value = std.json.decode<std.json.Value>(lines[0])?
+        assert v0.get("id")? == std.json.decode<std.json.Value>("1")?
+        let v1: std.json.Value = std.json.decode<std.json.Value>(lines[1])?
+        assert v1.get("id")? == std.json.Value.Null
+        assert v1.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32700")?
+        let v2: std.json.Value = std.json.decode<std.json.Value>(lines[2])?
+        assert v2.get("result")?.get("tools")?.len() >= 10u64
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+    provide { std.sys.Stdio.Capture } {
+        // Final line without a trailing newline is flushed at EOF.
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")
+        let rc: u8 = serve(idx)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let v: std.json.Value = std.json.decode<std.json.Value>(out.trim_end().clone())?
+        assert v.get("id")? == std.json.decode<std.json.Value>("9")?
+    }
+}
+
+test "mcp serve bounds line size, strips CRLF, and rejects invalid UTF-8" {
+    let idx: Index = mcp_test_index()
+    provide { std.sys.Stdio.Capture } {
+        let big: str = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\",\"params\":{\"pad\":\""
+        for _ in 0..80 { big.push("x") }
+        big.push("\"}}\n")
+        let input: str = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        input.push(big)
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n")
+        std.sys.Stdio.Capture.feed_text(input)
+        let rc: u8 = serve_with_max_line(idx, 64u64)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let trimmed: str = out.trim_end().clone()
+        let lines: Vec<str> = trimmed.split("\n")
+        assert lines.len() == 3u64
+        let v0: std.json.Value = std.json.decode<std.json.Value>(lines[0])?
+        assert v0.get("id")? == std.json.decode<std.json.Value>("1")?
+        let v1: std.json.Value = std.json.decode<std.json.Value>(lines[1])?
+        assert v1.get("id")? == std.json.Value.Null
+        assert v1.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32600")?
+        let msg: std.json.Value = v1.get("error")?.get("message")?
+        let msg_s: str = match msg {
+            std.json.Value.Str { value } => value.clone(),
+            _ => "",
+        }
+        assert msg_s.contains("exceeds 64")
+        let v2: std.json.Value = std.json.decode<std.json.Value>(lines[2])?
+        assert v2.get("id")? == std.json.decode<std.json.Value>("2")?
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([123u8, 255u8, 10u8])
+        let rc: u8 = serve(idx)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let v: std.json.Value = std.json.decode<std.json.Value>(out.trim_end().clone())?
+        assert v.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32700")?
+    }
+}

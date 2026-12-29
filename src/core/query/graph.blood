@@ -1,0 +1,490 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure query graph answers: shortest call path and connecting subgraph (XML/JSON).
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 3. path
+
+priv fn q_split_path_spec(spec: str) -> (str, str) {
+    let s: str = spec.trim().clone()
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        if s.byte(i) == '-' && s.byte(i + 1u64) == '>' {
+            return (s[0u64..i].trim().clone(), s[i + 2u64..s.len()].trim().clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s.len() {
+        if s.byte(j) == ',' {
+            return (s[0u64..j].trim().clone(), s[j + 1u64..s.len()].trim().clone())
+        }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < s.len() {
+        let b: u8 = s.byte(k)
+        if b == ' ' || b == '\t' {
+            return (s[0u64..k].trim().clone(), s[k + 1u64..s.len()].trim().clone())
+        }
+        k += 1u64
+    }
+    (s.clone(), "".clone())
+}
+
+priv fn q_resolve_first(idx: Index, name: str) -> (Option<u64>, u64) {
+    if name.len() == 0u64 { return (Option<u64>.None, 0u64) }
+    let ids: Vec<u64> = find_defs(idx, name)
+    if ids.len() == 0u64 { return (Option<u64>.None, 0u64) }
+    (Option<u64>.Some(ids[0]), ids.len())
+}
+
+priv fn q_edge_line(idx: Index, from: u64, to: u64) -> u64 {
+    let best: u64 = 0u64
+    for s in idx.sites {
+        if s.from == from && s.to == to {
+            if best == 0u64 || s.line < best { best = s.line }
+        }
+    }
+    best
+}
+
+/// Shortest directed call path for `SRC->DST`, `SRC DST` or `SRC,DST`, as XML.
+pub fn path_xml(idx: Index, spec: str) -> str {
+    let (src_name, dst_name) = q_split_path_spec(spec)
+    let (src_opt, src_matches) = q_resolve_first(idx, src_name)
+    let (dst_opt, dst_matches) = q_resolve_first(idx, dst_name)
+    let mut_found: bool = false
+    let mut_truncated: bool = false
+    let mut_popped: u64 = 0u64
+    let mut_nodes_xml: str = ""
+    let mut_hops: u64 = 0u64
+    let mut_node_count: u64 = 0u64
+    match (src_opt, dst_opt) {
+        (Option.Some(src_id), Option.Some(dst_id)) => {
+            let n: u64 = idx.defs.len()
+            let parent: Vec<u64> = Vec.filled(n, u64.MAX)
+            let seen: Vec<bool> = Vec.filled(n, false)
+            let queue: Vec<u64> = Vec.new()
+            seen[src_id] = true
+            parent[src_id] = src_id
+            queue.push(src_id)
+            let mut_head: u64 = 0u64
+            let budget: u64 = 200000u64
+            if src_id == dst_id {
+                mut_found = true
+            } else {
+                while mut_head < queue.len() && !mut_found {
+                    if mut_popped >= budget {
+                        mut_truncated = true
+                        break
+                    }
+                    let u: u64 = queue[mut_head]
+                    mut_head += 1u64
+                    mut_popped += 1u64
+                    for v in idx.out_adj[u] {
+                        if !seen[v] {
+                            seen[v] = true
+                            parent[v] = u
+                            queue.push(v)
+                            if v == dst_id {
+                                mut_found = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if mut_found {
+                let rev: Vec<u64> = Vec.new()
+                let cur: u64 = dst_id
+                rev.push(cur)
+                let mut_walk: u64 = dst_id
+                while mut_walk != src_id {
+                    let p: u64 = parent[mut_walk]
+                    if p == u64.MAX { break }
+                    rev.push(p)
+                    mut_walk = p
+                }
+                let path_len: u64 = rev.len()
+                mut_nodes_xml = ""
+                let mut_d: u64 = 0u64
+                while mut_d < path_len {
+                    let id: u64 = rev[path_len - 1u64 - mut_d]
+                    let d: Def = idx.defs[id]
+                    let via: u64 = if mut_d == 0u64 { 0u64 } else {
+                        q_edge_line(idx, rev[path_len - mut_d], id)
+                    }
+                    mut_nodes_xml.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}' depth='${mut_d}' step='${mut_d}' via_line='${via}'/>\n")
+                    mut_d += 1u64
+                }
+                mut_hops = if path_len > 0u64 { path_len - 1u64 } else { 0u64 }
+                mut_node_count = path_len
+            }
+        }
+        _ => {}
+    }
+    let found_attr: str = if mut_found { "1" } else { "0" }
+    let trunc_attr: str = if mut_truncated { "1" } else { "0" }
+    let out: str = ""
+    out.push("<path spec='${xml_escape(spec)}' src='${xml_escape(src_name)}' dst='${xml_escape(dst_name)}' src_matches='${src_matches}' dst_matches='${dst_matches}' found='${found_attr}' hops='${mut_hops}' nodes='${mut_node_count}' popped='${mut_popped}' truncated='${trunc_attr}' counts_floor='1'>\n")
+    out.push(mut_nodes_xml)
+    out.push("</path>\n")
+    out
+}
+
+/// Shortest directed call path for `SRC->DST`, `SRC DST` or `SRC,DST`, as JSON.
+pub fn path_json(idx: Index, spec: str) -> str {
+    let (src_name, dst_name) = q_split_path_spec(spec)
+    let (src_opt, src_matches) = q_resolve_first(idx, src_name)
+    let (dst_opt, dst_matches) = q_resolve_first(idx, dst_name)
+    let mut_found: bool = false
+    let mut_truncated: bool = false
+    let mut_popped: u64 = 0u64
+    let mut_hops: u64 = 0u64
+    let mut_node_count: u64 = 0u64
+    let mut_nodes_json: str = ""
+    match (src_opt, dst_opt) {
+        (Option.Some(src_id), Option.Some(dst_id)) => {
+            let n: u64 = idx.defs.len()
+            let parent: Vec<u64> = Vec.filled(n, u64.MAX)
+            let seen: Vec<bool> = Vec.filled(n, false)
+            let queue: Vec<u64> = Vec.new()
+            seen[src_id] = true
+            parent[src_id] = src_id
+            queue.push(src_id)
+            let mut_head: u64 = 0u64
+            let budget: u64 = 200000u64
+            if src_id == dst_id {
+                mut_found = true
+            } else {
+                while mut_head < queue.len() && !mut_found {
+                    if mut_popped >= budget {
+                        mut_truncated = true
+                        break
+                    }
+                    let u: u64 = queue[mut_head]
+                    mut_head += 1u64
+                    mut_popped += 1u64
+                    for v in idx.out_adj[u] {
+                        if !seen[v] {
+                            seen[v] = true
+                            parent[v] = u
+                            queue.push(v)
+                            if v == dst_id {
+                                mut_found = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if mut_found {
+                let rev: Vec<u64> = Vec.new()
+                rev.push(dst_id)
+                let mut_walk: u64 = dst_id
+                while mut_walk != src_id {
+                    let p: u64 = parent[mut_walk]
+                    if p == u64.MAX { break }
+                    rev.push(p)
+                    mut_walk = p
+                }
+                let path_len: u64 = rev.len()
+                mut_nodes_json = ""
+                let mut_d: u64 = 0u64
+                while mut_d < path_len {
+                    if mut_d > 0u64 { mut_nodes_json.push(",") }
+                    let id: u64 = rev[path_len - 1u64 - mut_d]
+                    let d: Def = idx.defs[id]
+                    let via: u64 = if mut_d == 0u64 { 0u64 } else {
+                        q_edge_line(idx, rev[path_len - mut_d], id)
+                    }
+                    mut_nodes_json.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"depth\":${mut_d},\"step\":${mut_d},\"via_line\":${via}}")
+                    mut_d += 1u64
+                }
+                mut_hops = if path_len > 0u64 { path_len - 1u64 } else { 0u64 }
+                mut_node_count = path_len
+            }
+        }
+        _ => {}
+    }
+    let found_attr: str = if mut_found { "1" } else { "0" }
+    let trunc_attr: str = if mut_truncated { "1" } else { "0" }
+    let out: str = "{\"spec\":${json_escape(spec)},\"src\":${json_escape(src_name)},\"dst\":${json_escape(dst_name)},\"src_matches\":${src_matches},\"dst_matches\":${dst_matches},\"found\":${found_attr},\"hops\":${mut_hops},\"nodes\":${mut_node_count},\"popped\":${mut_popped},\"truncated\":${trunc_attr},\"counts_floor\":1,\"rows\":["
+    out.push(mut_nodes_json)
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. connect
+
+@derive(Copy)
+priv struct QEdge {
+    a: u64,
+    b: u64,
+}
+
+priv fn q_has_edge(edges: Vec<QEdge>, a: u64, b: u64) -> bool {
+    let lo: u64 = if a < b { a } else { b }
+    let hi: u64 = if a < b { b } else { a }
+    for e in edges {
+        if e.a == lo && e.b == hi { return true }
+    }
+    false
+}
+
+priv fn q_add_edge(mut edges: Vec<QEdge>, a: u64, b: u64) {
+    let lo: u64 = if a < b { a } else { b }
+    let hi: u64 = if a < b { b } else { a }
+    if lo == hi || q_has_edge(edges, lo, hi) { return }
+    edges.push(QEdge { a: lo, b: hi })
+}
+
+priv fn q_def_before(idx: Index, a: u64, b: u64) -> bool {
+    let da: Def = idx.defs[a]
+    let db: Def = idx.defs[b]
+    if da.path != db.path { return std.Ord.cmp(da.path, db.path) is Ordering.Less }
+    if da.line != db.line { return da.line < db.line }
+    if da.name != db.name { return std.Ord.cmp(da.name, db.name) is Ordering.Less }
+    a < b
+}
+
+priv fn q_edge_before(idx: Index, x: QEdge, y: QEdge) -> bool {
+    let xa: u64 = if q_def_before(idx, x.a, x.b) { x.a } else { x.b }
+    let xb: u64 = if q_def_before(idx, x.a, x.b) { x.b } else { x.a }
+    let ya: u64 = if q_def_before(idx, y.a, y.b) { y.a } else { y.b }
+    let yb: u64 = if q_def_before(idx, y.a, y.b) { y.b } else { y.a }
+    if xa != ya { return q_def_before(idx, xa, ya) }
+    if xb != yb { return q_def_before(idx, xb, yb) }
+    false
+}
+
+priv fn q_sort_edges(idx: Index, edges: Vec<QEdge>) -> Vec<QEdge> {
+    let out: Vec<QEdge> = edges.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let cur: QEdge = out[i]
+        let j: u64 = i
+        while j > 0u64 && q_edge_before(idx, cur, out[j - 1u64]) {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+priv struct QConnectResult {
+    term_names: Vec<str>,
+    term_ids: Vec<u64>,
+    term_matches: Vec<u64>,
+    found: bool,
+    reason: str,
+    truncated: bool,
+    nodes: Vec<u64>,
+    edges: Vec<QEdge>,
+}
+
+priv fn q_parse_commas(spec: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts: Vec<str> = spec.split(",")
+    for p in parts {
+        let t: str = p.trim().clone()
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
+}
+
+priv fn q_connect_compute(idx: Index, spec: str) -> QConnectResult {
+    let names: Vec<str> = q_parse_commas(spec)
+    let term_names: Vec<str> = Vec.new()
+    let term_ids: Vec<u64> = Vec.new()
+    let term_matches: Vec<u64> = Vec.new()
+    let mut_missing: bool = false
+    for nm in names {
+        let (id_opt, matches) = q_resolve_first(idx, nm)
+        term_names.push(nm.clone())
+        term_matches.push(matches)
+        match id_opt {
+            Option.Some(id) => term_ids.push(id),
+            Option.None => { term_ids.push(u64.MAX); mut_missing = true }
+        }
+    }
+    let nodes: Vec<u64> = Vec.new()
+    let edges: Vec<QEdge> = Vec.new()
+    let mut_truncated: bool = false
+    let mut_found: bool = false
+    let mut_reason: str = "ok"
+    if term_names.len() < 2u64 {
+        mut_reason = "need_two_terminals"
+    } else if mut_missing {
+        mut_reason = "missing"
+    } else {
+        let n: u64 = idx.defs.len()
+        let tree: Vec<bool> = Vec.filled(n, false)
+        let budget: u64 = 200000u64
+        let popped: u64 = 0u64
+        let first: u64 = term_ids[0]
+        tree[first] = true
+        nodes.push(first)
+        let mut_ok: bool = true
+        let mut_ti: u64 = 1u64
+        while mut_ti < term_ids.len() && mut_ok && !mut_truncated {
+            let target: u64 = term_ids[mut_ti]
+            if tree[target] {
+                mut_ti += 1u64
+                continue
+            }
+            let parent: Vec<u64> = Vec.filled(n, u64.MAX)
+            let queue: Vec<u64> = Vec.new()
+            for u in nodes {
+                if parent[u] == u64.MAX {
+                    parent[u] = u
+                    queue.push(u)
+                }
+            }
+            let mut_head: u64 = 0u64
+            let mut_reached: bool = false
+            while mut_head < queue.len() && !mut_reached {
+                if popped >= budget {
+                    mut_truncated = true
+                    break
+                }
+                let u: u64 = queue[mut_head]
+                mut_head += 1u64
+                popped += 1u64
+                for v in idx.out_adj[u] {
+                    if parent[v] == u64.MAX {
+                        parent[v] = u
+                        if v == target { mut_reached = true; break }
+                        queue.push(v)
+                    }
+                }
+                if mut_reached { break }
+                for v in idx.in_adj[u] {
+                    if parent[v] == u64.MAX {
+                        parent[v] = u
+                        if v == target { mut_reached = true; break }
+                        queue.push(v)
+                    }
+                }
+            }
+            if mut_truncated { break }
+            if !mut_reached {
+                mut_ok = false
+                mut_reason = "disconnected"
+                break
+            }
+            let mut_cur: u64 = target
+            while parent[mut_cur] != mut_cur {
+                let p: u64 = parent[mut_cur]
+                if !tree[mut_cur] {
+                    tree[mut_cur] = true
+                    nodes.push(mut_cur)
+                }
+                q_add_edge(mut edges, mut_cur, p)
+                mut_cur = p
+            }
+            if !tree[mut_cur] {
+                tree[mut_cur] = true
+                nodes.push(mut_cur)
+            }
+            mut_ti += 1u64
+        }
+        if mut_truncated {
+            mut_found = false
+            mut_reason = "truncated"
+        } else if mut_ok {
+            mut_found = true
+        }
+    }
+    QConnectResult {
+        term_names,
+        term_ids,
+        term_matches,
+        found: mut_found,
+        reason: mut_reason,
+        truncated: mut_truncated,
+        nodes,
+        edges,
+    }
+}
+
+/// Connecting subgraph joining comma-separated terminals over the undirected call graph, as XML.
+pub fn connect_xml(idx: Index, spec: str) -> str {
+    let res: QConnectResult = q_connect_compute(idx, spec)
+    let mut_resolved: u64 = 0u64
+    for m in res.term_matches { if m > 0u64 { mut_resolved += 1u64 } }
+    let ordered_nodes: Vec<u64> = source_order(idx, res.nodes.clone())
+    let sorted_edges: Vec<QEdge> = q_sort_edges(idx, res.edges.clone())
+    let found_attr: str = if res.found { "1" } else { "0" }
+    let trunc_attr: str = if res.truncated { "1" } else { "0" }
+    let out: str = ""
+    out.push("<connect spec='${xml_escape(spec)}' found='${found_attr}' reason='${xml_escape(res.reason)}' terminals='${res.term_names.len()}' resolved='${mut_resolved}' nodes='${ordered_nodes.len()}' edges='${sorted_edges.len()}' truncated='${trunc_attr}' counts_floor='1'>\n")
+    for i in 0..res.term_names.len() {
+        let nm: str = res.term_names[i].clone()
+        let matches: u64 = res.term_matches[i]
+        let tid: u64 = res.term_ids[i]
+        if tid != u64.MAX {
+            let d: Def = idx.defs[tid]
+            out.push("<t n='${xml_escape(nm)}' matches='${matches}' resolved='1' t_def='${xml_escape(d.kind)}' p='${xml_escape(d.path)}' line='${d.line}'/>\n")
+        } else {
+            out.push("<t n='${xml_escape(nm)}' matches='${matches}' resolved='0'/>\n")
+        }
+    }
+    for id in ordered_nodes {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}'/>\n")
+    }
+    for e in sorted_edges {
+        let da: Def = idx.defs[e.a]
+        let db: Def = idx.defs[e.b]
+        out.push("<e from='${xml_escape(da.name)}' from_p='${xml_escape(da.path)}:${da.line}' to='${xml_escape(db.name)}' to_p='${xml_escape(db.path)}:${db.line}'/>\n")
+    }
+    out.push("</connect>\n")
+    out
+}
+
+/// Connecting subgraph joining comma-separated terminals over the undirected call graph, as JSON.
+pub fn connect_json(idx: Index, spec: str) -> str {
+    let res: QConnectResult = q_connect_compute(idx, spec)
+    let mut_resolved: u64 = 0u64
+    for m in res.term_matches { if m > 0u64 { mut_resolved += 1u64 } }
+    let ordered_nodes: Vec<u64> = source_order(idx, res.nodes.clone())
+    let sorted_edges: Vec<QEdge> = q_sort_edges(idx, res.edges.clone())
+    let found_attr: str = if res.found { "1" } else { "0" }
+    let trunc_attr: str = if res.truncated { "1" } else { "0" }
+    let out: str = "{\"spec\":${json_escape(spec)},\"found\":${found_attr},\"reason\":${json_escape(res.reason)},\"terminals\":${res.term_names.len()},\"resolved\":${mut_resolved},\"nodes\":${ordered_nodes.len()},\"edges\":${sorted_edges.len()},\"truncated\":${trunc_attr},\"counts_floor\":1,\"terminal_rows\":["
+    for i in 0..res.term_names.len() {
+        if i > 0u64 { out.push(",") }
+        let nm: str = res.term_names[i].clone()
+        let matches: u64 = res.term_matches[i]
+        let tid: u64 = res.term_ids[i]
+        if tid != u64.MAX {
+            let d: Def = idx.defs[tid]
+            out.push("{\"n\":${json_escape(nm)},\"matches\":${matches},\"resolved\":1,\"t\":${json_escape(d.kind)},\"p\":${json_escape(d.path)},\"line\":${d.line}}")
+        } else {
+            out.push("{\"n\":${json_escape(nm)},\"matches\":${matches},\"resolved\":0}")
+        }
+    }
+    out.push("],\"node_rows\":[")
+    for i in 0..ordered_nodes.len() {
+        if i > 0u64 { out.push(",") }
+        let d: Def = idx.defs[ordered_nodes[i]]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line}}")
+    }
+    out.push("],\"edge_rows\":[")
+    for i in 0..sorted_edges.len() {
+        if i > 0u64 { out.push(",") }
+        let e: QEdge = sorted_edges[i]
+        let da: Def = idx.defs[e.a]
+        let db: Def = idx.defs[e.b]
+        out.push("{\"from\":${json_escape(da.name)},\"from_p\":${json_escape(da.path)},\"from_line\":${da.line},\"to\":${json_escape(db.name)},\"to_p\":${json_escape(db.path)},\"to_line\":${db.line}}")
+    }
+    out.push("]}\n")
+    out
+}
+

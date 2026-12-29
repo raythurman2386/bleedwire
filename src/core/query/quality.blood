@@ -1,0 +1,317 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure query quality answers: metrics, quality-panel, and affected definitions/tests.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 9. metrics
+
+@derive(Copy)
+priv struct QMetricRow {
+    id: u64,
+    lines: u64,
+    cc: u64,
+    params: u64,
+    fan_in: u64,
+    fan_out: u64,
+}
+
+priv struct QKindRow {
+    kind: str,
+    defs: u64,
+    lines: u64,
+    cc: u64,
+}
+
+impl std.Eq for QKindRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.kind == b.kind }
+}
+
+impl std.Ord for QKindRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.kind, b.kind) }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn q_kind_add(mut rows: Vec<QKindRow>, kind: str, lines: u64, cc: u64) {
+    for i in 0..rows.len() {
+        if rows[i].kind == kind {
+            rows[i].defs += 1u64
+            rows[i].lines += lines
+            rows[i].cc += cc
+            return
+        }
+    }
+    rows.push(QKindRow { kind: kind.clone(), defs: 1u64, lines, cc })
+}
+
+priv fn q_collect_metrics(idx: Index) -> (Vec<QMetricRow>, Vec<QKindRow>, u64, u64) {
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if is_printable_kind(idx.defs[i].kind) { ids.push(i) }
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    let file_idx: Map<str, u64> = q_file_index(idx)
+    let rows: Vec<QMetricRow> = Vec.new()
+    let kinds: Vec<QKindRow> = Vec.new()
+    let total_lines: u64 = 0u64
+    let total_cc: u64 = 0u64
+    for id in ordered {
+        let m: QMetric = q_def_metric(idx, id, file_idx)
+        rows.push(QMetricRow {
+            id,
+            lines: m.lines,
+            cc: m.cc,
+            params: m.params,
+            fan_in: m.fan_in,
+            fan_out: m.fan_out,
+        })
+        total_lines += m.lines
+        total_cc += m.cc
+        q_kind_add(mut kinds, idx.defs[id].kind.clone(), m.lines, m.cc)
+    }
+    kinds.sort()
+    (rows, kinds, total_lines, total_cc)
+}
+
+/// Per-def line count, approximate complexity, params, fan-in/out and kind totals, as XML.
+pub fn metrics_xml(idx: Index) -> str {
+    let (rows, kinds, total_lines, total_cc) = q_collect_metrics(idx)
+    let out: str = ""
+    out.push("<metrics defs='${rows.len()}' lines='${total_lines}' complexity='${total_cc}' counts_floor='1'>\n")
+    for k in kinds {
+        out.push("<k name='${xml_escape(k.kind)}' defs='${k.defs}' lines='${k.lines}' complexity='${k.cc}'/>\n")
+    }
+    for r in rows {
+        let d: Def = idx.defs[r.id]
+        out.push("<m t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' lines='${r.lines}' cc='${r.cc}' params='${r.params}' fan_in='${r.fan_in}' fan_out='${r.fan_out}'/>\n")
+    }
+    out.push("</metrics>\n")
+    out
+}
+
+/// Per-def line count, approximate complexity, params, fan-in/out and kind totals, as JSON.
+pub fn metrics_json(idx: Index) -> str {
+    let (rows, kinds, total_lines, total_cc) = q_collect_metrics(idx)
+    let out: str = "{\"defs\":${rows.len()},\"lines\":${total_lines},\"complexity\":${total_cc},\"counts_floor\":1,\"by_kind\":["
+    for i in 0..kinds.len() {
+        if i > 0u64 { out.push(",") }
+        let k: QKindRow = kinds[i]
+        out.push("{\"kind\":${json_escape(k.kind)},\"defs\":${k.defs},\"lines\":${k.lines},\"complexity\":${k.cc}}")
+    }
+    out.push("],\"rows\":[")
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: QMetricRow = rows[i]
+        let d: Def = idx.defs[r.id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"lines\":${r.lines},\"cc\":${r.cc},\"params\":${r.params},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 10. quality-panel
+
+priv struct QRiskRow {
+    id: u64,
+    count: u64,
+    rank_key: u64,
+    path: str,
+    line: u64,
+    signals: str,
+    cc: u64,
+    lines: u64,
+    fan_in: u64,
+    fan_out: u64,
+}
+
+impl std.Eq for QRiskRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+impl std.Ord for QRiskRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.count != b.count {
+            return if a.count > b.count { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.rank_key != b.rank_key {
+            return if a.rank_key < b.rank_key { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.path != b.path { return std.Ord.cmp(a.path, b.path) }
+        if a.line != b.line { return if a.line < b.line { Ordering.Less } else { Ordering.Greater } }
+        if a.id < b.id { Ordering.Less } else if a.id > b.id { Ordering.Greater } else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn q_quality_rows(idx: Index) -> Vec<QRiskRow> {
+    let tested: Vec<bool> = q_reachable_from_tests(idx)
+    let dead_ids: Vec<u64> = dead_defs(idx)
+    let n: u64 = idx.defs.len()
+    let dead: Vec<bool> = Vec.filled(n, false)
+    for id in dead_ids { dead[id] = true }
+    let rows: Vec<QRiskRow> = Vec.new()
+    let file_idx: Map<str, u64> = q_file_index(idx)
+    for i in 0..n {
+        let d: Def = idx.defs[i]
+        if !is_printable_kind(d.kind) { continue }
+        let m: QMetric = q_def_metric(idx, i, file_idx)
+        let mut_count: u64 = 0u64
+        let mut_sig: str = ""
+        if m.cc >= 8u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("high_complexity") }
+        if m.lines >= 50u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("long_body") }
+        if m.fan_out >= 8u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("high_fan_out") }
+        let untestable_skip: bool = d.name == "main" || d.final_name == "main" || d.parent.len() > 0u64
+        if d.kind == "fn" && !untestable_skip && (m.fan_in + m.fan_out > 0u64) && !tested[i] {
+            mut_count += 1u64
+            if mut_sig.len() > 0u64 { mut_sig.push(" ") }
+            mut_sig.push("untested")
+        }
+        if dead[i] { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("dead_candidate") }
+        if m.fan_in >= 5u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("many_callers") }
+        if mut_count == 0u64 { continue }
+        let rank_val: f64 = if i < idx.rank.len() { idx.rank[i] } else { 0.0f64 }
+        let rank_key: u64 = if rank_val > 0.0f64 { u64.MAX - score_key(rank_val) } else { u64.MAX }
+        rows.push(QRiskRow {
+            id: i,
+            count: mut_count,
+            rank_key,
+            path: d.path.clone(),
+            line: d.line,
+            signals: mut_sig,
+            cc: m.cc,
+            lines: m.lines,
+            fan_in: m.fan_in,
+            fan_out: m.fan_out,
+        })
+    }
+    rows.sort()
+    rows
+}
+
+/// Risky defs ranked by count of agreeing quality signals, with definitions comment, as XML.
+pub fn quality_panel_xml(idx: Index) -> str {
+    let rows: Vec<QRiskRow> = q_quality_rows(idx)
+    let mut_defs: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if is_printable_kind(idx.defs[i].kind) { mut_defs += 1u64 }
+    }
+    let out: str = ""
+    out.push("<!-- bleedwire quality-panel signal definitions: high_complexity = approximate cc >= 8; long_body = lines >= 50; high_fan_out = fan_out >= 8; untested = non-test top-level/type fn with call edges and no reaching test (excludes entry main and container members); dead_candidate = in dead_defs; many_callers = fan_in >= 5. Ranked by count of agreeing signals (not blended), then rank desc, then path/line. Counts are call-graph floors: a zero means none found, never none exists. -->\n")
+    out.push("<quality-panel defs='${mut_defs}' risky='${rows.len()}' counts_floor='1'>\n")
+    for r in rows {
+        let d: Def = idx.defs[r.id]
+        let rank_val: f64 = if r.id < idx.rank.len() { idx.rank[r.id] } else { 0.0f64 }
+        out.push("<r t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' count='${r.count}' signals='${xml_escape(r.signals)}' cc='${r.cc}' lines='${r.lines}' fan_in='${r.fan_in}' fan_out='${r.fan_out}' rank='${fmt4(rank_val)}'/>\n")
+    }
+    out.push("</quality-panel>\n")
+    out
+}
+
+/// Risky defs ranked by count of agreeing quality signals, as JSON.
+pub fn quality_panel_json(idx: Index) -> str {
+    let rows: Vec<QRiskRow> = q_quality_rows(idx)
+    let mut_defs: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if is_printable_kind(idx.defs[i].kind) { mut_defs += 1u64 }
+    }
+    let out: str = "{\"defs\":${mut_defs},\"risky\":${rows.len()},\"counts_floor\":1,\"signal_defs\":{\"high_complexity\":\"approx cc >= 8\",\"long_body\":\"lines >= 50\",\"high_fan_out\":\"fan_out >= 8\",\"untested\":\"non-test top-level/type fn with in/out edges and no reaching test (excludes entry main and container members)\",\"dead_candidate\":\"in dead_defs\",\"many_callers\":\"fan_in >= 5\"},\"rows\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: QRiskRow = rows[i]
+        let d: Def = idx.defs[r.id]
+        let rank_val: f64 = if r.id < idx.rank.len() { idx.rank[r.id] } else { 0.0f64 }
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"count\":${r.count},\"signals\":[")
+        let parts: Vec<str> = r.signals.split(" ")
+        for si in 0..parts.len() {
+            if si > 0u64 { out.push(",") }
+            out.push(json_escape(parts[si]))
+        }
+        out.push("],\"cc\":${r.cc},\"lines\":${r.lines},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"rank\":${fmt4(rank_val)}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 11. affected
+
+priv fn q_path_suffix_match(def_path: str, wanted: str) -> bool {
+    let ds: u64 = q_rel_start(def_path)
+    let ps: u64 = q_rel_start(wanted)
+    let dlen: u64 = def_path.len() - ds
+    let plen: u64 = wanted.len() - ps
+    if plen == 0u64 { return false }
+    if dlen == plen {
+        let i: u64 = 0u64
+        while i < plen {
+            if def_path.byte(ds + i) != wanted.byte(ps + i) { return false }
+            i += 1u64
+        }
+        return true
+    }
+    if dlen > plen {
+        let off: u64 = dlen - plen
+        if def_path.byte(ds + off - 1u64) != '/' { return false }
+        let i: u64 = 0u64
+        while i < plen {
+            if def_path.byte(ds + off + i) != wanted.byte(ps + i) { return false }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Defs in files matching a path suffix plus their reaching tests, as XML.
+pub fn affected_xml(idx: Index, path: str) -> str {
+    let wanted: str = q_norm_rel(path.trim().clone())
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if q_path_suffix_match(idx.defs[i].path.clone(), wanted) { ids.push(i) }
+    }
+    let ordered: Vec<u64> = source_order(idx, ids.clone())
+    let tests: Vec<u64> = if ordered.len() > 0u64 { reaching_tests(idx, ordered.clone()) } else { Vec.new<u64>() }
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let found_attr: str = if ordered.len() > 0u64 { "1" } else { "0" }
+    let out: str = ""
+    out.push("<affected path='${xml_escape(path)}' found='${found_attr}' defs='${ordered.len()}' tests='${ordered_tests.len()}' counts_floor='1'>\n")
+    for id in ordered {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' sig='${xml_escape(d.sig)}'/>\n")
+    }
+    for tid in ordered_tests {
+        let td: Def = idx.defs[tid]
+        out.push("<test t='test' n='${xml_escape(td.name)}' p='${xml_escape(td.path)}:${td.line}'/>\n")
+    }
+    out.push("</affected>\n")
+    out
+}
+
+/// Defs in files matching a path suffix plus their reaching tests, as JSON.
+pub fn affected_json(idx: Index, path: str) -> str {
+    let wanted: str = q_norm_rel(path.trim().clone())
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if q_path_suffix_match(idx.defs[i].path.clone(), wanted) { ids.push(i) }
+    }
+    let ordered: Vec<u64> = source_order(idx, ids.clone())
+    let tests: Vec<u64> = if ordered.len() > 0u64 { reaching_tests(idx, ordered.clone()) } else { Vec.new<u64>() }
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let found_attr: str = if ordered.len() > 0u64 { "1" } else { "0" }
+    let out: str = "{\"path\":${json_escape(path)},\"found\":${found_attr},\"defs\":${ordered.len()},\"tests\":${ordered_tests.len()},\"counts_floor\":1,\"rows\":["
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        let d: Def = idx.defs[ordered[i]]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"sig\":${json_escape(d.sig)}}")
+    }
+    out.push("],\"test_rows\":[")
+    for i in 0..ordered_tests.len() {
+        if i > 0u64 { out.push(",") }
+        let td: Def = idx.defs[ordered_tests[i]]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(td.name)},\"p\":${json_escape(td.path)},\"line\":${td.line}}")
+    }
+    out.push("]}\n")
+    out
+}
+

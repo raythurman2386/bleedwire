@@ -26,7 +26,7 @@ sha256sum target/bleedwire
 ```
 
 - [ ] `check` prints `ok: check`.
-- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 151 passed, 0 failed across 24 test files at
+- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 151 passed, 0 failed across 28 test files at
       the current `0.1.0` snapshot; do not rely on the verdict cache). Optionally also run
       `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching`.
 - [ ] `blood lint .` (or each workspace package) reports `ok: 0 lint findings` (`blood-lint.json` allowlist is
@@ -71,8 +71,8 @@ including new verbs (`deps`, `clones`, `pack-signatures`, `graph-query`).
 ## 3. Self-dogfood gates
 
 Run against bleedwire's own source (the vendored parser package lives outside `src/`; the
-explicit exclude is harmless, leaving 60 indexed `.blood` files: 57 parsed sources plus 3
-`package.blood` manifests and 24 test files):
+explicit exclude is harmless, leaving 75 indexed `.blood` files: 72 parsed sources plus 3
+`package.blood` manifests and 28 test files):
 
 ```sh
 X='--exclude=vendor/blood-syntax'
@@ -156,7 +156,7 @@ upgrade):
 
 - [ ] Bump the user-visible version in `src/host/main.blood` (`pub const VERSION = "bleedwire X.Y.Z"`).
 - [ ] Bump the MCP `serverInfo.version` in `src/mcp/server.blood` (`mcp_handle` initialize response)
-      and any tests/docs that assert `0.1.0` (`src/mcp/mcp_tests.blood`, `docs/COMMANDS.md`,
+      and any tests/docs that assert `0.1.0` (`src/mcp/{server,schema,tools}_tests.blood`, `docs/COMMANDS.md`,
       `docs/MCP.md`, `README.md` if needed).
 - [ ] Move `CHANGELOG.md` `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`; add a fresh
       empty `[Unreleased]` section; keep Added/Changed/Fixed/Removed/Security groupings.

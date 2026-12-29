@@ -1,0 +1,447 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Budgeted signature packs, skeleton, detail view, and rank explanations.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 2. Signature packs and skeleton
+
+priv fn bd_sig_rows_xml(idx: Index, ids: Vec<u64>, shown: u64) -> (str, u64, u64) {
+    let out: str = ""
+    let sig_bytes: u64 = 0u64
+    let full_bytes: u64 = 0u64
+    let lim: u64 = if shown > ids.len() { ids.len() } else { shown }
+    let i: u64 = 0u64
+    while i < lim {
+        let id: u64 = ids[i]
+        let d: Def = idx.defs[id]
+        out.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' sig='${xml_escape(d.sig)}'/>\n")
+        sig_bytes += d.sig.len()
+        full_bytes += expand_text(idx, id).len()
+        i += 1u64
+    }
+    (out, sig_bytes, full_bytes)
+}
+
+/// Body-elided ranked signature pack as XML. `top_k == 0` defaults to 50.
+pub fn pack_signatures_xml(idx: Index, top_k: u64) -> str {
+    let k: u64 = if top_k == 0u64 { 50u64 } else { top_k }
+    let ids: Vec<u64> = ranked_ids(idx, idx.rank, k, true)
+    let total: u64 = printable_symbols(idx)
+    let (rows, sig_bytes, full_bytes) = bd_sig_rows_xml(idx, ids, ids.len())
+    let saved: u64 = if full_bytes > sig_bytes { full_bytes - sig_bytes } else { 0u64 }
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let head: str = "<sigs schema='bleedwire.signatures/v1' shown='${ids.len()}' total='${total}' top_k='${k}' est_tokens='${mut_est}' sig_bytes='${sig_bytes}' full_bytes='${full_bytes}' bytes_saved='${saved}' counts_floor='1'>\n"
+        let cand: str = "${head}${rows}</sigs>\n"
+        let e: u64 = estimate_tokens(cand)
+        doc = cand
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn bd_sig_rows_json(idx: Index, ids: Vec<u64>, shown: u64) -> (str, u64, u64) {
+    let out: str = ""
+    let sig_bytes: u64 = 0u64
+    let full_bytes: u64 = 0u64
+    let lim: u64 = if shown > ids.len() { ids.len() } else { shown }
+    let i: u64 = 0u64
+    while i < lim {
+        if i > 0u64 { out.push(",") }
+        let id: u64 = ids[i]
+        let d: Def = idx.defs[id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sig\":${json_escape(d.sig)}}")
+        sig_bytes += d.sig.len()
+        full_bytes += expand_text(idx, id).len()
+        i += 1u64
+    }
+    (out, sig_bytes, full_bytes)
+}
+
+/// Body-elided ranked signature pack as JSON. `top_k == 0` defaults to 50.
+pub fn pack_signatures_json(idx: Index, top_k: u64) -> str {
+    let k: u64 = if top_k == 0u64 { 50u64 } else { top_k }
+    let ids: Vec<u64> = ranked_ids(idx, idx.rank, k, true)
+    let total: u64 = printable_symbols(idx)
+    let (rows, sig_bytes, full_bytes) = bd_sig_rows_json(idx, ids, ids.len())
+    let saved: u64 = if full_bytes > sig_bytes { full_bytes - sig_bytes } else { 0u64 }
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let head: str = "{\"schema\":\"bleedwire.signatures/v1\",\"shown\":${ids.len()},\"total\":${total},\"top_k\":${k},\"est_tokens\":${mut_est},\"sig_bytes\":${sig_bytes},\"full_bytes\":${full_bytes},\"bytes_saved\":${saved},\"counts_floor\":1,\"rows\":["
+        let cand: str = "${head}${rows}]}\n"
+        let e: u64 = estimate_tokens(cand)
+        doc = cand
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn bd_printable_ids(idx: Index) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if is_printable_kind(idx.defs[i].kind) { ids.push(i) }
+    }
+    source_order(idx, ids)
+}
+
+priv fn bd_skeleton_body_xml(idx: Index, ordered: Vec<u64>) -> (str, u64, u64, u64) {
+    let body: str = ""
+    let groups: u64 = 0u64
+    let sig_bytes: u64 = 0u64
+    let full_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ordered.len() {
+        let path: str = idx.defs[ordered[i]].path.clone()
+        let start: u64 = i
+        while i < ordered.len() && idx.defs[ordered[i]].path == path { i += 1u64 }
+        let count: u64 = i - start
+        body.push("<f p='${xml_escape(path)}' symbols='${count}'>\n")
+        let j: u64 = start
+        while j < i {
+            let id: u64 = ordered[j]
+            let d: Def = idx.defs[id]
+            body.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' sig='${xml_escape(d.sig)}'/>\n")
+            sig_bytes += d.sig.len()
+            full_bytes += expand_text(idx, id).len()
+            j += 1u64
+        }
+        body.push("</f>\n")
+        groups += 1u64
+    }
+    (body, groups, sig_bytes, full_bytes)
+}
+
+/// All printable definitions grouped by file, signature-only, as XML.
+pub fn skeleton_xml(idx: Index) -> str {
+    let ordered: Vec<u64> = bd_printable_ids(idx)
+    let (body, groups, sig_bytes, full_bytes) = bd_skeleton_body_xml(idx, ordered)
+    let saved: u64 = if full_bytes > sig_bytes { full_bytes - sig_bytes } else { 0u64 }
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let head: str = "<skeleton schema='bleedwire.skeleton/v1' files='${groups}' symbols='${ordered.len()}' est_tokens='${mut_est}' sig_bytes='${sig_bytes}' full_bytes='${full_bytes}' bytes_saved='${saved}' counts_floor='1'>\n"
+        let cand: str = "${head}${body}</skeleton>\n"
+        let e: u64 = estimate_tokens(cand)
+        doc = cand
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn bd_skeleton_body_json(idx: Index, ordered: Vec<u64>) -> (str, u64, u64, u64) {
+    let body: str = ""
+    let groups: u64 = 0u64
+    let sig_bytes: u64 = 0u64
+    let full_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ordered.len() {
+        let path: str = idx.defs[ordered[i]].path.clone()
+        let start: u64 = i
+        while i < ordered.len() && idx.defs[ordered[i]].path == path { i += 1u64 }
+        let count: u64 = i - start
+        if groups > 0u64 { body.push(",") }
+        body.push("{\"p\":${json_escape(path)},\"symbols\":${count},\"rows\":[")
+        let j: u64 = start
+        while j < i {
+            if j > start { body.push(",") }
+            let id: u64 = ordered[j]
+            let d: Def = idx.defs[id]
+            body.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sig\":${json_escape(d.sig)}}")
+            sig_bytes += d.sig.len()
+            full_bytes += expand_text(idx, id).len()
+            j += 1u64
+        }
+        body.push("]}")
+        groups += 1u64
+    }
+    (body, groups, sig_bytes, full_bytes)
+}
+
+/// All printable definitions grouped by file, signature-only, as JSON.
+pub fn skeleton_json(idx: Index) -> str {
+    let ordered: Vec<u64> = bd_printable_ids(idx)
+    let (body, groups, sig_bytes, full_bytes) = bd_skeleton_body_json(idx, ordered)
+    let saved: u64 = if full_bytes > sig_bytes { full_bytes - sig_bytes } else { 0u64 }
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let head: str = "{\"schema\":\"bleedwire.skeleton/v1\",\"files\":${groups},\"symbols\":${ordered.len()},\"est_tokens\":${mut_est},\"sig_bytes\":${sig_bytes},\"full_bytes\":${full_bytes},\"bytes_saved\":${saved},\"counts_floor\":1,\"groups\":["
+        let cand: str = "${head}${body}]}\n"
+        let e: u64 = estimate_tokens(cand)
+        doc = cand
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Detail view (level 0 signature, level 1 graph + doc, level 2 body)
+
+priv fn bd_detail_attrs(idx: Index, query: str, id: u64, matches: u64, level: u64, lvl: u64) -> str {
+    let d: Def = idx.defs[id]
+    let out: str = "name='${xml_escape(query)}' found='1' matches='${matches}' level='${level}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' end_line='${d.end_line}' vis='${xml_escape(d.vis)}' sig='${xml_escape(d.sig)}'"
+    if lvl >= 1u64 { out.push(" doc='${xml_escape(d.doc)}'") }
+    out
+}
+
+/// Detail view for a symbol name, as XML. Levels: 0 signature only, 1 adds doc + callers +
+/// callees + reaching tests, 2+ adds the body source via `expand_text`. First match is expanded.
+pub fn detail_xml(idx: Index, name: str, level: u64) -> str {
+    let matches: Vec<u64> = find_defs(idx, name)
+    if matches.len() == 0u64 {
+        return "<detail name='${xml_escape(name)}' found='0' matches='0' level='${level}'/>\n"
+    }
+    let lvl: u64 = if level > 2u64 { 2u64 } else { level }
+    let id: u64 = matches[0]
+    let attrs: str = bd_detail_attrs(idx, name, id, matches.len(), level, lvl)
+    if lvl == 0u64 {
+        return "<detail ${attrs}/>\n"
+    }
+    let out: str = ""
+    out.push("<detail ${attrs}>\n")
+    let tgt: Vec<u64> = Vec.new()
+    tgt.push(id)
+    let crows: Vec<CallerRow> = caller_rows(idx, tgt)
+    let cids: Vec<u64> = Vec.new()
+    for r in crows { cids.push(r.def_id) }
+    let ordered_callers: Vec<u64> = source_order(idx, cids)
+    out.push("<callers count='${ordered_callers.len()}' counts_floor='1'>\n")
+    for cid in ordered_callers {
+        let cd: Def = idx.defs[cid]
+        let lines: Vec<u64> = bd_caller_lines_for(crows, cid)
+        out.push("<caller t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}' sites_at='${join_lines(lines)}'/>\n")
+    }
+    out.push("</callers>\n")
+    let callee_ids: Vec<u64> = Vec.new()
+    for c in idx.out_adj[id] {
+        if !bd_contains_u64(callee_ids, c) { callee_ids.push(c) }
+    }
+    let ordered_callees: Vec<u64> = source_order(idx, callee_ids)
+    out.push("<callees count='${ordered_callees.len()}' counts_floor='1'>\n")
+    for cid in ordered_callees {
+        let cd: Def = idx.defs[cid]
+        out.push("<c t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}' sig='${xml_escape(cd.sig)}'/>\n")
+    }
+    out.push("</callees>\n")
+    let tests: Vec<u64> = reaching_tests(idx, tgt)
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    out.push("<tests count='${ordered_tests.len()}' counts_floor='1'>\n")
+    for tid in ordered_tests {
+        let td: Def = idx.defs[tid]
+        out.push("<test t='test' n='${xml_escape(td.name)}' p='${xml_escape(td.path)}:${td.line}'/>\n")
+    }
+    out.push("</tests>\n")
+    if lvl >= 2u64 {
+        let src: str = expand_text(idx, id)
+        out.push("<body bytes='${src.len()}' capped='0'>${xml_escape(src)}</body>\n")
+    }
+    out.push("</detail>\n")
+    out
+}
+
+/// Detail view for a symbol name, as JSON.
+pub fn detail_json(idx: Index, name: str, level: u64) -> str {
+    let matches: Vec<u64> = find_defs(idx, name)
+    if matches.len() == 0u64 {
+        return "{\"name\":${json_escape(name)},\"found\":0,\"matches\":0,\"level\":${level}}\n"
+    }
+    let lvl: u64 = if level > 2u64 { 2u64 } else { level }
+    let id: u64 = matches[0]
+    let d: Def = idx.defs[id]
+    let out: str = "{\"name\":${json_escape(name)},\"found\":1,\"matches\":${matches.len()},\"level\":${level},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"vis\":${json_escape(d.vis)},\"sig\":${json_escape(d.sig)}"
+    if lvl == 0u64 {
+        out.push("}\n")
+        return out
+    }
+    out.push(",\"doc\":${json_escape(d.doc)}")
+    let tgt: Vec<u64> = Vec.new()
+    tgt.push(id)
+    let crows: Vec<CallerRow> = caller_rows(idx, tgt)
+    let cids: Vec<u64> = Vec.new()
+    for r in crows { cids.push(r.def_id) }
+    let ordered_callers: Vec<u64> = source_order(idx, cids)
+    out.push(",\"callers\":{\"count\":${ordered_callers.len()},\"counts_floor\":1,\"rows\":[")
+    for i in 0..ordered_callers.len() {
+        if i > 0u64 { out.push(",") }
+        let cid: u64 = ordered_callers[i]
+        let cd: Def = idx.defs[cid]
+        let lines: Vec<u64> = bd_caller_lines_for(crows, cid)
+        let mut_sites: Vec<u64> = lines.clone()
+        mut_sites.sort()
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":[")
+        for k in 0..mut_sites.len() {
+            if k > 0u64 { out.push(",") }
+            out.push("${mut_sites[k]}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    let callee_ids: Vec<u64> = Vec.new()
+    for c in idx.out_adj[id] {
+        if !bd_contains_u64(callee_ids, c) { callee_ids.push(c) }
+    }
+    let ordered_callees: Vec<u64> = source_order(idx, callee_ids)
+    out.push(",\"callees\":{\"count\":${ordered_callees.len()},\"counts_floor\":1,\"rows\":[")
+    for i in 0..ordered_callees.len() {
+        if i > 0u64 { out.push(",") }
+        let cid: u64 = ordered_callees[i]
+        let cd: Def = idx.defs[cid]
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sig\":${json_escape(cd.sig)}}")
+    }
+    out.push("]}")
+    let tests: Vec<u64> = reaching_tests(idx, tgt)
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    out.push(",\"tests\":{\"count\":${ordered_tests.len()},\"counts_floor\":1,\"rows\":[")
+    for i in 0..ordered_tests.len() {
+        if i > 0u64 { out.push(",") }
+        let tid: u64 = ordered_tests[i]
+        let td: Def = idx.defs[tid]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(td.name)},\"p\":${json_escape(td.path)},\"line\":${td.line}}")
+    }
+    out.push("]}")
+    if lvl >= 2u64 {
+        let src: str = expand_text(idx, id)
+        out.push(",\"body\":{\"bytes\":${src.len()},\"capped\":0,\"text\":${json_escape(src)}}")
+    }
+    out.push("}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. explain-rank
+
+priv fn bd_explain_method() -> str {
+    "lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)"
+}
+
+/// Why-ranked view for the top-k `rank_for(task)` symbols, as XML.
+pub fn explain_rank_xml(idx: Index, task: str, top_k: u64) -> str {
+    let terms: Vec<str> = query_terms(task)
+    let scores: Vec<f64> = rank_for(idx, task)
+    let seeds: Vec<f64> = lexical_weights(idx, task)
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let total: u64 = printable_symbols(idx)
+    let out: str = ""
+    out.push("<explain-rank task='${xml_escape(task)}' top_k='${top_k}' shown='${ids.len()}' total='${total}' terms='${xml_escape(bd_join_comma(terms))}' method='${bd_explain_method()}' counts_floor='1'>\n")
+    for ri in 0..ids.len() {
+        let id: u64 = ids[ri]
+        let d: Def = idx.defs[id]
+        let low_name: str = ascii_lower(d.name)
+        let low_doc: str = ascii_lower(d.doc)
+        let low_sig: str = ascii_lower(d.sig)
+        let low_path: str = ascii_lower(d.path)
+        let hits: str = ""
+        let lex: f64 = 0.0f64
+        let matched: u64 = 0u64
+        for t in terms {
+            if low_name.contains(t) {
+                hits.push("<hit term='${xml_escape(t)}' field='name' w='4'/>\n")
+                lex += 4.0f64
+                matched += 1u64
+            }
+            if low_doc.contains(t) {
+                hits.push("<hit term='${xml_escape(t)}' field='doc' w='2'/>\n")
+                lex += 2.0f64
+                matched += 1u64
+            }
+            if low_sig.contains(t) {
+                hits.push("<hit term='${xml_escape(t)}' field='sig' w='1'/>\n")
+                lex += 1.0f64
+                matched += 1u64
+            }
+            if low_path.contains(t) {
+                hits.push("<hit term='${xml_escape(t)}' field='path' w='1'/>\n")
+                lex += 1.0f64
+                matched += 1u64
+            }
+        }
+        let base: f64 = if id < idx.rank.len() { idx.rank[id] } else { 0.0f64 }
+        let seed: f64 = if id < seeds.len() { seeds[id] } else { 0.0f64 }
+        out.push("<s rank='${ri + 1u64}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' k='${fmt4(scores[id])}' base='${fmt4(base)}' lex='${fmt4(lex)}' seed='${fmt4(seed)}' matched='${matched}'")
+        if matched == 0u64 {
+            out.push("/>\n")
+        } else {
+            out.push(">\n")
+            out.push(hits)
+            out.push("</s>\n")
+        }
+    }
+    out.push("</explain-rank>\n")
+    out
+}
+
+/// Why-ranked view for the top-k `rank_for(task)` symbols, as JSON.
+pub fn explain_rank_json(idx: Index, task: str, top_k: u64) -> str {
+    let terms: Vec<str> = query_terms(task)
+    let scores: Vec<f64> = rank_for(idx, task)
+    let seeds: Vec<f64> = lexical_weights(idx, task)
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let total: u64 = printable_symbols(idx)
+    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"shown\":${ids.len()},\"total\":${total},\"terms\":["
+    for ti in 0..terms.len() {
+        if ti > 0u64 { out.push(",") }
+        out.push(json_escape(terms[ti]))
+    }
+    out.push("],\"method\":${json_escape(bd_explain_method())},\"counts_floor\":1,\"rows\":[")
+    for ri in 0..ids.len() {
+        if ri > 0u64 { out.push(",") }
+        let id: u64 = ids[ri]
+        let d: Def = idx.defs[id]
+        let low_name: str = ascii_lower(d.name)
+        let low_doc: str = ascii_lower(d.doc)
+        let low_sig: str = ascii_lower(d.sig)
+        let low_path: str = ascii_lower(d.path)
+        let hits: str = ""
+        let lex: f64 = 0.0f64
+        let matched: u64 = 0u64
+        for t in terms {
+            if low_name.contains(t) {
+                if hits.len() > 0u64 { hits.push(",") }
+                hits.push("{\"term\":${json_escape(t)},\"field\":\"name\",\"w\":4}")
+                lex += 4.0f64
+                matched += 1u64
+            }
+            if low_doc.contains(t) {
+                if hits.len() > 0u64 { hits.push(",") }
+                hits.push("{\"term\":${json_escape(t)},\"field\":\"doc\",\"w\":2}")
+                lex += 2.0f64
+                matched += 1u64
+            }
+            if low_sig.contains(t) {
+                if hits.len() > 0u64 { hits.push(",") }
+                hits.push("{\"term\":${json_escape(t)},\"field\":\"sig\",\"w\":1}")
+                lex += 1.0f64
+                matched += 1u64
+            }
+            if low_path.contains(t) {
+                if hits.len() > 0u64 { hits.push(",") }
+                hits.push("{\"term\":${json_escape(t)},\"field\":\"path\",\"w\":1}")
+                lex += 1.0f64
+                matched += 1u64
+            }
+        }
+        let base: f64 = if id < idx.rank.len() { idx.rank[id] } else { 0.0f64 }
+        let seed: f64 = if id < seeds.len() { seeds[id] } else { 0.0f64 }
+        out.push("{\"rank\":${ri + 1u64},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"base\":${fmt4(base)},\"lex\":${fmt4(lex)},\"seed\":${fmt4(seed)},\"matched\":${matched},\"hits\":[")
+        out.push(hits)
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+

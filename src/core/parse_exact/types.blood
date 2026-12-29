@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Exact parser type hints and signature walkers.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Type helpers
+
+/// Final segment of a blood.SurfaceType path, or "" for non-nominal shapes.
+priv fn ex_type_hint(tree: blood.Surface, ty: blood.SurfaceTyId, owner_type: str) -> str {
+    let ix: u64 = ty.index()
+    if ix >= tree.types.len() { return "" }
+    match tree.types[ix].kind {
+        .Path { name, args } => {
+            if name == "Self" {
+                if owner_type.len() > 0u64 { final_segment(owner_type) } else { "Self".clone() }
+            } else { final_segment(name) }
+        }
+        .Slice { elem } => ex_type_hint(tree, elem, owner_type),
+        .Buf { elem } => ex_type_hint(tree, elem, owner_type),
+        .View { elem } => ex_type_hint(tree, elem, owner_type),
+        .Array { elem, len } => ex_type_hint(tree, elem, owner_type),
+        .Any { ty: inner } => ex_type_hint(tree, inner, owner_type),
+        _ => "".clone(),
+    }
+}
+
+/// Primary written path name of a type (`impl Trait for pkg.Type<T>` -> `pkg.Type`).
+priv fn ex_type_path(tree: blood.Surface, ty: blood.SurfaceTyId) -> str {
+    let ix: u64 = ty.index()
+    if ix >= tree.types.len() { return "" }
+    match tree.types[ix].kind {
+        .Path { name, args } => name.clone(),
+        .View { elem } => ex_type_path(tree, elem),
+        .Any { ty: inner } => ex_type_path(tree, inner),
+        _ => "".clone(),
+    }
+}
+
+priv fn ex_attr_exprs(tree: blood.Surface, attrs: Vec<blood.SurfaceAttr>, mut st: ExactState) {
+    for a in attrs {
+        for arg in a.args {
+            ex_walk_expr(tree, mut st, arg.value)
+        }
+    }
+}
+
+priv fn ex_walk_type(tree: blood.Surface, ty: blood.SurfaceTyId, mut st: ExactState) {
+    let ix: u64 = ty.index()
+    if ix >= tree.types.len() { return }
+    let t = tree.types[ix]
+    let span = t.span
+    match t.kind {
+        .Unit => (),
+        .Path { name, args } => {
+            ex_emit_path_type_refs(name, span, mut st)
+            for a in args { ex_walk_type(tree, a, mut st) }
+        }
+        .Slice { elem } => ex_walk_type(tree, elem, mut st),
+        .Buf { elem } => ex_walk_type(tree, elem, mut st),
+        .Array { elem, len } => ex_walk_type(tree, elem, mut st),
+        .Tuple { items } => for i in items { ex_walk_type(tree, i, mut st) },
+        .Fn { params, ret } => {
+            for p in params { ex_walk_type(tree, p.ty, mut st) }
+            if ret is Option.Some(r) { ex_walk_type(tree, r, mut st) }
+        }
+        .Closure { params, ret, forwards_fails, from_clause } => {
+            for p in params { ex_walk_type(tree, p.ty, mut st) }
+            if ret is Option.Some(r) { ex_walk_type(tree, r, mut st) }
+        }
+        .Simd { lane, width } => (),
+        .View { elem } => ex_walk_type(tree, elem, mut st),
+        .Splice { expr } => ex_walk_expr(tree, mut st, expr),
+        .Any { ty: inner } => ex_walk_type(tree, inner, mut st),
+    }
+}
+
+/// M0's `collect_upper_refs` emitted every uppercase identifier token; do the same per dotted
+/// path segment (skip `Self`, which M0's keyword table excluded).
+priv fn ex_emit_path_type_refs(name: str, span: blood.TextSpan, mut st: ExactState) {
+    if name.len() == 0u64 { return }
+    let line: u64 = ex_line_at(st.starts.view_of(), span.lo)
+    let lo: u64 = span.lo.to_u64()
+    let hi: u64 = span.hi.to_u64()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len() {
+        if i == name.len() || name.byte(i) == '.' {
+            if i > seg_start {
+                let seg: str = name[seg_start..i].clone()
+                if seg != "Self" && seg.len() > 0u64 {
+                    let c: u8 = seg.byte(0u64)
+                    if c >= 'A' && c <= 'Z' {
+                        ex_add_ref(mut st, seg, "type", line, "", "", lo, hi)
+                    }
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ex_walk_generics(tree: blood.Surface, generics: Vec<blood.SurfaceGeneric>, mut st: ExactState) {
+    for g in generics {
+        if g.name.len() > 0u64 {
+            let c: u8 = g.name.byte(0u64)
+            if c >= 'A' && c <= 'Z' {
+                let line: u64 = ex_line_at(st.starts.view_of(), g.span.lo)
+                ex_add_ref(mut st, g.name.clone(), "type", line, "", "", g.span.lo.to_u64(), g.span.hi.to_u64())
+            }
+        }
+        for b in g.bounds { ex_walk_type(tree, b, mut st) }
+        for r in g.relaxed { ex_walk_type(tree, r, mut st) }
+        if g.default is Option.Some(d) { ex_walk_type(tree, d, mut st) }
+    }
+}
+
+priv fn ex_walk_fails(tree: blood.Surface, row: blood.FailsRow, mut st: ExactState) {
+    match row {
+        .None => (),
+        .Declared { errors } => for e in errors { ex_walk_type(tree, e, mut st) },
+        .Forwarded { errors } => for e in errors { ex_walk_type(tree, e, mut st) },
+    }
+}
+
+priv fn ex_walk_needs(tree: blood.Surface, row: Option<Vec<blood.SurfaceTyId>>, mut st: ExactState) {
+    match row {
+        .None => (),
+        .Some(rows) => for r in rows { ex_walk_type(tree, r, mut st) },
+    }
+}
+
+priv fn ex_walk_params(tree: blood.Surface, params: Vec<blood.SurfaceParam>, owner_type: str, mut st: ExactState) {
+    for p in params {
+        ex_walk_type(tree, p.ty, mut st)
+        for a in p.attrs { for arg in a.args { ex_walk_expr(tree, mut st, arg.value) } }
+        if p.default is Option.Some(v) { ex_walk_expr(tree, mut st, v) }
+        // params are hints for receiver inference too
+        let h: str = ex_type_hint(tree, p.ty, owner_type)
+        if h.len() > 0u64 && p.name != "_" { st.cur_env.insert(p.name.clone(), h) }
+    }
+}
+
+priv fn ex_walk_contracts(tree: blood.Surface, contracts: Vec<blood.SurfaceContract>, mut st: ExactState) {
+    for c in contracts { ex_walk_expr(tree, mut st, c.cond) }
+}
+

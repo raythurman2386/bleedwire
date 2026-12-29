@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Quota-governed budgeted task pack v2 renderers.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 5. Budgeted task pack v2 (section quotas)
+
+priv struct BdPackPlan {
+    sig_rows: Vec<str>,
+    caller_rows: Vec<str>,
+    test_rows: Vec<str>,
+    body_rows: Vec<str>,
+    sig_total: u64,
+    caller_total: u64,
+    test_total: u64,
+    body_total: u64,
+}
+
+priv fn bd_ptb_candidates(idx: Index, scores: Vec<f64>) -> Vec<u64> {
+    let items: Vec<RankItem> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+        items.push(RankItem { key, id: i })
+    }
+    items.sort()
+    let out: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for it in items { out.push(it.id) }
+    out
+}
+
+priv fn bd_ptb_sig_row(idx: Index, scores: Vec<f64>, id: u64, rank: u64, json_mode: bool) -> str {
+    let d: Def = idx.defs[id]
+    if json_mode {
+        return "{\"r\":${rank},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"sig\":${json_escape(d.sig)}}"
+    }
+    let out: str = ""
+    out.push("<m r='${rank}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' k='${fmt4(scores[id])}' sig='${xml_escape(d.sig)}'/>\n")
+    out
+}
+
+priv fn bd_ptb_caller_row(idx: Index, target: u64, cid: u64, lines: Vec<u64>, json_mode: bool) -> str {
+    let td: Def = idx.defs[target]
+    let cd: Def = idx.defs[cid]
+    let mut_sites: Vec<u64> = lines.clone()
+    mut_sites.sort()
+    if json_mode {
+        let out: str = "{\"of\":${json_escape(td.name)},\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":["
+        for i in 0..mut_sites.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("${mut_sites[i]}")
+        }
+        out.push("]}")
+        return out
+    }
+    let out: str = ""
+    out.push("<caller of='${xml_escape(td.name)}' t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}' sites_at='${join_lines(mut_sites)}'/>\n")
+    out
+}
+
+priv fn bd_ptb_test_row(idx: Index, id: u64, json_mode: bool) -> str {
+    let d: Def = idx.defs[id]
+    if json_mode {
+        return "{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}}"
+    }
+    let out: str = ""
+    out.push("<test t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'/>\n")
+    out
+}
+
+priv fn bd_ptb_body_row(idx: Index, scores: Vec<f64>, id: u64, rank: u64, src: str, json_mode: bool) -> str {
+    let d: Def = idx.defs[id]
+    if json_mode {
+        return "{\"r\":${rank},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"sig\":${json_escape(d.sig)},\"bytes\":${src.len()},\"text\":${json_escape(src)}}"
+    }
+    let out: str = ""
+    out.push("<b r='${rank}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' k='${fmt4(scores[id])}' sig='${xml_escape(d.sig)}' bytes='${src.len()}'>${xml_escape(src)}</b>\n")
+    out
+}
+
+priv fn bd_ptb_empty(plan: BdPackPlan) -> BdPackPlan {
+    BdPackPlan {
+        sig_rows: Vec.new<str>(),
+        caller_rows: Vec.new<str>(),
+        test_rows: Vec.new<str>(),
+        body_rows: Vec.new<str>(),
+        sig_total: plan.sig_total,
+        caller_total: plan.caller_total,
+        test_total: plan.test_total,
+        body_total: plan.body_total,
+    }
+}
+
+priv fn bd_ptb_plan(idx: Index, task: str, limit: u64, json_mode: bool) -> BdPackPlan {
+    let scores: Vec<f64> = rank_for(idx, task)
+    let cand: Vec<u64> = bd_ptb_candidates(idx, scores)
+    let total: u64 = cand.len()
+    let q_sig: u64 = bd_pct(limit, 45u64)
+    let q_caller: u64 = bd_pct(limit, 20u64)
+    let q_test: u64 = bd_pct(limit, 8u64)
+    let q_body: u64 = bd_pct(limit, 25u64)
+    let sig_rows: Vec<str> = Vec.new()
+    let caller_rows_v: Vec<str> = Vec.new()
+    let test_rows: Vec<str> = Vec.new()
+    let body_rows: Vec<str> = Vec.new()
+    // Section 1: ranked signature skeletons.
+    let sig_used: u64 = 0u64
+    let si: u64 = 0u64
+    while si < cand.len() {
+        let row: str = bd_ptb_sig_row(idx, scores, cand[si], si + 1u64, json_mode)
+        let rl: u64 = row.len()
+        if sig_used + rl > q_sig { break }
+        sig_rows.push(row)
+        sig_used += rl
+        si += 1u64
+    }
+    // Targets for caller/test sections: top 10 non-test symbols by rank.
+    let target_n: u64 = if cand.len() < 10u64 { cand.len() } else { 10u64 }
+    let targets: Vec<u64> = Vec.with_capacity<u64>(target_n)
+    for ti in 0..target_n { targets.push(cand[ti]) }
+    // Section 2: callers of top targets within quota, all counted.
+    let caller_total: u64 = 0u64
+    let caller_used: u64 = 0u64
+    let caller_open: bool = true
+    for ti in 0..targets.len() {
+        let tid: u64 = targets[ti]
+        let one: Vec<u64> = Vec.new()
+        one.push(tid)
+        let rows: Vec<CallerRow> = caller_rows(idx, one)
+        caller_total += rows.len()
+        let ids: Vec<u64> = Vec.new()
+        for r in rows { ids.push(r.def_id) }
+        let ordered: Vec<u64> = source_order(idx, ids)
+        for cid in ordered {
+            if caller_open {
+                let lines: Vec<u64> = bd_caller_lines_for(rows, cid)
+                let row: str = bd_ptb_caller_row(idx, tid, cid, lines, json_mode)
+                let rl: u64 = row.len()
+                if caller_used + rl <= q_caller {
+                    caller_rows_v.push(row)
+                    caller_used += rl
+                } else {
+                    caller_open = false
+                }
+            }
+        }
+    }
+    // Section 3: reaching tests for the target set within quota.
+    let tests: Vec<u64> = reaching_tests(idx, targets)
+    let test_total: u64 = tests.len()
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let test_used: u64 = 0u64
+    for ti in 0..ordered_tests.len() {
+        let row: str = bd_ptb_test_row(idx, ordered_tests[ti], json_mode)
+        let rl: u64 = row.len()
+        if test_used + rl > q_test { break }
+        test_rows.push(row)
+        test_used += rl
+    }
+    // Section 4: bodies in rank order while they fit the body quota.
+    let body_used: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < cand.len() {
+        let id: u64 = cand[bi]
+        let src: str = expand_text(idx, id)
+        let row: str = bd_ptb_body_row(idx, scores, id, bi + 1u64, src, json_mode)
+        let rl: u64 = row.len()
+        if body_used + rl > q_body { break }
+        body_rows.push(row)
+        body_used += rl
+        bi += 1u64
+    }
+    BdPackPlan {
+        sig_rows: move sig_rows,
+        caller_rows: move caller_rows_v,
+        test_rows: move test_rows,
+        body_rows: move body_rows,
+        sig_total: total,
+        caller_total,
+        test_total,
+        body_total: total,
+    }
+}
+
+priv fn bd_ptb_doc(idx: Index, task: str, limit: u64, plan: BdPackPlan, bytes_used: u64, est_tokens: u64, oc: u64, json_mode: bool) -> str {
+    let q_sig: u64 = bd_pct(limit, 45u64)
+    let q_caller: u64 = bd_pct(limit, 20u64)
+    let q_test: u64 = bd_pct(limit, 8u64)
+    let q_body: u64 = bd_pct(limit, 25u64)
+    let reserve: u64 = limit - (q_sig + q_caller + q_test + q_body)
+    let s_shown: u64 = plan.sig_rows.len()
+    let c_shown: u64 = plan.caller_rows.len()
+    let t_shown: u64 = plan.test_rows.len()
+    let b_shown: u64 = plan.body_rows.len()
+    let s_cap: u64 = if s_shown < plan.sig_total { 1u64 } else { 0u64 }
+    let c_cap: u64 = if c_shown < plan.caller_total { 1u64 } else { 0u64 }
+    let t_cap: u64 = if t_shown < plan.test_total { 1u64 } else { 0u64 }
+    let b_cap: u64 = if b_shown < plan.body_total { 1u64 } else { 0u64 }
+    let out: str = ""
+    if json_mode {
+        out.push("{\"schema\":\"bleedwire.pack-task/v2\",\"task\":${json_escape(task)},\"bytes_used\":${bytes_used},\"bytes_limit\":${limit},\"est_tokens\":${est_tokens},\"over_ceiling\":${oc},\"header_reserve\":${reserve},\"quotas\":{\"sigs\":45,\"callers\":20,\"tests\":8,\"bodies\":25,\"reserve\":2},\"symbols_total\":${plan.sig_total},\"sigs_total\":${plan.sig_total},\"sigs_shown\":${s_shown},\"sigs_capped\":${s_cap},\"callers_total\":${plan.caller_total},\"callers_shown\":${c_shown},\"callers_capped\":${c_cap},\"tests_total\":${plan.test_total},\"tests_shown\":${t_shown},\"tests_capped\":${t_cap},\"bodies_total\":${plan.body_total},\"bodies_shown\":${b_shown},\"bodies_capped\":${b_cap},\"counts_floor\":1,\"sigs\":[")
+        for i in 0..plan.sig_rows.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(plan.sig_rows[i].clone())
+        }
+        out.push("],\"callers\":[")
+        for i in 0..plan.caller_rows.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(plan.caller_rows[i].clone())
+        }
+        out.push("],\"tests\":[")
+        for i in 0..plan.test_rows.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(plan.test_rows[i].clone())
+        }
+        out.push("],\"bodies\":[")
+        for i in 0..plan.body_rows.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(plan.body_rows[i].clone())
+        }
+        out.push("]}\n")
+        return out
+    }
+    out.push("<pack-task schema='bleedwire.pack-task/v2' task='${xml_escape(task)}' bytes_used='${bytes_used}' bytes_limit='${limit}' est_tokens='${est_tokens}' over_ceiling='${oc}' header_reserve='${reserve}' quotas='sigs:45,callers:20,tests:8,bodies:25,reserve:2' symbols_total='${plan.sig_total}' sigs_total='${plan.sig_total}' sigs_shown='${s_shown}' sigs_capped='${s_cap}' callers_total='${plan.caller_total}' callers_shown='${c_shown}' callers_capped='${c_cap}' tests_total='${plan.test_total}' tests_shown='${t_shown}' tests_capped='${t_cap}' bodies_total='${plan.body_total}' bodies_shown='${b_shown}' bodies_capped='${b_cap}' counts_floor='1'>\n")
+    out.push("<sigs shown='${s_shown}' total='${plan.sig_total}' capped='${s_cap}'>\n")
+    for i in 0..plan.sig_rows.len() { out.push(plan.sig_rows[i].clone()) }
+    out.push("</sigs>\n")
+    out.push("<callers shown='${c_shown}' total='${plan.caller_total}' capped='${c_cap}'>\n")
+    for i in 0..plan.caller_rows.len() { out.push(plan.caller_rows[i].clone()) }
+    out.push("</callers>\n")
+    out.push("<tests shown='${t_shown}' total='${plan.test_total}' capped='${t_cap}'>\n")
+    for i in 0..plan.test_rows.len() { out.push(plan.test_rows[i].clone()) }
+    out.push("</tests>\n")
+    out.push("<bodies shown='${b_shown}' total='${plan.body_total}' capped='${b_cap}'>\n")
+    for i in 0..plan.body_rows.len() { out.push(plan.body_rows[i].clone()) }
+    out.push("</bodies>\n")
+    out.push("</pack-task>\n")
+    out
+}
+
+priv fn bd_ptb_measure(idx: Index, task: str, limit: u64, plan: BdPackPlan, oc: u64, json_mode: bool) -> (str, u64, u64) {
+    let mut_b: u64 = 0u64
+    let mut_e: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 10u64 {
+        let cand: str = bd_ptb_doc(idx, task, limit, plan, mut_b, mut_e, oc, json_mode)
+        let len: u64 = cand.len()
+        let e: u64 = estimate_tokens(cand)
+        doc = cand
+        if len == mut_b && e == mut_e { break }
+        mut_b = len
+        mut_e = e
+        it += 1u64
+    }
+    let flen: u64 = doc.len()
+    let fe: u64 = estimate_tokens(doc)
+    (doc, flen, fe)
+}
+
+/// Quota-governed task bundle (`sigs` 45%, `callers` 20%, `tests` 8%, `bodies` 25%,
+/// header/envelope reserve 2%) as XML. `max_bytes == 0` defaults to 16000.
+pub fn pack_task_budget_xml(idx: Index, task: str, max_bytes: u64) -> str {
+    let limit: u64 = if max_bytes == 0u64 { 16000u64 } else { max_bytes }
+    let plan: BdPackPlan = bd_ptb_plan(idx, task, limit, false)
+    let empty_plan: BdPackPlan = bd_ptb_empty(plan)
+    let (empty_doc, _, _) = bd_ptb_measure(idx, task, limit, empty_plan, 0u64, false)
+    if empty_doc.len() > limit {
+        let (odoc, _, _) = bd_ptb_measure(idx, task, limit, bd_ptb_empty(plan), 1u64, false)
+        return odoc
+    }
+    let (initial_doc, _, _) = bd_ptb_measure(idx, task, limit, plan, 0u64, false)
+    let doc: str = initial_doc
+    let guard: u64 = 0u64
+    while doc.len() > limit && guard < 100000u64 {
+        if plan.body_rows.len() > 0u64 {
+            let _dropped: str = plan.body_rows.pop() ?? ""
+        } else if plan.test_rows.len() > 0u64 {
+            let _dropped: str = plan.test_rows.pop() ?? ""
+        } else if plan.caller_rows.len() > 0u64 {
+            let _dropped: str = plan.caller_rows.pop() ?? ""
+        } else if plan.sig_rows.len() > 0u64 {
+            let _dropped: str = plan.sig_rows.pop() ?? ""
+        } else {
+            break
+        }
+        let (ndoc, _, _) = bd_ptb_measure(idx, task, limit, plan, 0u64, false)
+        doc = ndoc
+        guard += 1u64
+    }
+    if doc.len() > limit {
+        let (odoc, _, _) = bd_ptb_measure(idx, task, limit, bd_ptb_empty(plan), 1u64, false)
+        return odoc
+    }
+    doc
+}
+
+/// Quota-governed task bundle as JSON; keys mirror the XML attributes plus row arrays.
+pub fn pack_task_budget_json(idx: Index, task: str, max_bytes: u64) -> str {
+    let limit: u64 = if max_bytes == 0u64 { 16000u64 } else { max_bytes }
+    let plan: BdPackPlan = bd_ptb_plan(idx, task, limit, true)
+    let empty_plan: BdPackPlan = bd_ptb_empty(plan)
+    let (empty_doc, _, _) = bd_ptb_measure(idx, task, limit, empty_plan, 0u64, true)
+    if empty_doc.len() > limit {
+        let (odoc, _, _) = bd_ptb_measure(idx, task, limit, bd_ptb_empty(plan), 1u64, true)
+        return odoc
+    }
+    let (initial_doc, _, _) = bd_ptb_measure(idx, task, limit, plan, 0u64, true)
+    let doc: str = initial_doc
+    let guard: u64 = 0u64
+    while doc.len() > limit && guard < 100000u64 {
+        if plan.body_rows.len() > 0u64 {
+            let _dropped: str = plan.body_rows.pop() ?? ""
+        } else if plan.test_rows.len() > 0u64 {
+            let _dropped: str = plan.test_rows.pop() ?? ""
+        } else if plan.caller_rows.len() > 0u64 {
+            let _dropped: str = plan.caller_rows.pop() ?? ""
+        } else if plan.sig_rows.len() > 0u64 {
+            let _dropped: str = plan.sig_rows.pop() ?? ""
+        } else {
+            break
+        }
+        let (ndoc, _, _) = bd_ptb_measure(idx, task, limit, plan, 0u64, true)
+        doc = ndoc
+        guard += 1u64
+    }
+    if doc.len() > limit {
+        let (odoc, _, _) = bd_ptb_measure(idx, task, limit, bd_ptb_empty(plan), 1u64, true)
+        return odoc
+    }
+    doc
+}

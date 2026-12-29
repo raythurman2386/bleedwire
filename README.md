@@ -148,11 +148,11 @@ isolate pure/host/MCP tests and there is no build cycle.
 | `workspace.blood` | Workspace members `src/core`, `src/host`, `src/mcp`, `vendor/blood-syntax` |
 | `src/core/package.blood` | Pure `bleedwire` package: `caps: []`, `test_caps: []`, dep `blood-syntax` |
 | `src/core/lex.blood`, `src/core/parse.blood` | Tokenizer + M0 structural Blood parser fallback |
-| `src/core/parse_exact.blood` | Exact parser adapter over vendored `blood.Surface` (core → vendor only) |
+| `src/core/parse_exact.blood` + `src/core/parse_exact/{syntax,types,expr,item}.blood` | Exact parser adapter over vendored `blood.Surface` (core → vendor only) |
 | `src/core/manifest.blood` | `package.blood` / `workspace.blood` pure-data manifest reader |
 | `src/core/index.blood` | Resolution tiers, external split, provenance/weights, weighted PPR, queries, Blood test planner |
-| `src/core/query.blood` | Outline/tree/path/connect/around/uses/exemplar/pack-task v1/metrics/quality-panel/affected/from-trace |
-| `src/core/budget.blood` | Row-shaped map/for (`--max-tokens`), signature pack, skeleton, detail, explain-rank, pack-task v2 |
+| `src/core/query.blood` + `src/core/query/{graph,context,task,quality,trace}.blood` | Outline/tree and query graph/context/task/quality/trace answers |
+| `src/core/budget.blood` + `src/core/budget/{packs,task_pack}.blood` | Row-shaped map/for (`--max-tokens`), signature pack/skeleton/detail/explain-rank, pack-task v2 |
 | `src/core/insights.blood` | Pure `--deps`, `--external-surface`, `--skipped`, `--graph-query` |
 | `src/core/clones.blood`, `src/core/slice.blood` | Token-skeleton clone groups; lexical variable slice |
 | `src/core/recall.blood`, `src/core/lego.blood`, `src/core/docdrift.blood`, `src/core/arch.blood` | Recall (index/docs), trait/service checklist, doc drift, layering rules |
@@ -166,13 +166,13 @@ isolate pure/host/MCP tests and there is no build cycle.
 | `src/host/main.blood`, `src/host/cli.blood`, `src/host/crawl.blood`, `src/host/output.blood`, `src/host/loader.blood`, `src/host/dispatch.blood` | Entry, argv/model, filesystem crawl, stdout/stderr + exit shaping, load pipeline, mode dispatch |
 | `src/host/cache_io.blood` | Environment-driven cache root, Fs cache load/store, `parse_source_cached`, `build_with_cache` |
 | `src/host/history.blood`, `src/host/doctor.blood` | Git process history answers (hotspots/co-change/owners/PR-context); doctor checks with git availability |
-| `src/host/*_tests.blood` | 5 host test files (`Stdio.Capture`, `MemFs`, `Env.Fixed`, `SystemFs`/`SystemProcess`) |
+| `src/host/*_tests.blood` | 7 host test files (`Stdio.Capture`, `MemFs`, `Env.Fixed`, `SystemFs`/`SystemProcess`) |
 | `src/mcp/package.blood` | `bleedwire.mcp`: `caps: [.Stdio]`, `test_caps: [.Stdio]`, dep core |
 | `src/mcp/server.blood`, `src/mcp/schema.blood`, `src/mcp/tools.blood` | JSON-RPC/stdio server loop, 38-tool schema catalog + arg helpers, read-only tool handlers |
-| `src/mcp/mcp_tests.blood` | MCP tests (14 tests; pure dispatch + `Stdio.Capture` loop tests) |
+| `src/mcp/{server,schema,tools}_tests.blood` | 3 MCP test files (14 tests; pure dispatch + `Stdio.Capture` loop tests) |
 | `vendor/blood-syntax/package.blood` | `blood-syntax`: vendored MIT parser subset, `caps: []`, no deps; shims + `LICENSE.blood.txt` + `README.md` |
 
-The application source tree under `src/` holds 33 modules, 24 test files, and 3 package
+The application source tree under `src/` holds 44 modules, 28 test files, and 3 package
 manifests; `vendor/blood-syntax/` holds 28 copied parser files, 2 shims, its manifest, license,
 and patch notes. Self-dogfood indexes `src` (the vendor package lives outside `src`), so
 `bleedwire src --exclude=vendor/blood-syntax` is equivalent to `bleedwire src`; the exclude
@@ -209,5 +209,5 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   quality snapshot/delta, actual edit verbs, batch, `--doctor`, `--skipped`, and cache flags are
   CLI-only. No HTTP transport, auth, pagination, or tool annotations.
 - **quality-delta** compares only against this tool's deterministic snapshot format (v1).
-- **Tests/behavior:** 151 tests pass with Blood 0.0.25 across 24 test files (`blood lint .` or
+- **Tests/behavior:** 151 tests pass with Blood 0.0.25 across 28 test files (`blood lint .` or
   each package name reports 0 findings).

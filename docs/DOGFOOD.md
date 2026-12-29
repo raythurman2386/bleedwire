@@ -66,20 +66,24 @@ After splitting the single flat package into the four-package workspace (`src/co
 files and pure/boundary tests separated:
 
 - `blood check .` → clean; `blood lint .` (and each package) → 0 findings;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **151 passed, 0 failed** (24 test
-  files; pure core tests remain host-free).
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **151 passed, 0 failed** (28 test
+  files; pure core tests remain host-free; host/MCP tests split to match module siblings).
 - Self map (`src --exclude=vendor/blood-syntax`; vendor lives outside `src/`):
-  60 files (57 parsed sources + 3 package manifests), 1,177 printable symbols, 2,584 edges,
-  **1,432 unresolved / 5,615 external**, 0 ambiguous, 0 capped. `--dead-code` → **0**.
+  75 files (72 parsed sources + 3 package manifests), 1,177 printable symbols, 2,584 edges,
+  **1,473 unresolved / 5,574 external**, 0 ambiguous, 0 capped. `--dead-code` → **0**.
   `--doctor` → 10 checks (8 ok, 0 warn, 2 info: unresolved and the 3 zero-def manifests).
-- Before/after split on the same source corpus: 42 files / 1,172 symbols / 2,582 edges /
-  1,414 unresolved before; 60 files / 1,177 symbols / 2,584 edges / 1,432 unresolved after.
+- Before/after workspace split on the same source corpus: 42 files / 1,172 symbols / 2,582
+  edges / 1,414 unresolved before; 75 files / 1,177 symbols / 2,584 edges / 1,473 unresolved
+  after (the follow-up split `query`, `budget`, `parse_exact`, and host/MCP test files into
+  cohesive internal files; external corpus outputs remained byte-identical).
   Symbol names are unchanged (the +5 definitions are test-helper copies needed because core and
   host tests are now separate packages); the remaining differences are file paths, line numbers,
   package manifests, and the split files.
 - `--affected=src/host/main.blood` → `defs='6' tests='2'`; the split host companion files
   `src/host/cli.blood` and `src/host/dispatch.blood` report `tests='8'` and `tests='7'`
   respectively, confirming CLI-layer tests. `--test-gate=parse_opts` exits `4` (4 tests).
+  Sibling-test attribution now resolves the split MCP modules: `--test-gate=mcp_tool_map`
+  reports 6 tests, `mcp_arg_str` 3, and `handle_request` 7.
 - `--quality-panel --json` → **343 risky rows** (before split: 344); signals: `many_callers` 152
   (before 153), `high_complexity` 200, `high_fan_out` 69, `long_body` 68, `untested` 0,
   `dead_candidate` 0. Untested did not regress.
@@ -88,8 +92,8 @@ files and pure/boundary tests separated:
 - `--clones` → 55 clone groups; `--doc-drift` (with plausibility filter) → 45 candidates;
   `--deps` → one namespace module (`bleedwire`) with no cross-module edges on self;
   `--external-surface` → 6,985 external call/dot references across 80 unique names.
-- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 57 misses / 57
-  stores, second run 57 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
+- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 72 misses / 72
+  stores, second run 72 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
   entry yields `load_errors=1 stores=1` and identical stdout; `--no-cache` stdout identical.
 - `--max-tokens` shaped map/`--for` outputs parse as complete XML/JSON with `withheld` /
   `over_ceiling`; omitted rows exit `3`. `--pack-task` v2 obeys its byte budget.

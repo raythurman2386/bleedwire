@@ -251,3 +251,53 @@ test "cache: build_from_parsed and build_with_cache keep output identical; warm 
         assert cache_load(root, key_r) is Option.Some(_)
     }
 }
+
+test "main: cache flags, run_cli_with_cache default/dir/no-cache, and output byte identity" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("demo.blood", "namespace demo\npub fn alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\n")?
+        std.sys.write_text("package.blood", "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n}\n")?
+        let rc0: u8 = run_cli_with_cache(["--cache-stats"], Option<str>.Some("/mc-default"))
+        let out0: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err0: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc0 == 0u8 && out0.contains("schema='bleedwire.map/v1'")
+        assert err0.contains("cache enabled=1 hits=0 misses=1 stores=1 load_errors=0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc1: u8 = run_cli_with_cache(["--cache-stats"], Option<str>.Some("/mc-default"))
+        let out1: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err1: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc1 == 0u8 && out1 == out0
+        assert err1.contains("cache enabled=1 hits=1 misses=0 stores=0 load_errors=0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2: u8 = run_cli_with_cache(["--no-cache", "--cache-stats"], Option<str>.Some("/mc-default"))
+        let out2: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err2: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc2 == 0u8 && out2 == out0
+        assert err2.contains("cache enabled=0 hits=0 misses=0 stores=0 load_errors=0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3: u8 = run_cli_with_cache(["--cache=/mc-explicit", "--cache-stats"], Option<str>.None)
+        let out3: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err3: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc3 == 0u8 && out3 == out0
+        assert err3.contains("cache enabled=1 hits=0 misses=1 stores=1 load_errors=0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4: u8 = run_cli(["--cache=/mc-explicit", "--cache-stats"])
+        let out4: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err4: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc4 == 0u8 && out4 == out0
+        assert err4.contains("cache enabled=1 hits=1 misses=0 stores=0 load_errors=0")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5: u8 = run_cli(["--cache="])
+        assert rc5 == 2u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("--cache needs a directory")
+    }
+}
