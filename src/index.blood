@@ -465,6 +465,23 @@ priv fn owner_matches(owner: str, recv: str) -> bool {
     false
 }
 
+/// True when a written qualified callee path (`b.lib.shared`, `Line.total`, `pkg.lib.f`)
+/// names this definition through its namespace/name or declared package prefix.
+priv fn qual_matches_def(d: Def, pkg_name: str, qual: str) -> bool {
+    let full: str = if d.ns.len() > 0u64 { "${d.ns}.${d.name}" } else { d.name.clone() }
+    if qual == full || qual.ends_with(".${full}") || full.ends_with(".${qual}") { return true }
+    if pkg_name.len() > 0u64 {
+        if d.ns.len() > 0u64 && d.ns != pkg_name && !d.ns.starts_with("${pkg_name}.") {
+            let pkg_full: str = "${pkg_name}.${full}"
+            if qual == pkg_full || qual.ends_with(".${pkg_full}") || pkg_full.ends_with(".${qual}") { return true }
+        } else if d.ns.len() == 0u64 {
+            let pkg_full: str = "${pkg_name}.${d.name}"
+            if qual == pkg_full || qual.ends_with(".${pkg_full}") || pkg_full.ends_with(".${qual}") { return true }
+        }
+    }
+    false
+}
+
 priv fn candidate_tier(c: u64, defs: [Def], def_file: [u64], def_pkg: [u64], def_ws: [u64], def_ns: [u64], src_file: u64, src_ns: u64, src_ns_live: bool, src_pkg: u64, src_ws: u64, src_owner: str) -> u64 {
     if def_file[c] == src_file { return 0u64 }
     if src_ns_live && def_ns[c] == src_ns { return 1u64 }
@@ -574,6 +591,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
     let def_pkg: Vec<u64> = Vec.with_capacity<u64>(n)
     let def_ws: Vec<u64> = Vec.with_capacity<u64>(n)
     let def_ns: Vec<u64> = Vec.with_capacity<u64>(n)
+    let def_pkg_name: Vec<str> = Vec.with_capacity<str>(n)
     for i in 0..n {
         let p: str = defs[i].path
         let fid: u64 = path_file.lookup_str(p) ?? 0u64
@@ -581,6 +599,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         def_pkg.push(rec_pkg[fid])
         def_ws.push(rec_ws[fid])
         def_ns.push(intern_id(mut ns_ids, defs[i].ns))
+        def_pkg_name.push(rec_pkg_name[fid].clone())
     }
     let sites: Vec<Site> = Vec.with_capacity<Site>(refs.len())
     let edges: Vec<EdgeKey> = Vec.with_capacity<EdgeKey>(refs.len())
@@ -611,15 +630,43 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
             }
             Option.Some(cands) => {
                 let cv: [u64] = cands.view_of()
-                if cv.len() == 1u64 {
-                    let to: u64 = cv[0]
+                let dotted_qual: bool = contains_dot(r.qual)
+                let matched: Vec<u64> = Vec.new()
+                if dotted_qual {
+                    for c in cv {
+                        if qual_matches_def(defs[c], def_pkg_name[c], r.qual) {
+                            matched.push(c)
+                        }
+                    }
+                }
+                let use_pool: bool = dotted_qual && matched.len() > 0u64
+                if dotted_qual && matched.len() == 0u64 {
+                    if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                        external += 1u64
+                        continue
+                    }
+                    if r.kind == "call" {
+                        // A dotted callee path that names no candidate must not fall back to a
+                        // same-name local definition.
+                        unresolved += 1u64
+                        continue
+                    }
+                }
+                let pool: Vec<u64> = if use_pool { matched } else { Vec.new<u64>() }
+                let n_pool: u64 = if use_pool { pool.len() } else { cv.len() }
+                if n_pool == 1u64 {
+                    let to: u64 = if use_pool { pool[0] } else { cv[0] }
                     if to == r.from { continue }
                     let prov: str = site_prov(r, defs.view_of(), to, false)
                     sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: 1.0f64 })
                     edges.push(EdgeKey { from: r.from, to })
                     continue
                 }
-                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), cv, r.from, r.kind == "dot", r.recv, mut chosen)
+                if use_pool {
+                    resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), pool.view_of(), r.from, r.kind == "dot", r.recv, mut chosen)
+                } else {
+                    resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), cv, r.from, r.kind == "dot", r.recv, mut chosen)
+                }
             }
         }
         if chosen.len() == 0u64 {

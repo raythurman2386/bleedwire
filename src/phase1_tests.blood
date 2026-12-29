@@ -201,3 +201,32 @@ test "phase1 blood test planner sibling naming inline tests and all_reaching" {
     assert blood_test_plan_note(true).contains("transitively")
 }
 
+
+test "phase1 qualified cross-package calls resolve to the named package target" {
+    let ws: SourceFile = SourceFile { path: "workspace.blood", text: "Workspace { members: [\"pkg/a\", \"pkg/b\"] }\n" }
+    let pa: SourceFile = SourceFile { path: "pkg/a/package.blood", text: "Package {\n    name: \"a\"\n    src: \".\"\n    deps: [Dep { name: \"b\" }]\n}\n" }
+    let pb: SourceFile = SourceFile { path: "pkg/b/package.blood", text: "Package { name: \"b\" src: \".\" }\n" }
+    let a_src: SourceFile = SourceFile { path: "pkg/a/app.blood", text: "namespace a.app\npub fn shared() -> u64 { 1u64 }\npub fn main() -> u64 {\n    b.lib.helper() + b.lib.shared() + shared()\n}\n" }
+    let b_src: SourceFile = SourceFile { path: "pkg/b/lib.blood", text: "namespace b.lib\npub fn helper() -> u64 { 2u64 }\npub fn shared() -> u64 { 3u64 }\n" }
+    let idx: Index = build([ws, pa, pb, a_src, b_src])
+    let main_id: u64 = p1_find_path(idx, "main", "pkg/a/app.blood")
+    let a_shared: u64 = p1_find_path(idx, "shared", "pkg/a/app.blood")
+    let b_shared: u64 = p1_find_path(idx, "shared", "pkg/b/lib.blood")
+    let b_helper: u64 = p1_find_path(idx, "helper", "pkg/b/lib.blood")
+    assert idx.out_adj[main_id].len() == 3u64
+    assert idx.out_adj[main_id].contains(a_shared)
+    assert idx.out_adj[main_id].contains(b_shared)
+    assert idx.out_adj[main_id].contains(b_helper)
+    assert idx.external == 0u64 && idx.unresolved == 0u64 && idx.ambiguous == 0u64
+    let target: Vec<u64> = find_defs(idx, "b.lib.shared")
+    assert target.len() == 1u64 && target[0] == b_shared
+}
+
+test "phase1 qualified external call does not bind to a same-name local definition" {
+    let pa: SourceFile = SourceFile { path: "package.blood", text: "Package {\n    name: \"a\"\n    src: \".\"\n    deps: [Dep { name: \"b\" }]\n}\n" }
+    let a_src: SourceFile = SourceFile { path: "app.blood", text: "namespace a.app\npub fn foo() -> u64 { 1u64 }\npub fn main() -> u64 {\n    b.foo()\n}\n" }
+    let idx: Index = build([pa, a_src])
+    let main_id: u64 = p1_find_path(idx, "main", "app.blood")
+    assert idx.out_adj[main_id].len() == 0u64
+    assert idx.external == 1u64 && idx.unresolved == 0u64
+}

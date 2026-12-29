@@ -8,6 +8,14 @@ behavior). The `0.1.0` line targets Blood `0.0.25`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Qualified cross-package calls (`b.lib.f`) now resolve against namespace/package-qualified
+  candidate names before package/workspace tiers, so same-named symbols in two packages are no
+  longer misattributed to the caller's package. Dotted callees that match no candidate are
+  classified external (manifest dependency/std root) or unresolved instead of binding to a
+  same-name local definition. Added regression tests (151 total).
+
 ## [0.1.0] - 2026-12-28
 
 First complete working release: a Blood-only, ripwire-style code map, analysis, and

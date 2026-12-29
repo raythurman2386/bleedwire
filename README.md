@@ -110,8 +110,13 @@ Batch mode uses `1` for any errored line (unknown verb, missing definition, or `
 - **Manifests:** `package.blood` and `workspace.blood` are data, not symbols. `Package` fields
   (`name`, `entry`, `src`, `deps`, `test_deps`) and `Workspace.members` drive package/workspace
   ownership tiers, external-call classification, and map `entry='1'` markers.
-- **Resolution and graph:** tiered heuristic resolution (same file → namespace → owner type →
-  package/workspace → all, capped at 16 with `capped=`), edge provenance (`call`, `dot`,
+- **Resolution and graph:** qualified callee paths (`b.lib.f`, `Type.method`) are matched
+  against namespace/package-qualified candidate names before tiering, so cross-package calls in
+  an indexed workspace resolve to the named package even when another package defines the same
+  symbol name; a dotted callee that matches no candidate is classified external/unresolved
+  rather than falling back to a same-name local definition. Otherwise tiered heuristic
+  resolution (same file → namespace → owner type → package/workspace → all, capped at 16 with
+  `capped=`), edge provenance (`call`, `dot`,
   `final-segment`, `impl`, `split`) and 1/fan-out weighting into weighted PageRank, `amb='K'`
   ambiguity counts per symbol, and an `external` vs `internal/unresolved` split.
 - **Cache:** per-file content-hash (BLAKE3) parse cache, enabled by default when a cache root is
