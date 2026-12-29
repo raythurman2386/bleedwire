@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host loading pipeline: crawl `.blood` files, read text, build the cached core index.
+namespace bleedwire
+
+priv struct LoadReport {
+    idx: Index,
+    skipped: Vec<SkipItem>,
+}
+
+priv fn load_index_report_cached(root: str, excludes: Vec<str>, cache_root: Option<str>, stats: CacheStats) -> (Option<LoadReport>, CacheStats) needs { std.sys.Fs, std.sys.Stdio } {
+    let (paths, skipped0) = collect_files_report(root, excludes)
+    if paths.len() == 0u64 {
+        eprint("bleedwire: no .blood files under ${root}")
+        return (Option<LoadReport>.None, stats)
+    }
+    let skipped: Vec<SkipItem> = skipped0
+    let sources: Vec<SourceFile> = Vec.with_capacity<SourceFile>(paths.len())
+    for p in move paths {
+        let t_opt: Option<str> = read_text_opt(p)
+        if t_opt is Option.None {
+            skipped.push(SkipItem { path: p, reason: "unreadable" })
+            continue
+        }
+        let t: str = t_opt ?? ""
+        sources.push(SourceFile { path: move p, text: t })
+    }
+    let (idx, stats2) = build_with_cache(sources, cache_root, stats)
+    (Option<LoadReport>.Some(LoadReport { idx, skipped }), stats2)
+}
+
+priv fn load_index_report(root: str, excludes: Vec<str>) -> Option<LoadReport> needs { std.sys.Fs, std.sys.Stdio } {
+    let (report, _stats) = load_index_report_cached(root, excludes, Option<str>.None, cache_stats_empty())
+    report
+}
+
+priv fn load_index(root: str, excludes: Vec<str>) -> Option<Index> needs { std.sys.Fs, std.sys.Stdio } {
+    if load_index_report(root, excludes) is Option.Some(r) {
+        return Option<Index>.Some(r.idx)
+    }
+    Option<Index>.None
+}

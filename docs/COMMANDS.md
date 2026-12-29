@@ -22,8 +22,11 @@ bleedwire [PATH] [FLAGS]
   skipped and disclosed as `unreadable` under `--skipped`.
 - `--exclude=SUBSTR` is repeatable and filters files and directories during the crawl: an
   entry is excluded when its full path contains `SUBSTR` or its basename equals `SUBSTR`.
-  Because matching is substring-based, `--exclude=src/syntax` also excludes
-  `src/syntax_shim.blood` and `src/syntax_codec_shim.blood`.
+  Because matching is substring-based, indexing the repository root with
+  `--exclude=vendor/blood-syntax` excludes the whole vendored parser package (including its
+  two shims). Application sources live under `src/` (`src/core`, `src/host`, `src/mcp`), so
+  self-dogfood `bleedwire src --exclude=vendor/blood-syntax` indexes the application workspace
+  and never reaches `vendor/`.
 - Value flags accept `--flag=VALUE` or `--flag VALUE`. Toggle flags are bare words only
   (`--json=true` is parsed as an unknown value flag and exits `2`). Values containing spaces
   must be quoted (e.g. `--slice='parse_opts args'`).
@@ -125,13 +128,13 @@ BLAKE3(format version `1`, parser mode `exact-first+m0-fallback`, path, source c
 stored as `<root>/v1/parse/<first2hex>/<64hex>.cache`. Manifests are read each run and never parse-cached.
 Hits, misses, stores, and corrupt/unreadable entries (`load_errors`, which are reparsed and
 rewritten) are shown by `--cache-stats`:
-`bleedwire: cache enabled=1 hits=42 misses=0 stores=0 load_errors=0` (stderr). There is no
+`bleedwire: cache enabled=1 hits=57 misses=0 stores=0 load_errors=0` (stderr). There is no
 cache prune or parallel parse; old entries stay until removed manually. Cached and uncached
 outputs are byte-identical.
 
 ```sh
-./target/bleedwire src --exclude=src/syntax --cache=/tmp/bw-cache --cache-stats --top-k=5
-./target/bleedwire src --exclude=src/syntax --no-cache --top-k=5
+./target/bleedwire src --exclude=vendor/blood-syntax --cache=/tmp/bw-cache --cache-stats --top-k=5
+./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --top-k=5
 BLEEDWIRE_CACHE_DIR=/tmp/bw-cache BLEEDWIRE_NO_CACHE=1 ./target/bleedwire src --cache-stats
 ```
 
@@ -195,7 +198,7 @@ bleedwire [PATH] --defs=json_escape
 bleedwire [PATH] --callers=parse_opts
 bleedwire [PATH] --uses=xml_escape
 bleedwire [PATH] --impact=load_index --depth=2
-bleedwire [PATH] --from-trace='src/main.blood:947'
+bleedwire [PATH] --from-trace='src/host/dispatch.blood:422'
 bleedwire [PATH] --graph-query='impact(parse_opts,1)'
 ```
 
@@ -223,7 +226,7 @@ bleedwire [PATH] --external-surface
 bleedwire [PATH] --clones=6
 bleedwire [PATH] --slice='parse_opts args'
 bleedwire [PATH] --arch=layer-rules.txt
-bleedwire [PATH] --doc-drift=src/main
+bleedwire [PATH] --doc-drift=src/host
 bleedwire [PATH] --doctor
 bleedwire [PATH] --skipped
 ```

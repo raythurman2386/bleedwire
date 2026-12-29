@@ -155,24 +155,6 @@ pub fn build_from_parsed(files: Vec<SourceFile>, parsed: Vec<Parsed>) -> Index {
     finish(move recs, move defs, move refs)
 }
 
-/// Cached build entry for the host: manifests are never parsed, other files go through
-/// `parse_source_cached` (cache root `None` = cache disabled), then `build_from_parsed`.
-pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: CacheStats) -> (Index, CacheStats) needs { std.sys.Fs } {
-    if cache_root is Option.None { return (build(files), stats) }
-    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
-    let st: CacheStats = stats
-    for i in 0..files.len() {
-        if is_manifest_path(files[i].path) {
-            parsed.push(empty_parsed())
-        } else {
-            let (p, st2) = parse_source_cached(files[i].path, files[i].text, cache_root, st)
-            st = st2
-            parsed.push(p)
-        }
-    }
-    (build_from_parsed(files, parsed), st)
-}
-
 @derive(Copy)
 priv struct EdgeKey {
     from: u64,

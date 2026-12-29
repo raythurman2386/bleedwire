@@ -1,7 +1,7 @@
 # bleedwire M1 parser / compiler-reuse research
 
 > **Status note (current snapshot):** the recommended route (vendor the `compiler/syntax`
-> subset under `src/syntax/` with the M0 fallback) is implemented; see `src/syntax/README.md`
+> subset under `vendor/blood-syntax/` with the M0 fallback) is implemented; see `vendor/blood-syntax/README.md`
 > and `THIRD-PARTY-NOTICES.md`. Manifests (`package.blood`/`workspace.blood`), edge
 > provenance/weights, `external` vs `unresolved`, the Blood-style 1-hop/sibling test planner,
 > and the per-file parse cache are also implemented. Typed resolution from exact AST facts and
@@ -435,7 +435,7 @@ rendered `text`.
   {"name":"bleedwire.parser extracts defs, ...","binding":"...","kind":"test",
    "file":"src/core_tests.blood","line":16,"depth":1},
   {"name":"bleedwire.build","binding":"bleedwire.build","kind":"fn",
-   "file":"src/index.blood","line":98,"depth":1}]}
+   "file":"src/core/index.blood","line":98,"depth":1}]}
 ```
 
 `--kind calls|types|traits|impls|all` works (`bleedwire.Def` with `--kind types` returned 31
@@ -494,7 +494,7 @@ Effort estimate: vendoring + shim ~1-2 h (done in experiment); Surface→`Parsed
 
 ### Proposed adapter interface (keeps current `Index`/`Def`/`Ref` shape)
 
-Extend `src/parse.blood` (or add `src/parse_exact.blood`; keep `parse_source(path, src) -> Parsed`
+Extend `src/core/parse.blood` (or add `src/core/parse_exact.blood`; keep `parse_source(path, src) -> Parsed`
 signature so `index.blood` needs no immediate change):
 
 ```blood
@@ -559,7 +559,7 @@ let tree = try { blood.parse(src.clone())? } catch { blood.Rejected { .. } =>
 
 Keep `lex.blood` (README says lexer; vendored parser does not need it once exact path is used,
 but M0 fallback still uses it). Add a compile-time smoke test: parse bleedwire's own
-`src/parse.blood` and assert item count/name/spans/docs, plus a fixture with closures,
+`src/core/parse.blood` and assert item count/name/spans/docs, plus a fixture with closures,
 interpolation, generics, impl/trait members, tests.
 
 ### Optional M2 enrichment via CLI (not M1 core)
@@ -602,7 +602,7 @@ Note CLI callers give def line only, not call-site line, so keep Surface spans a
 ## Appendix: experiment artifacts
 
 - `experiment/research-a/experiment/vend` — working vendored parser package
-  (`src/syntax/**` 28 files, `src/shim.blood`, `src/codec_shim.blood`, `src/main.blood` probe;
+  (`vendor/blood-syntax/**` 28 files, `src/shim.blood`, `src/codec_shim.blood`, `src/main.blood` probe;
   built `target/probe`; backup demo `src/main_demo.blood.bak`).
 - `experiment/research-a/experiment/pathdep` — standalone `.Path` compiler dep refusal.
 - `experiment/research-a/experiment/ws_pathdep` — workspace path-dep experiment

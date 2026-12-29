@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// `bleedwire` pure core: lexer/parsers, manifests, indexing/resolution/ranking, renderers,
+/// queries/analysis, edit planning, quality snapshots, and pure cache codec. No host services.
+Package {
+    name: "bleedwire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "blood-syntax", source: .Path { path: "../../vendor/blood-syntax" } }
+    ]
+    test_deps: []
+}

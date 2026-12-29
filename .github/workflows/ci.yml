@@ -55,10 +55,10 @@ jobs:
       - name: Fresh tests (no verdict cache)
         env:
           BLOOD_NO_VERDICT_CACHE: "1"
-        run: blood test .
+        run: blood test . --all-reaching
 
       - name: Lint
-        run: blood lint bleedwire
+        run: blood lint .
 
       - name: Release build
         run: |
@@ -70,7 +70,7 @@ jobs:
       - name: Map smoke (XML and JSON) + alternate deterministic compare
         run: |
           set -euo pipefail
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 > /tmp/map1.xml
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 > /tmp/map1.xml
           test -s /tmp/map1.xml
           sha256sum /tmp/map1.xml
           python3 - <<'PY'
@@ -88,11 +88,11 @@ jobs:
           PY
 
           # Alternative deterministic run: space-separated values and reversed flag order.
-          ./target/bleedwire src --top-k 5 --exclude src/syntax > /tmp/map2.xml
+          ./target/bleedwire src --top-k 5 --exclude vendor/blood-syntax > /tmp/map2.xml
           cmp /tmp/map1.xml /tmp/map2.xml
           echo "deterministic map bytes: $(wc -c < /tmp/map1.xml)"
 
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 --json > /tmp/map.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 --json > /tmp/map.json
           python3 - <<'PY'
           import json
           d = json.load(open("/tmp/map.json"))
@@ -107,7 +107,7 @@ jobs:
           set -euo pipefail
           # Row-level --max-tokens: complete JSON doc, budget fields, exit 3 when rows withheld.
           rc=0
-          ./target/bleedwire src --exclude=src/syntax --top-k=10 --max-tokens=120 --json > /tmp/shaped.json || rc=$?
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=10 --max-tokens=120 --json > /tmp/shaped.json || rc=$?
           test "$rc" -eq 3
           python3 - <<'PY'
           import json
@@ -118,7 +118,7 @@ jobs:
           assert isinstance(d["rows"], list)
           print("shape ok shown=" + str(d["shown"]) + " withheld=" + str(d["withheld"]))
           PY
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 --max-tokens=2000 > /tmp/shaped.xml
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 --max-tokens=2000 > /tmp/shaped.xml
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           root = ET.fromstring(open("/tmp/shaped.xml", "rb").read())
@@ -126,11 +126,11 @@ jobs:
           PY
 
           # New verbs: deps, doctor, graph-query, skipped, doc-drift, clones, pack-task v2.
-          ./target/bleedwire src --exclude=src/syntax --deps --json > /tmp/deps.json
-          ./target/bleedwire src --exclude=src/syntax --doctor --json > /tmp/doctor.json
-          ./target/bleedwire src --exclude=src/syntax --skipped --json > /tmp/skipped.json
-          ./target/bleedwire src --exclude=src/syntax --graph-query='callers(parse_opts)' --json > /tmp/gq.json
-          ./target/bleedwire src --exclude=src/syntax --pack-task=cache --max-bytes=3000 --json > /tmp/pack.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --deps --json > /tmp/deps.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --doctor --json > /tmp/doctor.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --skipped --json > /tmp/skipped.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --graph-query='callers(parse_opts)' --json > /tmp/gq.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --pack-task=cache --max-bytes=3000 --json > /tmp/pack.json
           python3 - <<'PY'
           import json
           deps = json.load(open("/tmp/deps.json"))
@@ -152,9 +152,9 @@ jobs:
           set -euo pipefail
           CACHE_DIR="${RUNNER_TEMP:-/tmp}/bleedwire-cache-$$"
           rm -rf "$CACHE_DIR"
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache1.xml 2> /tmp/cache1.err
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache2.xml 2> /tmp/cache2.err
-          ./target/bleedwire src --exclude=src/syntax --top-k=5 --no-cache > /tmp/nocache.xml
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache1.xml 2> /tmp/cache1.err
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache2.xml 2> /tmp/cache2.err
+          ./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5 --no-cache > /tmp/nocache.xml
           cmp /tmp/cache1.xml /tmp/cache2.xml
           cmp /tmp/cache1.xml /tmp/nocache.xml
           cmp /tmp/cache1.xml /tmp/map1.xml
@@ -173,7 +173,7 @@ jobs:
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":3,"method":"ping"}' \
             '{"jsonrpc":"2.0","id":4,"method":"exit"}' \
-            | ./target/bleedwire src --exclude=src/syntax --no-cache --mcp > /tmp/mcp.jsonl
+            | ./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --mcp > /tmp/mcp.jsonl
           python3 - <<'PY'
           import json
 
@@ -199,12 +199,12 @@ jobs:
         run: |
           set -euo pipefail
           printf 'map\ndefs VERSION\ndeps\nclones 6\npack-signatures 5\ngraph-query callers(parse_opts)\n' > /tmp/batch.txt
-          ./target/bleedwire src --exclude=src/syntax --no-cache --batch=/tmp/batch.txt > /tmp/batch.xml
+          ./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --batch=/tmp/batch.txt > /tmp/batch.xml
           grep -q "schema='bleedwire.map/v1'" /tmp/batch.xml
           grep -q "<defs name='VERSION'" /tmp/batch.xml
           grep -q "schema='bleedwire.deps/v1'" /tmp/batch.xml
           grep -q "schema='bleedwire.graph-query/v1'" /tmp/batch.xml
-          ./target/bleedwire src --exclude=src/syntax --no-cache --batch=/tmp/batch.txt --json > /tmp/batch.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --batch=/tmp/batch.txt --json > /tmp/batch.json
           python3 - <<'PY'
           import json
           d = json.load(open("/tmp/batch.json"))
@@ -221,8 +221,8 @@ jobs:
       - name: Self-dogfood gate (dead-code 0, quality-panel valid)
         run: |
           set -euo pipefail
-          ./target/bleedwire src --exclude=src/syntax --no-cache --dead-code --json > /tmp/dead.json
-          ./target/bleedwire src --exclude=src/syntax --no-cache --quality-panel --json > /tmp/panel.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --dead-code --json > /tmp/dead.json
+          ./target/bleedwire src --exclude=vendor/blood-syntax --no-cache --quality-panel --json > /tmp/panel.json
           python3 - <<'PY'
           import json
           dead = json.load(open("/tmp/dead.json"))

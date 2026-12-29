@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host stdout/stderr writers and CLI result/exit-code shaping helpers.
+namespace bleedwire
+
+priv fn eprint(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+priv fn report_missing(mode: str, query: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let _ = write_stdout("{\"of\":${json_escape(query)},\"mode\":${json_escape(mode)},\"found\":0,\"count\":0}\n")
+        return 1u8
+    }
+    let out: str = match mode {
+        "defs" => "<defs name='${xml_escape(query)}' count='0'/>\n"
+        "callers" => "<callers of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "callees" => "<callees of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "impact" => "<impact of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "test-gate" => "<test-gate of='${xml_escape(query)}' found='0' count='0'/>\n"
+        _ => "// no definition matches '${query}'\n"
+    }
+    let _ = write_stdout(out)
+    1u8
+}
+
+priv fn found_zero(out: str) -> bool {
+    out.contains("found='0'") || out.contains("\"found\":0")
+}
+
+priv fn emit_out(out: str, o: Opts, base_code: u8) -> u8 needs { std.sys.Stdio } {
+    let _limit: u64 = o.max_tokens
+    let w: u8 = write_stdout(out)
+    if w != 0u8 { return w }
+    base_code
+}
+
+priv fn bw_num_after(s: str, needle: str) -> u64 {
+    let pos: u64 = try {
+        std.text.find(s, needle)?
+    } catch {
+        std.NotFound { .. } => return 0u64
+    }
+    let i0: u64 = pos + needle.len()
+    let i: u64 = i0
+    let val: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { break }
+        val = val * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    val
+}
+
+priv fn bw_budget_base(out: str) -> u8 {
+    let w1: u64 = bw_num_after(out, "withheld='")
+    let o1: u64 = bw_num_after(out, "over_ceiling='")
+    let w2: u64 = bw_num_after(out, "\"withheld\":")
+    let o2: u64 = bw_num_after(out, "\"over_ceiling\":")
+    if w1 > 0u64 || o1 > 0u64 || w2 > 0u64 || o2 > 0u64 { 3u8 } else { 0u8 }
+}
+
+priv fn emit_found(out: str, o: Opts) -> u8 needs { std.sys.Stdio } {
+    emit_out(out, o, if found_zero(out) { 1u8 } else { 0u8 })
+}
+
+priv fn bw_file_text_for(idx: Index, path: str) -> str {
+    for f in idx.files {
+        if f.path == path { return f.text.clone() }
+    }
+    "".clone()
+}
+
+priv fn bw_read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
+    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return Option<str>.None
+        }
+        if n == 0u64 { break }
+        acc.push_bytes(chunk.view_of())
+    }
+    try {
+        Option<str>.Some(acc.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+}
+
+priv fn bw_hist_error(out: str) -> bool {
+    found_zero(out) || out.contains("error='") || out.contains("\"error\":")
+}
+
+priv fn bw_edit_hash_callers(idx: Index, id: u64) -> bool {
+    idx.in_adj[id].len() > 0u64
+}

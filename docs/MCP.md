@@ -1,7 +1,7 @@
 # MCP server guide
 
 bleedwire ships a hand-rolled stdio Model Context Protocol (MCP) server exposing **38
-read-only tools** over a bleedwire index. It speaks newline-delimited JSON-RPC 2.0 (one JSON
+read-only tools** (`src/mcp`, package `bleedwire.mcp`, `caps: [.Stdio]`) over a bleedwire index. It speaks newline-delimited JSON-RPC 2.0 (one JSON
 object per line), not `Content-Length` framing. The server has no network transport, no
 authentication, no session state, and no write tools.
 
@@ -30,7 +30,7 @@ Generic stdio client configuration (adapt to your client's schema):
   "mcpServers": {
     "bleedwire": {
       "command": "/absolute/path/to/bleedwire",
-      "args": ["/absolute/path/to/repo", "--exclude=src/syntax", "--mcp"]
+      "args": ["/absolute/path/to/repo", "--exclude=vendor/blood-syntax", "--mcp"]
     }
   }
 }
@@ -188,7 +188,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bleedwire_graph_query","arguments":{"expr":"callers(parse_opts)","json":true}}}' \
   '{"jsonrpc":"2.0","id":5,"method":"ping"}' \
   '{"jsonrpc":"2.0","id":6,"method":"exit"}' \
-  | ./target/bleedwire src --exclude=src/syntax --mcp
+  | ./target/bleedwire src --exclude=vendor/blood-syntax --mcp
 ```
 
 Responses (one per line, in order): initialize result, tools/list result (38 tools),

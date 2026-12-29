@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host-side parse cache I/O: cache-root env resolution, filesystem load/store, and cached
+/// index building. The format/key/codec live in pure `bleedwire` core (`src/core/cache.blood`).
+namespace bleedwire
+
+/// Resolve the cache root from the process environment (`BLEEDWIRE_CACHE_DIR` ->
+/// `$XDG_CACHE_HOME/bleedwire` -> `$HOME/.cache/bleedwire`).
+pub fn cache_root() -> Option<str> needs { std.sys.Env } {
+    let direct: Option<str> = std.sys.Env.var_non_empty("BLEEDWIRE_CACHE_DIR")
+    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_CACHE_HOME")
+    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+    cache_root_from(direct, xdg, home)
+}
+
+/// `BLEEDWIRE_NO_CACHE` disables the default cache unless set to `0` or `""`.
+pub fn cache_disabled_by_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLEEDWIRE_NO_CACHE") is Option.Some(v) {
+        return v != "0"
+    }
+    false
+}
+
+pub fn cache_load(root: str, key: str) -> Option<Parsed> needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return Option<Parsed>.None }
+    let path: str = cache_entry_path(root, key)
+    let data: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option<Parsed>.None
+    }
+    decode_parsed(data)
+}
+
+priv fn cache_entry_present(root: str, key: str) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = cache_entry_path(root, key)
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Best-effort atomic store (temp sibling + rename via `Fs.write_atomic`); never creates a
+/// partial entry at the final path and returns false on any filesystem failure.
+pub fn cache_store(root: str, key: str, p: Parsed) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = cache_entry_path(root, key)
+    let suffix_len: u64 = key.len() + 6u64
+    let dir: str = path[0u64..path.len() - suffix_len].clone()
+    let data: str = encode_parsed(p)
+    let bytes: [u8] = data
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Parse one file through the cache when `cache_dir` is `Some(root)` and non-empty:
+/// hit -> decoded `Parsed`; miss/corrupt -> `parse_source` plus best-effort store. `None` or
+/// empty disables the cache and leaves stats untouched.
+pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: CacheStats) -> (Parsed, CacheStats) needs { std.sys.Fs } {
+    let st: CacheStats = stats
+    if cache_dir is Option.Some(root) {
+        if root.len() > 0u64 {
+            let key: str = cache_key(path, src)
+            let hit: Option<Parsed> = cache_load(root, key)
+            if hit is Option.Some(found) {
+                st.hits += 1u64
+                return (found, st)
+            }
+            if cache_entry_present(root, key) { st.load_errors += 1u64 }
+            st.misses += 1u64
+            let parsed: Parsed = parse_source(path, src)
+            if cache_store(root, key, parsed) { st.stores += 1u64 }
+            return (parsed, st)
+        }
+    }
+    (parse_source(path, src), st)
+}
+
+/// Cached build entry for the host: manifests are never parsed, other files go through
+/// `parse_source_cached` (cache root `None` = cache disabled), then `build_from_parsed`.
+pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: CacheStats) -> (Index, CacheStats) needs { std.sys.Fs } {
+    if cache_root is Option.None { return (build(files), stats) }
+    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
+    let st: CacheStats = stats
+    for i in 0..files.len() {
+        if is_manifest_path(files[i].path) {
+            parsed.push(Parsed { defs: Vec.new<Def>(), refs: Vec.new<Ref>(), ns: "", exact: false })
+        } else {
+            let (p, st2) = parse_source_cached(files[i].path, files[i].text, cache_root, st)
+            st = st2
+            parsed.push(p)
+        }
+    }
+    (build_from_parsed(files, parsed), st)
+}

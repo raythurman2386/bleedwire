@@ -7,8 +7,9 @@
 > (`--deps`, `--external-surface`, `--graph-query`, `--clones`, `--slice`, `--arch`, `--recall`,
 > `--lego`, `--doc-drift`, `--doctor`, `--skipped`, `--detail`, `--explain-rank`,
 > `--pack-signatures`, `--skeleton`), validated edits, 38 read-only MCP tools, 38 batch verbs,
-> and 149 tests. Exit codes now include `2` for `--arch` violations, `3` for shaped map/`--for`
-> budget omissions, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. Part B's
+> and 151 tests. Exit codes now include `2` for `--arch` violations, `3` for shaped map/`--for`
+> budget omissions, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. The source
+> tree is now a workspace (`src/core`, `src/host`, `src/mcp`, `vendor/blood-syntax`); Part B's
 > measurements refer to the earlier 22-tool build; see `docs/COMMANDS.md`, `docs/RESEARCH.md`
 > §4, and `docs/RELEASE.md` for the current state and benchmark template.
 
@@ -89,8 +90,8 @@ estimates are labelled approximations; counting units are named (`--callers` cou
   the routed answer, disclosed): `src/verbs_forroute.h:12-67`, `:125-152`, `:397-455`.
 
 **bleedwire action (M0 now)**
-- Already: lexical terms + personalized PageRank teleport (`src/index.blood:334-370`), deterministic
-  top-k, `<for task= top_k=><s t= n= sc= p= k= sig=/></for>`, JSON twin (`src/render.blood:240-250`,
+- Already: lexical terms + personalized PageRank teleport (`src/core/index.blood:334-370`), deterministic
+  top-k, `<for task= top_k=><s t= n= sc= p= k= sig=/></for>`, JSON twin (`src/core/render.blood:240-250`,
   `:424-435`). This is *not* ripwire's ranker: our score is substring name×4/doc×2/sig×1/path×1 fed
   as PPR teleport; ripwire `--for` is BM25 lexical-only (no PPR) with subtoken splitting and name-exact
   lane.
@@ -148,8 +149,8 @@ estimates are labelled approximations; counting units are named (`--callers` cou
 **bleedwire action (M0)**
 - Already: `<callers ... defs= count= counts_floor='1'>` with `sites_at=` (all lines, unsorted? we
   sort in `join_lines`), `<callees ...>`, `<impact ... count= counts_floor='1'>` depth-ordered by rank
-  (`src/render.blood:175-238`; `src/main.blood:198-211`), missing-selector `found='0'` + exit 1
-  (`src/main.blood:154-169`).
+  (`src/core/render.blood:175-238`; `src/host/main.blood:198-211`), missing-selector `found='0'` + exit 1
+  (`src/host/main.blood:154-169`).
 - Cheap next: add `next=` on every header (`--uses=SYM`/`--expand=SYM`/`--test-gate=SYM`); cap
   `sites_at` at 16 and emit `sites_total=` when cut; add `amb=` per symbol from
   `idx.ambiguous` tallies (we have only total; track per-ref or per-def `amb` in `finish`); add
@@ -190,7 +191,7 @@ estimates are labelled approximations; counting units are named (`--callers` cou
 **bleedwire action (M0)**
 - Already: `--test-gate=NAME` computes transitive reverse reach to test defs and prints
   `<test-gate of= count= counts_floor='1'><s t='test' n= p=/></test-gate>`, exits 4 when tests > 0,
-  0 when none, 1 missing def (`src/main.blood:212-216`; `src/index.blood:432-449`). Note our M0 takes
+  0 when none, 1 missing def (`src/host/main.blood:212-216`; `src/core/index.blood:432-449`). Note our M0 takes
   a symbol selector, not a file list/git diff.
 - Cheap next: add `next="--test-gate"`? Keep `next=` to test command; accept `--test-gate=FILE`/list
   by resolving defs in those files and seeding `reaching_tests`; emit
@@ -479,11 +480,11 @@ estimates are labelled approximations; counting units are named (`--callers` cou
   `docs/COMMANDS.md:159-182`.
 
 **bleedwire action (M2)**
-- Our `--json` currently mirrors keys for every M0 verb (`src/render.blood:315-475`,
-  `src/main.blood:171-236`), which is a superset of ripwire's allow-list; keep it (useful) but add a
+- Our `--json` currently mirrors keys for every M0 verb (`src/core/render.blood:315-475`,
+  `src/host/main.blood:171-236`), which is a superset of ripwire's allow-list; keep it (useful) but add a
   legend/README line naming the allow-list and keep XML/JSON keys 1:1 (`t/n/sc/p/line/...` already).
   For unimplemented/unknown modes return exit 1 refusal on stderr as we do for bad selector; note
-  unknown *flag* currently exits 2 (`src/main.blood:85-88`) — match ripwire usage refusal exit 1 vs
+  unknown *flag* currently exits 2 (`src/host/main.blood:85-88`) — match ripwire usage refusal exit 1 vs
   bad flag? ripwire CLI `--help`/bad flag likely exit 1; decide and test.
 - Add global `--max-tokens` shaping: render to string, estimate tokens as `bytes / 2.36` (or simple
   conservative bytes/token formula with `fit_bytes`), binary search `top-k`/rows until fit; emit
@@ -558,7 +559,7 @@ estimates are labelled approximations; counting units are named (`--callers` cou
 - Header comment legend is data (`<!-- ripwire ... schema=... -->`) and every answer names its
   schema version (`docs/REFERENCE_GUIDE.md:384-392`); bleedwire map has a comment only in XML text
   mode; add `schema='bleedwire.X/v1'` attrs consistently (map already, others lack schema) and
-  estimate tokens (`est_tokens=`) on every answer. `src/render.blood:145-160` vs ripwire examples.
+  estimate tokens (`est_tokens=`) on every answer. `src/core/render.blood:145-160` vs ripwire examples.
 - `next=` one pasteable follow-up on enumerated roots (`docs/REFERENCE_GUIDE.md:414-415`).
 - `root=` echoes crawl root; paths relative to root (ripwire) vs our absolute/relative input paths
   (we currently print path as passed / joined; if user passes absolute, rows are absolute). Consider
@@ -618,16 +619,16 @@ Notes:
 
 #### Exact opt1 patch (all in `experiment/research-b/bench-opt`, no original edits)
 
-1. `src/lex.blood`:
+1. `src/core/lex.blood`:
    - `lex()` computes `n` before allocation and preallocates `Vec.with_capacity<Tok>(n / 3 + 16)`
      instead of `Vec.new()` (source lines 128-131) — eliminates 833 growth reallocations copying
      52 MiB of Tok arrays for ttfx.
    - take `let bs: [u8] = src` once and use `bs[i]` everywhere; `skip_double/skip_char/skip_raw/
      raw_string_at` now take `[u8]` (source lines 36-126, 133-218) — removes repeated owned-`str`
      `.byte(i)` checks per guide `docs/guide/perf.md:60`.
-2. `src/parse.blood`: reserve `defs`/`refs` in `parse_source` (`src.len()/512+8`, `src.len()/64+8`,
+2. `src/core/parse.blood`: reserve `defs`/`refs` in `parse_source` (`src.len()/512+8`, `src.len()/64+8`,
    source lines 277-288).
-3. `src/index.blood`:
+3. `src/core/index.blood`:
    - `map_push`: `index_of_str` + `push_at` in place on hit, `insert_str_view` on miss; no
      `lookup_str` Vec clone and no key clone (source 89-93).
    - `build`: take `move files`, move fields (`SourceFile`, `Parsed`, `Def`, `Ref`) instead of cloning
@@ -647,10 +648,10 @@ Notes:
 
 #### Exact parallel experiment (bench-par)
 
-- `src/index.blood`: add `pub struct ParsedFile { path: str, text: str, parsed: Parsed }` and
+- `src/core/index.blood`: add `pub struct ParsedFile { path: str, text: str, parsed: Parsed }` and
   `pub fn build_parsed(move items: Vec<ParsedFile>) -> Index` (moves parsed defs/refs/ns/text, no
   clones); keep `build` for tests.
-- `src/main.blood`: in `main`, replace sequential read loop with
+- `src/host/main.blood`: in `main`, replace sequential read loop with
   `let parsed_files = std.tasks.par_map(paths.view_of()) { p: str => let t = read_text_or_empty(p); let parsed = parse_source(p, t); ParsedFile { path: p.clone(), text: t, parsed } }`;
   `provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks }`.
 - `package.blood`: add `.Scheduler` to `caps` (required to provide `PoolTasks`).
@@ -666,9 +667,9 @@ Notes:
 ### B.3 Ranked optimization list (what to change, win, risk, exact references to original files)
 
 **1. [P0 — verified] Resolution/build allocation & copy elimination + in-place adjacency**
-- Where: `src/index.blood` `map_push` (89-93), `build`/`moved_def` (98-147), `finish` (149-252),
-  `contains_u64` (221-226), `pagerank_with` (260-285), `find_defs` (375-385); `src/lex.blood`
-  `lex` (128-221); `src/parse.blood` `parse_source` (277-289).
+- Where: `src/core/index.blood` `map_push` (89-93), `build`/`moved_def` (98-147), `finish` (149-252),
+  `contains_u64` (221-226), `pagerank_with` (260-285), `find_defs` (375-385); `src/core/lex.blood`
+  `lex` (128-221); `src/core/parse.blood` `parse_source` (277-289).
 - What: list above (view map probes, `push_at`/`insert_str_view`, move instead of clone, drop dead
   `by_type`, single-candidate fast path, slice `narrow`, in-place `Vec<Vec>` push, reuse PageRank
   buffer, `Vec.with_capacity`).
@@ -679,10 +680,10 @@ Notes:
   are inline ≤23B anyway); `by_final` capacity `n` over-allocates a little — count `fn` defs if desired.
 
 **2. [P0/P1 — algorithmic] Ambiguity blow-up: weight-split or cap candidates, then flat CSR graph**
-- Where: `src/index.blood` `finish` (170-205: one Site/edge per candidate; linear
+- Where: `src/core/index.blood` `finish` (170-205: one Site/edge per candidate; linear
   `contains_u64(out_adj[i], to)` per candidate; 2×`Vec<u64>` per def at 153-165; `Site` 48-64 B ×
-  15M), `narrow` (229-252), `pagerank_with` (265-285), graph consumers in `src/index.blood:387-449`,
-  `src/render.blood:191-238`.
+  15M), `narrow` (229-252), `pagerank_with` (265-285), graph consumers in `src/core/index.blood:387-449`,
+  `src/core/render.blood:191-238`.
 - What: monorepo stress still has 15,036,811 edges and 2.9 GB RSS after opt1 because every candidate
   of an ambiguous name becomes an edge and each membership test scans the adjacency Vec. Copy
   ripwire's policy: resolve ambiguous names to **weighted edges 1/k** (or cap at e.g. 16 candidates
@@ -699,11 +700,11 @@ Notes:
   adjacency index changes callers/impact/pagerank code. Keep deterministic pair sort order.
 
 **3. [P1] Compact `Tok` + lexer single-pass newlines (remove token string clones)**
-- Where: `src/lex.blood` `Tok` (14-20; 56 B: kind + `str` 24B + line/lo/hi), `lex` (128-221);
-  `src/parse.blood` all `t.text` uses (`tok_punct` 57-60, skip_group 108-124, skip_attr 127-137,
+- Where: `src/core/lex.blood` `Tok` (14-20; 56 B: kind + `str` 24B + line/lo/hi), `lex` (128-221);
+  `src/core/parse.blood` all `t.text` uses (`tok_punct` 57-60, skip_group 108-124, skip_attr 127-137,
   parse_dotted 139-149, scan_to_body 160-213, refs 215-242, parse_items 291-354, parse_struct 378-405,
   fields 426-450, enum 452-490, container 508-548, test 550-578, simple 580-603);
-  `src/core_tests.blood:6-14` asserts `toks[i].text`.
+  `src/core/core_tests.blood:6-14` asserts `toks[i].text`.
 - What: store `Tok { kind: u8, lo: u32, hi: u32, line: u32 }` (16 B) and read `src[lo..hi]` views via a
   helper; pass `src`/`[u8]` to parser helpers (many already take `src`, others only punctuation need
   `[u8]` or a `b0` byte); preallocate token Vec or keep reusable buffer (opt2 showed reuse alone
@@ -720,7 +721,7 @@ Notes:
   API for tests or adapt tests). No semantic change.
 
 **4. [P1 — verified] Parallel read+parse with `std.tasks`**
-- Where: `src/main.blood:238-256` (sequential read loop), `src/index.blood:98-128` (`build`),
+- Where: `src/host/main.blood:238-256` (sequential read loop), `src/core/index.blood:98-128` (`build`),
   `package.blood` caps; add `ParsedFile`/`build_parsed`; `std.tasks.par_map` signature
   `anomalyco/blood/std/tasks.blood:2600-2720`, PoolTasks docs
   `docs/guide/concurrency.md` / `blood guide concurrency`.
@@ -734,8 +735,8 @@ Notes:
   scratch buffers.
 
 **5. [P2] Query-path algorithmic fixes (`grep`, `expand`, `caller_rows`, `find_defs`)**
-- Where: `src/index.blood` `grep` (477-497), `def_at` (464-475), `expand_text` (499-514),
-  `caller_rows` (387-405), `find_defs` (375-385), `reaching_tests` (432-449); `src/render.blood`
+- Where: `src/core/index.blood` `grep` (477-497), `def_at` (464-475), `expand_text` (499-514),
+  `caller_rows` (387-405), `find_defs` (375-385), `reaching_tests` (432-449); `src/core/render.blood`
   `render_callers` (175-189), `render_grep` (275-284), `source_order` (93-103).
 - What:
   - `grep`: hoist `low_needle = ascii_lower(needle)` out of file loop (currently recomputed per
@@ -755,7 +756,7 @@ Notes:
   def with line ≤ line ≤ end_line, prefer latest start, exclude field/variant).
 
 **6. [P2] Render hot output with `std.bytes.Bytes` + no escape clones**
-- Where: `src/render.blood`: `xml_escape` 6-27 (`return s.clone()` even when no escaping),
+- Where: `src/core/render.blood`: `xml_escape` 6-27 (`return s.clone()` even when no escaping),
   `json_escape` 315-335 (allocates quoted string per attr), `fmt4` 69-75, `source_order` 93-103
   (clones `path`/`name` per row into `StrOrder`), `ranked_ids` 78-90 (sorts all n items via `Vec`
   even for top-k), `render_map`/`render_defs`/`render_callers`/etc row interpolation
@@ -774,7 +775,7 @@ Notes:
   (byte-identical output tests); `Bytes` APIs need `push_str_range`/`push_u64` from `std.bytes`.
 
 **7. [P2] `--for` lexical scoring: avoid per-query 4× lowercase per def; consider BM25/lexical-only**
-- Where: `src/index.blood` `lexical_weights` (334-365: `ascii_lower` on name/path/doc/sig for every
+- Where: `src/core/index.blood` `lexical_weights` (334-365: `ascii_lower` on name/path/doc/sig for every
   def on every query; substring `contains` over each; `query_terms` 303-320), `rank_for` (367-370,
   PPR 32 iterations).
 - What: precompute lowercase `name_l`/`path_l` once per Def (or cache in Index), skip lowercase when
@@ -789,10 +790,10 @@ Notes:
   risk low-medium (ranking changes; tests assert widget_parser > unrelated; update expected order).
 
 **8. [P3] Main/IO/crawl and build ergonomics**
-- Where: `src/main.blood` `collect_files` (120-143: recursive `Fs.list` + `std.path.join` allocation
+- Where: `src/host/main.blood` `collect_files` (120-143: recursive `Fs.list` + `std.path.join` allocation
   per entry + stack of strs), sequential read loop (250-254, covered by #4), `parse_opts` (37-99:
   clones each argv string line 41, `find_eq` scans twice), `write_stdout` (one large string already
-  good); `src/index.blood` `FileRec.lines` (computed but unused except stored; count already
+  good); `src/core/index.blood` `FileRec.lines` (computed but unused except stored; count already
   SIMD-ized in opt1), `count_lines` 61-70 (byte loop; opt1 uses `std.bytes.count_byte`).
 - What: reuse path Bytes buffers / raw DirFd walker from `anomalyco/blood/pkg/walk`
   only if `.gitignore`/hidden-dir parity is wanted later; for M0/1 use `std.path.join` but avoid
@@ -889,6 +890,6 @@ Verified by compiling/running probe in `experiment/research-b/probe` and experim
   token-reuse edit; `target/bw-opt1` and `target/bw-opt2` preserved; diff vs `bench` shows exact
   changes). Original `local/bleedwire` untouched.
 - `experiment/research-b/bench-par/` parallel read+parse experiment (`target/bw-par`),
-  `package.blood` has `.Scheduler` cap, `src/index.blood` has `ParsedFile`/`build_parsed`.
+  `package.blood` has `.Scheduler` cap, `src/core/index.blood` has `ParsedFile`/`build_parsed`.
 - `experiment/research-b/probe/` small Blood syntax/ownership probes used to verify
   `Vec<Vec>::push`, `Map` view APIs, `[u8]` views.

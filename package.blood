@@ -1,9 +1,0 @@
-/// `bleedwire`: a ripwire-style code map for Blood source trees. Blood only, written in Blood.
-/// Pure core under `src/`; host I/O lives in `main.blood`.
-Package {
-    name: "bleedwire"
-    src: "src"
-    entry: "bleedwire.main"
-    caps: [.Fs, .Stdio, .Env, .Process]
-    test_caps: [.Fs, .Stdio, .Env, .Process]
-}

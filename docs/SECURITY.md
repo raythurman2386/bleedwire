@@ -119,7 +119,7 @@ current code, not the roadmap.
   `log --name-only`, `log --format`, and `diff --name-only`. Churn/hotspots scan at most the
   last 500 commits; co-change scans at most 300. Path arguments for `co-change` and `owners`
   are passed after `--`.
-- `--pr-context=BASE` validates `BASE` in `main.blood` before invoking git: empty or
+- `--pr-context=BASE` validates `BASE` in `src/host/dispatch.blood` before invoking git: empty or
   leading-`-` values are refused with `error='invalid-base'` (exit `1`). Otherwise `BASE` is
   passed as a single argument to `git diff --name-only BASE...HEAD` (fallback `BASE`). It is
   not shell-expanded; use trusted refs/commit ids.

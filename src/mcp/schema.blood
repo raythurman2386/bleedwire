@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// MCP tool catalog (`tools/list` schemas) and JSON argument helpers.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Tool schemas
+
+priv fn mcp_tools_list() -> str {
+    let out: str = "{\"tools\":["
+    out.push(r#"{"name":"bleedwire_map","description":"Ranked call map of the indexed Blood tree (XML by default, JSON when json is true).","inputSchema":{"type":"object","properties":{"top_k":{"type":"number","description":"Maximum rows (default 200)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_defs","description":"Where a definition with this name is declared.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_callers","description":"Direct callers of a definition with call-site lines.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_callees","description":"Resolved callees of a definition.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_impact","description":"Transitive callers of a definition, depth-ordered.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"depth":{"type":"number","description":"Maximum traversal depth (default 64)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_for","description":"Rank definitions for a task with lexical seeds and personalized PageRank.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows (default 25)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_grep","description":"Literal case-insensitive text search with enclosing definition.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Literal text to search for."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["text"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_dead_code","description":"Unreferenced private or top-level functions.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_test_gate","description":"Tests that transitively reach a definition.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_expand","description":"Definition source plus callee signatures.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_outline","description":"All printable definitions grouped by file path then line.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_tree","description":"Per-directory file, definition, and call-edge summary.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_path","description":"Shortest directed call path between two definitions.","inputSchema":{"type":"object","properties":{"src":{"type":"string","description":"Source definition name or qualified name."},"dst":{"type":"string","description":"Destination definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["src","dst"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_connect","description":"Connecting subgraph joining symbols over the undirected call graph.","inputSchema":{"type":"object","properties":{"names":{"type":["string","array"],"items":{"type":"string"},"description":"Comma-separated symbol names, or an array of symbol names."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["names"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_around","description":"Target summary with callers, callees, reaching tests, and namespace neighbors.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_uses","description":"Call sites plus whole-word textual mentions of a symbol.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_exemplar","description":"Non-test definitions ranked for a task with signatures, callees, and caller counts.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows (default 10; 0 also means 10)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_task","description":"Budgeted task bundle of ranked symbols, bodies, callers, and reaching tests.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"max_bytes":{"type":"number","description":"Byte budget (default 12000; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_metrics","description":"Per-definition line count, approximate complexity, params, and fan-in/out.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_quality_panel","description":"Risky definitions ranked by count of agreeing quality signals.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_affected","description":"Definitions in files matching a path suffix plus their reaching tests.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path or path suffix to match."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["path"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_from_trace","description":"Stack-trace frames mapped to definitions in input order.","inputSchema":{"type":"object","properties":{"trace":{"type":"string","description":"Inline stack trace text containing file:line frames."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["trace"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_deps","description":"Module/package dependency graph with cycles.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_external_surface","description":"Unresolved external names referenced by call and dot refs.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_graph_query","description":"Tiny call-graph query language answer.","inputSchema":{"type":"object","properties":{"expr":{"type":"string","description":"Query expression such as callers(name)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["expr"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_clones","description":"Normalized function-body clone groups.","inputSchema":{"type":"object","properties":{"min_lines":{"type":"number","description":"Minimum body lines (default 4; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_signatures","description":"Body-elided ranked signature pack.","inputSchema":{"type":"object","properties":{"top_k":{"type":"number","description":"Maximum rows (default 50; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_skeleton","description":"All printable definitions grouped by file, signature-only.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_slice","description":"Approximate variable slice lines inside a function.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"FUNC VAR or FUNC:VAR slice spec."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["spec"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_arch","description":"Architecture layering rules over call edges with rules text passed inline.","inputSchema":{"type":"object","properties":{"rules":{"type":"string","description":"Layering rule text (deny/allow FROM -> TO lines)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["rules"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_task_budget","description":"Quota-governed task bundle within a byte budget.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"max_bytes":{"type":"number","description":"Byte budget (default 16000; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_recall","description":"Lexical recall over indexed Blood source lines and definitions.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Query terms."},"top_k":{"type":"number","description":"Maximum rows (default 10; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["query"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_lego","description":"Trait/service implementation checklist for a type.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Trait or service name."},"top_k":{"type":"number","description":"Maximum implementors shown (default 10; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_doc_drift","description":"Heuristic documented-symbol claims missing from indexed definitions.","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Optional path, definition name, or symbol filter."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_detail","description":"Detail view for a symbol at level 0 (signature), 1 (graph and doc), or 2 (body).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"level":{"type":"number","description":"Detail level 0, 1, or 2 (default 1)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_explain_rank","description":"Why-ranked score components for top task-ranked symbols.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_edit_check_strong","description":"Stronger edit-check facts for the first definition matching a name.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_edit_safety","description":"Pre-edit safety warnings for the first definition matching a name.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool argument helpers
+
+priv fn mcp_args_field(args: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    if args is .Some(a) {
+        if a.is_object() {
+            return mcp_field(a, key)
+        }
+    }
+    Option.None
+}
+
+priv fn mcp_arg_str(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.None }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_str(v)
+}
+
+priv fn mcp_arg_bool(args: Option<std.json.Value>, key: str, fallback: bool) -> Option<bool> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<bool>.Some(fallback) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_bool(v)
+}
+
+priv fn mcp_arg_u64(args: Option<std.json.Value>, key: str, fallback: u64) -> Option<u64> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<u64>.Some(fallback) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_u64(v)
+}
+
+priv fn mcp_arg_nonempty_str(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<str> = mcp_arg_str(args, key)
+    if v_opt is .Some(s) {
+        if s.len() > 0u64 { return Option.Some(s) }
+    }
+    Option<str>.None
+}
+
+priv fn mcp_arg_str_default(args: Option<std.json.Value>, key: str, fallback: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.Some(fallback.clone()) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_str(v)
+}
+
+priv fn mcp_arg_names(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.None }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    if v.is_str() {
+        let s_opt: Option<str> = mcp_as_str(v)
+        if s_opt is .Some(s) {
+            if s.len() > 0u64 { return Option.Some(s) }
+        }
+        return Option<str>.None
+    }
+    if v.is_array() {
+        let n: u64 = v.len()
+        if n == 0u64 { return Option<str>.None }
+        let joined: str = ""
+        for i in 0..n {
+            let item_opt: Option<std.json.Value> = try {
+                Option.Some(v.at(i)?)
+            } catch {
+                NotFound { .. } => Option<std.json.Value>.None
+            }
+            if item_opt is .None { return Option<str>.None }
+            let item: std.json.Value = item_opt ?? std.json.Value.Null
+            let part_opt: Option<str> = mcp_as_str(item)
+            if part_opt is .None { return Option<str>.None }
+            let part: str = part_opt ?? ""
+            if part.len() == 0u64 { return Option<str>.None }
+            if i > 0u64 { joined.push(",") }
+            joined.push(part)
+        }
+        return Option.Some(joined)
+    }
+    Option<str>.None
+}
+
+priv fn mcp_require_json(args: Option<std.json.Value>) -> Option<bool> {
+    mcp_arg_bool(args, "json", false)
+}
+
+priv fn mcp_missing(name: str) -> str {
+    "no definition matches '${name}'"
+}

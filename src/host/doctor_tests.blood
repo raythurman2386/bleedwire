@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host doctor tests: workspace/index checks and git availability.
+namespace bleedwire
+priv fn ins_test_corpus() -> Index {
+    let a_text: str = "namespace demo.core\n/// Widget.\npub struct Widget {\n    pub count: u64,\n    label: str,\n}\nenum Mode { Fast, Slow }\n/// Adds one.\npub fn helper(x: u64) -> u64 { x + 1u64 }\nfn Widget.render(w: Widget) -> u64 { helper(w.count) + ext_std() }\npub fn compute(a: u64) -> u64 { let w = Widget { count: a, label: \"x\" }; helper(a) + w.render() + ext_std() }\npub fn ping() -> u64 { pong() }\npriv fn dead_fn() -> u64 { orphan_cycle_a() + 9u64 }\npriv fn orphan_cycle_a() -> u64 { orphan_cycle_b() }\npriv fn orphan_cycle_b() -> u64 { orphan_cycle_a() }\n"
+    let b_text: str = "namespace demo.ui\npub fn run(w: Widget) -> u64 { w.render() + compute(2u64) + missing_ext() }\npub fn pong() -> u64 { ping() }\npub fn only_ui() -> u64 { run(Widget { count: 1u64, label: \"u\" }) }\n"
+    let t_text: str = "namespace demo.tests\ntest \"run works\" { let w = Widget { count: 1u64, label: \"t\" }; assert run(w) == 4u64 }\n"
+    let r_text: str = "pub fn entry() -> u64 { only_ui() }\n"
+    let u_text: str = "pub fn util_entry() -> u64 { entry() }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/a.blood", text: a_text })
+    files.push(SourceFile { path: "pkg/b.blood", text: b_text })
+    files.push(SourceFile { path: "pkg/pkg_tests.blood", text: t_text })
+    files.push(SourceFile { path: "root.blood", text: r_text })
+    files.push(SourceFile { path: "util/c.blood", text: u_text })
+    build(files)
+}
+
+priv fn ins_empty_index() -> Index {
+    build(Vec.new<SourceFile>())
+}
+test "insights: doctor reports checks for populated and empty indexes" {
+    provide { std.sys.SystemProcess } {
+        let idx: Index = ins_test_corpus()
+        let x: str = doctor_xml(idx, "")
+        assert x.contains("<doctor schema='bleedwire.doctor/v1'")
+        assert x.contains("check_count='10'")
+        assert x.contains("counts_floor='1'")
+        assert x.contains("<check name='files_indexed' status='ok'")
+        assert x.contains("<check name='symbols_indexed' status='ok'")
+        assert x.contains("<check name='edges' status='ok'")
+        assert x.contains("<check name='dead_defs' status='info'")
+        assert x.contains("<check name='git_available' status='")
+        let j: str = doctor_json(idx, "")
+        let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+        assert v.get("schema")? == std.json.Value.Str { value: "bleedwire.doctor/v1" }
+        assert v.get("check_count")? == std.json.decode<std.json.Value>("10")?
+        let checks: std.json.Value = v.get("checks")?
+        assert checks.len() == 10u64
+        assert checks.at(0)?.get("name")? == std.json.Value.Str { value: "files_indexed" }
+        assert doctor_xml(idx, "") == x
+        assert doctor_json(idx, "") == j
+
+        let empty: Index = ins_empty_index()
+        let ex: str = doctor_xml(empty, "")
+        assert ex.contains("<check name='files_indexed' status='warn'")
+        assert ex.contains("<check name='symbols_indexed' status='warn'")
+        assert ex.contains("<check name='edges' status='warn'")
+        assert ex.contains("<check name='dead_defs' status='ok'")
+        let ej: str = doctor_json(empty, "")
+        let ev: std.json.Value = std.json.decode<std.json.Value>(ej)?
+        assert ev.get("warn")? == std.json.decode<std.json.Value>("3")?
+    }
+}
+

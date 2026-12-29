@@ -1,14 +1,15 @@
 # Dogfooding bleedwire on itself
 
-Run: `./target/bleedwire src --exclude=src/syntax` (the vendored Blood compiler parser is excluded
-from self-indexing so the map covers bleedwire's own code).
+Run: `./target/bleedwire src --exclude=vendor/blood-syntax` (the vendored Blood compiler parser
+lives in `vendor/blood-syntax/`, outside `src/`, so the map covers bleedwire's own application
+workspace: `src/core`, `src/host`, and `src/mcp`).
 
 ## What the first self-run found
 
 - **Dead code (3):** `push_unique` (`index.blood`), `ex_word_is` (`parse_exact.blood`),
   `qt_count` (`query_tests.blood`). Removed using bleedwire's own
   `--safe-delete=NAME --apply`; `--dead-code` now reports **0**.
-- **No test coverage for the CLI layer:** `--affected=src/main.blood` reported `tests='0'`;
+- **No test coverage for the CLI layer:** `--affected=src/host/main.blood` reported `tests='0'`;
   quality-panel flagged `run_mode` (cc 114, 222 lines, untested), `parse_opts` (cc 57, 107
   lines, untested), and `main` (untested).
 - **Top quality hotspots:** `ex_walk_expr` in `parse_exact.blood` (cc 61, 241 lines, 4 signals),
@@ -26,11 +27,11 @@ from self-indexing so the map covers bleedwire's own code).
    `run_map_modes`, `run_report_modes`, `run_neighbor_modes`, `run_pack_modes`,
    `run_history_modes`, and `run_target_mode` (plus `run_quality_snapshot`/`run_quality_delta`,
    `run_edit_mode`, `run_batch_file`, `load_index`, `run_cli`, `run_cli_early`).
-3. **Added `src/main_tests.blood` (8 tests):** option parsing for every flag/mode/bad-flag path,
+3. **Added `src/host/main_tests.blood` (8 tests):** option parsing for every flag/mode/bad-flag path,
    map/report/neighbor/pack dispatch with `Stdio.Capture`, target modes and edit planning with
    `MemFs` + stdin capture, history snapshot/delta/git-unavailable dispatch, batch/`run_mode`/
    `load_index`/`run_cli` paths, and helper edge cases.
-   Result: `--affected=src/main.blood` reports **7 tests** (was 0); `run_mode`/`parse_opts` no
+   Result: `--affected=src/host/main.blood` reports **7 tests** (was 0); `run_mode`/`parse_opts` no
    longer carry the `untested` signal.
 4. **Quality-panel signal refinement:** `untested` now skips entry `main` and container members
    (`parent != ""`, e.g. trait/impl/service/layer members reached through dispatch), with the
@@ -50,37 +51,51 @@ from self-indexing so the map covers bleedwire's own code).
 - `blood check .` → clean; `blood lint bleedwire` → 0 findings
 - `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **75 passed, 0 failed**
 - `--dead-code` → count 0
-- `--affected=src/main.blood` → 7 tests
+- `--affected=src/host/main.blood` → 7 tests
 - `--quality-panel --json` → 198 risky rows; signals: `many_callers` 96, `high_complexity` 103,
   `high_fan_out` 36, `long_body` 33, `untested` 0 (splitting added small dispatch helpers, so
   total rows rose from 173 while the top complexity/length hotspots dropped sharply)
 - Top remaining rows: `around_xml`, `around_json`, `mcp_handle`, `parse_items`, `ranked_ids`
   (next candidates if continuing the loop).
 
-## Wave-2 self-check (current snapshot)
+## Workspace-split self-check (current snapshot)
 
-After the accuracy/scale/analysis wave (manifests, external split, weighted edges, Blood test
-planner, cache, shaping, new query/analysis verbs, validated edits, 38 MCP/batch verbs):
+After splitting the single flat package into the four-package workspace (`src/core` pure
+`bleedwire`, `src/host` `bleedwire.host`, `src/mcp` `bleedwire.mcp`, and vendored
+`vendor/blood-syntax` `blood-syntax`), with the host CLI/MCP/batch dispatch split into cohesive
+files and pure/boundary tests separated:
 
-- `blood check .` → clean; `blood lint bleedwire` → 0 findings;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test .` → **149 passed, 0 failed** (20 test files).
-- Self map (`src --exclude=src/syntax`; the substring exclude also drops the two shim files):
-  42 files, 1,169 printable symbols, 2,679 edges, **1,405 unresolved / 5,527 external**,
-  37 ambiguous, 2 capped. `--dead-code` → **0**. `--doctor` → 10 checks (7 ok, 1 warn, 2 info).
-- `--affected=src/main.blood` → `tests='8'`; `--test-gate=parse_opts` exits `4` (8 tests).
-- `--quality-panel --json` → **354 risky rows**; signals: `many_callers` 164,
-  `high_complexity` 199, `high_fan_out` 71, `long_body` 68, `untested` 0,
-  `dead_candidate` 0. Top rows include `edit_check_strong_xml`/`_json`, `detail_xml`/`_json`,
-  `around_xml`/`_json`, and `explain_rank_xml`/`_json` (4 signals each).
-- `--metrics` → 1,169 rows, 20,584 lines, 5,213 approximate complexity.
-- `--clones` → 53 clone groups; `--doc-drift` (with plausibility filter) → 41 candidates
-  (mostly env-var/file-like tokens in doc comments); `--deps` → one module (`bleedwire`) with
-  no cross-module edges on self; `--external-surface` → 80 unique external call/dot names.
-- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 42 misses / 42
-  stores, second run 42 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
+- `blood check .` → clean; `blood lint .` (and each package) → 0 findings;
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **151 passed, 0 failed** (24 test
+  files; pure core tests remain host-free).
+- Self map (`src --exclude=vendor/blood-syntax`; vendor lives outside `src/`):
+  60 files (57 parsed sources + 3 package manifests), 1,177 printable symbols, 2,584 edges,
+  **1,432 unresolved / 5,615 external**, 0 ambiguous, 0 capped. `--dead-code` → **0**.
+  `--doctor` → 10 checks (8 ok, 0 warn, 2 info: unresolved and the 3 zero-def manifests).
+- Before/after split on the same source corpus: 42 files / 1,172 symbols / 2,582 edges /
+  1,414 unresolved before; 60 files / 1,177 symbols / 2,584 edges / 1,432 unresolved after.
+  Symbol names are unchanged (the +5 definitions are test-helper copies needed because core and
+  host tests are now separate packages); the remaining differences are file paths, line numbers,
+  package manifests, and the split files.
+- `--affected=src/host/main.blood` → `defs='6' tests='2'`; the split host companion files
+  `src/host/cli.blood` and `src/host/dispatch.blood` report `tests='8'` and `tests='7'`
+  respectively, confirming CLI-layer tests. `--test-gate=parse_opts` exits `4` (4 tests).
+- `--quality-panel --json` → **343 risky rows** (before split: 344); signals: `many_callers` 152
+  (before 153), `high_complexity` 200, `high_fan_out` 69, `long_body` 68, `untested` 0,
+  `dead_candidate` 0. Untested did not regress.
+- `--metrics` → 1,177 defs, 20,723 lines, 5,244 approximate complexity (before: 1,172 / 20,655
+  / 5,244; fixed 151 test definitions unchanged).
+- `--clones` → 55 clone groups; `--doc-drift` (with plausibility filter) → 45 candidates;
+  `--deps` → one namespace module (`bleedwire`) with no cross-module edges on self;
+  `--external-surface` → 6,985 external call/dot references across 80 unique names.
+- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 57 misses / 57
+  stores, second run 57 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
   entry yields `load_errors=1 stores=1` and identical stdout; `--no-cache` stdout identical.
 - `--max-tokens` shaped map/`--for` outputs parse as complete XML/JSON with `withheld` /
   `over_ceiling`; omitted rows exit `3`. `--pack-task` v2 obeys its byte budget.
+- External-corpus golden diff (unchanged `small` = `landnav-osm` and real workspace `skywatch`)
+  is byte-identical before/after for map, `--for --json`, `--defs`, `--callers`, `--outline`,
+  `--metrics`, `--pack-task`, `--max-tokens`, MCP tools/list + 2 calls, and batch XML/JSON.
 
 ## Next loop (from the wave-2 report)
 

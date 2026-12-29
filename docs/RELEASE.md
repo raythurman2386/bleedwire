@@ -17,8 +17,8 @@ maintainer step.
 
 ```sh
 blood check .
-BLOOD_NO_VERDICT_CACHE=1 blood test .
-blood lint bleedwire
+BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching
+blood lint .
 mkdir -p target
 blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire --version
@@ -26,10 +26,10 @@ sha256sum target/bleedwire
 ```
 
 - [ ] `check` prints `ok: check`.
-- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 149 passed, 0 failed at
+- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 151 passed, 0 failed across 24 test files at
       the current `0.1.0` snapshot; do not rely on the verdict cache). Optionally also run
       `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching`.
-- [ ] `blood lint bleedwire` reports `ok: 0 lint findings` (`blood-lint.json` allowlist is
+- [ ] `blood lint .` (or each workspace package) reports `ok: 0 lint findings` (`blood-lint.json` allowlist is
       limited to `empty_catch_swallow` and `needless_clone`).
 - [ ] Release build succeeds and produces `target/bleedwire` (~3.4 MB at the current
       `0.1.0` snapshot).
@@ -49,8 +49,8 @@ samples, MCP `initialize`/`tools/list`/`ping`/`exit` via `printf` (38 tools), an
 including new verbs (`deps`, `clones`, `pack-signatures`, `graph-query`).
 
 - [ ] Two runs with different flag spelling/order are byte-identical:
-      `./target/bleedwire src --exclude=src/syntax --top-k=5` vs
-      `./target/bleedwire src --top-k 5 --exclude src/syntax` (`cmp`).
+      `./target/bleedwire src --exclude=vendor/blood-syntax --top-k=5` vs
+      `./target/bleedwire src --top-k 5 --exclude vendor/blood-syntax` (`cmp`).
 - [ ] Cache determinism: cold run `--cache=$TMP/cache --cache-stats` (misses > 0, stores > 0),
       warm run `--cache=$TMP/cache --cache-stats` (hits > 0, load_errors=0), and `--no-cache`
       run all produce identical stdout (`cmp`).
@@ -70,14 +70,15 @@ including new verbs (`deps`, `clones`, `pack-signatures`, `graph-query`).
 
 ## 3. Self-dogfood gates
 
-Run against bleedwire's own source (vendored parser excluded; note `--exclude=src/syntax`
-also excludes the two shim files, leaving 42 indexed `.blood` files):
+Run against bleedwire's own source (the vendored parser package lives outside `src/`; the
+explicit exclude is harmless, leaving 60 indexed `.blood` files: 57 parsed sources plus 3
+`package.blood` manifests and 24 test files):
 
 ```sh
-X='--exclude=src/syntax'
+X='--exclude=vendor/blood-syntax'
 ./target/bleedwire src $X --dead-code --json
 ./target/bleedwire src $X --quality-panel --json
-./target/bleedwire src $X --affected=src/main.blood
+./target/bleedwire src $X --affected=src/host/main.blood
 ./target/bleedwire src $X --metrics --json
 ./target/bleedwire src $X --doctor --json
 ./target/bleedwire src $X --skipped --json
@@ -88,14 +89,15 @@ X='--exclude=src/syntax'
 - [ ] `--dead-code --json` → `count: 0` (no unreferenced private top-level functions).
 - [ ] `--quality-panel --json` succeeds and is reviewed: record `risky` and the per-signal
       counts (`many_callers`, `high_complexity`, `high_fan_out`, `long_body`, `untested`,
-      `dead_candidate`). The wave-2 `0.1.0` self-check recorded 354 risky rows
-      (`many_callers` 164, `high_complexity` 199, `high_fan_out` 71, `long_body` 68,
-      `untested` 0, `dead_candidate` 0); explain large jumps in release notes rather than
-      treating small drift as failure.
-- [ ] `--affected=src/main.blood` reports `tests='8'` at the current snapshot (or updated
-      count if main tests changed); confirm CLI-layer tests exist.
-- [ ] `--metrics` totals reviewed (wave-2 self-check: 1,169 defs, 20,584 lines, 5,213
-      approximate complexity); `--doctor` has no unexpected `warn`; `--skipped` shows only
+      `dead_candidate`). The workspace-split `0.1.0` self-check recorded 343 risky rows
+      (`many_callers` 152, `high_complexity` 200, `high_fan_out` 69, `long_body` 68,
+      `untested` 0, `dead_candidate` 0; before the split: 344 risky, same `untested` 0);
+      explain large jumps in release notes rather than treating small drift as failure.
+- [ ] `--affected=src/host/main.blood` reports `defs='6' tests='2'` at the current snapshot;
+      the split host entry companion files report `src/host/cli.blood` (`defs='41' tests='8'`)
+      and `src/host/dispatch.blood` (`defs='23' tests='7'`), confirming CLI-layer tests exist.
+- [ ] `--metrics` totals reviewed (workspace-split self-check: 1,177 defs, 20,723 lines,
+      5,244 approximate complexity); `--doctor` has no unexpected `warn`; `--skipped` shows only
       expected exclusions; `--doc-drift` rows are reviewed for false positives; `--clones`
       top groups reviewed.
 - [ ] `--test-gate=parse_opts` exits `4`; `--doctor` reports git availability.
@@ -113,9 +115,9 @@ bleedwire binary SHA-256 `____`.
 
 | Corpus | Mode | Files | Symbols | Edges | Unresolved / External / Ambiguous / Capped | Wall time | Peak RSS | Cache hits/misses |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| bleedwire self (`src --exclude=src/syntax`) | `--no-cache` | | | | | | | — |
-| bleedwire self (`src --exclude=src/syntax`) | `--cache=DIR` cold | | | | | | | |
-| bleedwire self (`src --exclude=src/syntax`) | `--cache=DIR` warm | | | | | | | |
+| bleedwire self (`src --exclude=vendor/blood-syntax`) | `--no-cache` | | | | | | | — |
+| bleedwire self (`src --exclude=vendor/blood-syntax`) | `--cache=DIR` cold | | | | | | | |
+| bleedwire self (`src --exclude=vendor/blood-syntax`) | `--cache=DIR` warm | | | | | | | |
 | `blood-ttfx` | `--no-cache` | | | | | | | — |
 | `apps/blood-loc` | `--no-cache` | | | | | | | — |
 | Blood monorepo (all `.blood`) | `--no-cache` | | | | | | | — |
@@ -126,9 +128,9 @@ Reference historical numbers (different hardware, informational only) live in
 
 ## 5. Vendored parser pin update (only when upgrading Blood)
 
-The vendored parser under `src/syntax/` is pinned to a Blood compiler snapshot (see
-`src/syntax/README.md`, `THIRD-PARTY-NOTICES.md`, `src/syntax/LICENSE.blood.txt`). Never edit
-`src/syntax/**` for feature work. To move the pin (normally together with a Blood toolchain
+The vendored parser under `vendor/blood-syntax/` is pinned to a Blood compiler snapshot (see
+`vendor/blood-syntax/README.md`, `THIRD-PARTY-NOTICES.md`, `vendor/blood-syntax/LICENSE.blood.txt`). Never edit
+`vendor/blood-syntax/**` for feature work. To move the pin (normally together with a Blood toolchain
 upgrade):
 
 1. Choose the target Blood release tag `vX.Y.Z` and record its commit hash.
@@ -138,10 +140,10 @@ upgrade):
    `items.blood`, `nodes.blood`, `tests.blood`).
 3. Re-apply the local visibility patch: widen `priv` structs/enums and fields that are
    accessed across files to `pub` (required because the subset is built as a normal package
-   under `0.0.25`). Record the diff in `src/syntax/README.md`.
-4. Update the compatibility shims `src/syntax_shim.blood` and `src/syntax_codec_shim.blood`
+   under `0.0.25`). Record the diff in `vendor/blood-syntax/README.md`.
+4. Update the compatibility shims `vendor/blood-syntax/syntax_shim.blood` and `vendor/blood-syntax/syntax_codec_shim.blood`
    if the parser references new/changed compiler-root types or numeric-literal helpers.
-5. Update `src/syntax/README.md` (snapshot branch/commit/date, tag, files copied, patch
+5. Update `vendor/blood-syntax/README.md` (snapshot branch/commit/date, tag, files copied, patch
    notes), `THIRD-PARTY-NOTICES.md` (source and snapshot), and confirm the MIT license text
    is current.
 6. Run the full gate: `blood check .`, fresh `blood test .` (including exact-vs-M0
@@ -152,9 +154,9 @@ upgrade):
 
 ## 6. Version bump, changelog, and tag
 
-- [ ] Bump the user-visible version in `src/main.blood` (`pub const VERSION = "bleedwire X.Y.Z"`).
-- [ ] Bump the MCP `serverInfo.version` in `src/mcp.blood` (`mcp_handle` initialize response)
-      and any tests/docs that assert `0.1.0` (`src/mcp_tests.blood`, `docs/COMMANDS.md`,
+- [ ] Bump the user-visible version in `src/host/main.blood` (`pub const VERSION = "bleedwire X.Y.Z"`).
+- [ ] Bump the MCP `serverInfo.version` in `src/mcp/server.blood` (`mcp_handle` initialize response)
+      and any tests/docs that assert `0.1.0` (`src/mcp/mcp_tests.blood`, `docs/COMMANDS.md`,
       `docs/MCP.md`, `README.md` if needed).
 - [ ] Move `CHANGELOG.md` `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`; add a fresh
       empty `[Unreleased]` section; keep Added/Changed/Fixed/Removed/Security groupings.

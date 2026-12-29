@@ -1,0 +1,17 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// `bleedwire.host`: CLI entry point, argv parsing, filesystem crawl/read/write, cache I/O and
+/// directory resolution, git process calls, and stdout/stderr. Depends on core and MCP.
+Package {
+    name: "bleedwire.host"
+    version: "0.1.0"
+    src: "."
+    entry: "bleedwire.main"
+    caps: [.Fs, .Stdio, .Env, .Process]
+    test_caps: [.Fs, .Stdio, .Env, .Process]
+    deps: [
+        Dep { name: "bleedwire", source: .Path { path: "../core" } }
+        Dep { name: "bleedwire.mcp", source: .Path { path: "../mcp" }, caps: [.Stdio] }
+    ]
+    test_deps: []
+}
