@@ -60,20 +60,6 @@ pub fn cache_root_from(direct: Option<str>, xdg_cache_home: Option<str>, home: O
     Option<str>.None
 }
 
-pub fn cache_root() -> Option<str> needs { std.sys.Env } {
-    let direct: Option<str> = std.sys.Env.var_non_empty("BLEEDWIRE_CACHE_DIR")
-    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_CACHE_HOME")
-    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
-    cache_root_from(direct, xdg, home)
-}
-
-/// `BLEEDWIRE_NO_CACHE` disables the default cache unless set to `0` or `""`.
-pub fn cache_disabled_by_env() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("BLEEDWIRE_NO_CACHE") is Option.Some(v) {
-        return v != "0"
-    }
-    false
-}
 
 pub fn cache_key_valid(key: str) -> bool {
     if key.len() != 64u64 { return false }
@@ -331,67 +317,3 @@ pub fn decode_parsed(data: str) -> Option<Parsed> {
 // ---------------------------------------------------------------------------------------------
 // Host I/O and parse integration
 
-/// Read and strictly decode one entry; absent, unreadable, or malformed all answer `None`.
-pub fn cache_load(root: str, key: str) -> Option<Parsed> needs { std.sys.Fs } {
-    if !cache_key_valid(key) { return Option<Parsed>.None }
-    let path: str = cache_entry_path(root, key)
-    let data: str = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return Option<Parsed>.None
-    }
-    decode_parsed(data)
-}
-
-priv fn cache_entry_present(root: str, key: str) -> bool needs { std.sys.Fs } {
-    if !cache_key_valid(key) { return false }
-    let path: str = cache_entry_path(root, key)
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-/// Best-effort atomic store (temp sibling + rename via `Fs.write_atomic`); never creates a
-/// partial entry at the final path and returns false on any filesystem failure.
-pub fn cache_store(root: str, key: str, p: Parsed) -> bool needs { std.sys.Fs } {
-    if !cache_key_valid(key) { return false }
-    let path: str = cache_entry_path(root, key)
-    let base: str = std.path.join(root, CACHE_VERSION_DIR)
-    let parse_dir: str = std.path.join(base, CACHE_PARSE_DIR)
-    let shard: str = key[0u64..2u64].clone()
-    let dir: str = std.path.join(parse_dir, shard)
-    let data: str = encode_parsed(p)
-    let bytes: [u8] = data
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write_atomic(path, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-/// Parse one file through the cache when `cache_dir` is `Some(root)` and non-empty:
-/// hit -> decoded `Parsed`; miss/corrupt -> `parse_source` plus best-effort store. `None` or
-/// empty disables the cache and leaves stats untouched.
-pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: CacheStats) -> (Parsed, CacheStats) needs { std.sys.Fs } {
-    let st: CacheStats = stats
-    if cache_dir is Option.Some(root) {
-        if root.len() > 0u64 {
-            let key: str = cache_key(path, src)
-            let hit: Option<Parsed> = cache_load(root, key)
-            if hit is Option.Some(found) {
-                st.hits += 1u64
-                return (found, st)
-            }
-            if cache_entry_present(root, key) { st.load_errors += 1u64 }
-            st.misses += 1u64
-            let parsed: Parsed = parse_source(path, src)
-            if cache_store(root, key, parsed) { st.stores += 1u64 }
-            return (parsed, st)
-        }
-    }
-    (parse_source(path, src), st)
-}

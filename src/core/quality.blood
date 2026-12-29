@@ -1,0 +1,550 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure quality snapshot/delta answers over a bleedwire index: approximate line complexity,
+/// per-definition metrics, deterministic keys, and the regression-gate comparison.
+namespace bleedwire
+
+priv const HIST_QUALITY_SCHEMA: str = "bleedwire.quality/v1"
+priv const HIST_DELTA_SCHEMA: str = "bleedwire.quality-delta/v1"
+
+priv fn hist_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn hist_is_cc_word(w: str) -> bool {
+    w == "if" || w == "match" || w == "for" || w == "while" || w == "loop" || w == "catch"
+}
+
+/// Approximate cyclomatic complexity of one source line: decision keywords plus `&&` / `||`.
+/// Strings, char literals and `//` comments on the line are skipped; this is a heuristic, not a parse.
+priv fn hist_cc_line(line: str) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let cc: u64 = 0u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            break
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                let q: u8 = line.byte(i)
+                if q == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if q == '"' {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let q: u8 = line.byte(i)
+                if q == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if q == '\'' {
+                    break
+                }
+            }
+            continue
+        }
+        if hist_is_ident_byte(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && hist_is_ident_byte(line.byte(i)) {
+                i += 1u64
+            }
+            let w: str = line[start..i].clone()
+            if hist_is_cc_word(w) {
+                cc = cc + 1u64
+            }
+            continue
+        }
+        if b == '&' && i + 1u64 < n && line.byte(i + 1u64) == '&' {
+            cc = cc + 1u64
+            i += 2u64
+            continue
+        }
+        if b == '|' && i + 1u64 < n && line.byte(i + 1u64) == '|' {
+            cc = cc + 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    cc
+}
+
+/// Per-file prefix sums of approximate line complexity; `pref[k]` is the sum over the first k lines.
+pub fn hist_cc_prefix(idx: Index) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(idx.files.len())
+    for fi in 0..idx.files.len() {
+        let text: str = idx.files[fi].text.clone()
+        let lines: Vec<str> = text.split("\n")
+        let pref: Vec<u64> = Vec.with_capacity(lines.len() + 1u64)
+        pref.push(0u64)
+        let acc: u64 = 0u64
+        for j in 0..lines.len() {
+            acc = acc + hist_cc_line(lines[j])
+            pref.push(acc)
+        }
+        out.push(pref)
+    }
+    out
+}
+
+/// Approximate complexity over the inclusive 1-based line range `[line..end_line]` of a file.
+pub fn hist_def_cc(pref: [u64], line: u64, end_line: u64) -> u64 {
+    let n: u64 = pref.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let total: u64 = n - 1u64
+    let lo0: u64 = if line > 0u64 { line - 1u64 } else { 0u64 }
+    let lo: u64 = if lo0 > total { total } else { lo0 }
+    let hi0: u64 = if end_line < line { line } else { end_line }
+    let hi: u64 = if hi0 > total { total } else { hi0 }
+    if hi > lo {
+        pref[hi] - pref[lo]
+    } else {
+        0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quality snapshot and delta
+
+priv struct HistQualityRow {
+    key: str,
+    path: str,
+    kind: str,
+    name: str,
+    lines: u64,
+    cc: u64,
+    fan_in: u64,
+    fan_out: u64,
+    has_test: u64,
+}
+
+/// `has_test[i]` is true when definition `i` is a test or is transitively called by a test.
+priv fn hist_tested_flags(idx: Index) -> Vec<bool> {
+    let n: u64 = idx.defs.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if idx.defs[i].kind == "test" {
+            seen[i] = true
+            stack.push(i)
+        }
+    }
+    while stack.len() > 0u64 {
+        let u: u64 = stack.pop() ?? 0u64
+        for v in idx.out_adj[u] {
+            if !seen[v] {
+                seen[v] = true
+                stack.push(v)
+            }
+        }
+    }
+    seen
+}
+
+priv fn hist_quality_rows(idx: Index) -> Vec<HistQualityRow> {
+    let tested: Vec<bool> = hist_tested_flags(idx)
+    let prefix: Vec<Vec<u64>> = hist_cc_prefix(idx)
+    let fmap: Map<str, u64> = Map.new()
+    for fi in 0..idx.files.len() {
+        fmap.insert(idx.files[fi].path.clone(), fi)
+    }
+    let key_counts: Map<str, u64> = Map.new()
+    let rows: Vec<HistQualityRow> = Vec.with_capacity(idx.defs.len())
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        let base: str = "${d.path}\t${d.kind}\t${d.name}"
+        let seen_n: u64 = key_counts.lookup_str(base) ?? 0u64
+        let key: str = if seen_n == 0u64 { base.clone() } else { "${base}#${seen_n}" }
+        key_counts.insert(base.clone(), seen_n + 1u64)
+        let span: u64 = if d.end_line >= d.line { d.end_line - d.line + 1u64 } else { 1u64 }
+        let cc: u64 = 0u64
+        if fmap.lookup_str(d.path) is Option.Some(fi) {
+            cc = hist_def_cc(prefix[fi].view_of(), d.line, d.end_line)
+        }
+        let has_test: u64 = if tested[i] { 1u64 } else { 0u64 }
+        rows.push(HistQualityRow {
+            key,
+            path: d.path.clone(),
+            kind: d.kind.clone(),
+            name: d.name.clone(),
+            lines: span,
+            cc,
+            fan_in: idx.in_adj[i].len(),
+            fan_out: idx.out_adj[i].len(),
+            has_test,
+        })
+    }
+    rows
+}
+
+/// Per-definition quality baseline snapshot as valid JSON (one flat definition object per line):
+/// stable keys are `path<TAB>kind<TAB>name`, with `#N` suffixes for duplicate keys in source order.
+pub fn quality_snapshot_json(idx: Index) -> str {
+    let rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let out: str = "{\n\"schema\":\"${HIST_QUALITY_SCHEMA}\",\n\"version\":1,\n\"count\":${rows.len()},\n\"defs\":[\n"
+    for i in 0..rows.len() {
+        let r: HistQualityRow = rows[i]
+        out.push("{\"key\":${json_escape(r.key)},\"path\":${json_escape(r.path)},\"kind\":${json_escape(r.kind)},\"name\":${json_escape(r.name)},\"lines\":${r.lines},\"approx_cc\":${r.cc},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"has_test\":${r.has_test}}")
+        if i + 1u64 < rows.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn hist_find_from(line: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        Option.Some(std.text.find_from(line, needle, from)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+priv fn hist_json_string_field(line: str, field: str) -> Option<str> {
+    let needle: str = "\"${field}\":"
+    let p: Option<u64> = hist_find_from(line, needle, 0u64)
+    if p is Option.None {
+        return Option.None
+    }
+    let at: u64 = (p ?? 0u64) + needle.len()
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i = i + 1u64
+    }
+    if i >= n || line.byte(i) != '"' {
+        return Option.None
+    }
+    i = i + 1u64
+    let out: str = ""
+    let seg: u64 = i
+    let done: bool = false
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '"' {
+            if i > seg {
+                out.push(line[seg..i])
+            }
+            done = true
+            break
+        }
+        if b == '\\' {
+            if i + 1u64 >= n {
+                return Option.None
+            }
+            if i > seg {
+                out.push(line[seg..i])
+            }
+            let e: u8 = line.byte(i + 1u64)
+            if e == 'n' {
+                out.push("\n")
+            } else if e == 'r' {
+                out.push("\r")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == '"' {
+                out.push("\"")
+            } else if e == '\\' {
+                out.push("\\")
+            } else if e == '/' {
+                out.push("/")
+            } else {
+                return Option.None
+            }
+            i = i + 2u64
+            seg = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if !done {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+priv fn hist_json_u64_field(line: str, field: str) -> Option<u64> {
+    let needle: str = "\"${field}\":"
+    let p: Option<u64> = hist_find_from(line, needle, 0u64)
+    if p is Option.None {
+        return Option.None
+    }
+    let at: u64 = (p ?? 0u64) + needle.len()
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i = i + 1u64
+    }
+    let start: u64 = i
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b >= '0' && b <= '9' {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i == start {
+        return Option.None
+    }
+    let digits: str = line[start..i].clone()
+    try {
+        Option.Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn hist_parse_quality_line(line: str) -> Option<HistQualityRow> {
+    let key_o: Option<str> = hist_json_string_field(line, "key")
+    if key_o is Option.None {
+        return Option.None
+    }
+    let path_o: Option<str> = hist_json_string_field(line, "path")
+    if path_o is Option.None {
+        return Option.None
+    }
+    let kind_o: Option<str> = hist_json_string_field(line, "kind")
+    if kind_o is Option.None {
+        return Option.None
+    }
+    let name_o: Option<str> = hist_json_string_field(line, "name")
+    if name_o is Option.None {
+        return Option.None
+    }
+    let lines_o: Option<u64> = hist_json_u64_field(line, "lines")
+    if lines_o is Option.None {
+        return Option.None
+    }
+    let cc_o: Option<u64> = hist_json_u64_field(line, "approx_cc")
+    if cc_o is Option.None {
+        return Option.None
+    }
+    let fi_o: Option<u64> = hist_json_u64_field(line, "fan_in")
+    if fi_o is Option.None {
+        return Option.None
+    }
+    let fo_o: Option<u64> = hist_json_u64_field(line, "fan_out")
+    if fo_o is Option.None {
+        return Option.None
+    }
+    let ht_o: Option<u64> = hist_json_u64_field(line, "has_test")
+    if ht_o is Option.None {
+        return Option.None
+    }
+    Option.Some(HistQualityRow {
+        key: key_o ?? "",
+        path: path_o ?? "",
+        kind: kind_o ?? "",
+        name: name_o ?? "",
+        lines: lines_o ?? 0u64,
+        cc: cc_o ?? 0u64,
+        fan_in: fi_o ?? 0u64,
+        fan_out: fo_o ?? 0u64,
+        has_test: ht_o ?? 0u64,
+    })
+}
+
+priv fn hist_parse_baseline(baseline: str) -> Option<Vec<HistQualityRow>> {
+    let schema_o: Option<str> = hist_json_string_field(baseline, "schema")
+    if schema_o is Option.None {
+        return Option.None
+    }
+    let schema: str = schema_o ?? ""
+    if schema != HIST_QUALITY_SCHEMA {
+        return Option.None
+    }
+    let version_o: Option<u64> = hist_json_u64_field(baseline, "version")
+    if version_o is Option.None {
+        return Option.None
+    }
+    if (version_o ?? 0u64) != 1u64 {
+        return Option.None
+    }
+    let count_o: Option<u64> = hist_json_u64_field(baseline, "count")
+    if count_o is Option.None {
+        return Option.None
+    }
+    let declared: u64 = count_o ?? 0u64
+    if !baseline.contains("\"defs\":") {
+        return Option.None
+    }
+    let rows: Vec<HistQualityRow> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let lines: Vec<str> = baseline.split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if !t.starts_with("{\"key\":") {
+            continue
+        }
+        let row_o: Option<HistQualityRow> = hist_parse_quality_line(t)
+        if row_o is Option.None {
+            return Option.None
+        }
+        let row: HistQualityRow = row_o ?? HistQualityRow {
+            key: "", path: "", kind: "", name: "", lines: 0u64, cc: 0u64, fan_in: 0u64, fan_out: 0u64, has_test: 0u64,
+        }
+        if seen.lookup_str(row.key) is Option.Some(_) {
+            return Option.None
+        }
+        seen.insert(row.key.clone(), 1u64)
+        rows.push(row)
+    }
+    if rows.len() != declared {
+        return Option.None
+    }
+    Option.Some(rows)
+}
+
+priv struct HistDeltaRow {
+    path: str,
+    kind: str,
+    name: str,
+    key: str,
+    d_lines: i64,
+    d_cc: i64,
+    d_fan_in: i64,
+    d_fan_out: i64,
+    d_has_test: i64,
+}
+
+impl std.Eq for HistDeltaRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.key == b.key }
+}
+
+impl std.Ord for HistDeltaRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.path != b.path {
+            return std.Ord.cmp(a.path, b.path)
+        }
+        if a.name != b.name {
+            return std.Ord.cmp(a.name, b.name)
+        }
+        if a.kind != b.kind {
+            return std.Ord.cmp(a.kind, b.kind)
+        }
+        std.Ord.cmp(a.key, b.key)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn hist_delta_u64(cur: u64, base: u64) -> i64 {
+    if cur >= base {
+        (cur - base).to_i64()
+    } else {
+        -(base - cur).to_i64()
+    }
+}
+
+priv struct HistDeltaFold {
+    rows: Vec<HistDeltaRow>,
+    new_count: u64,
+    removed_count: u64,
+}
+
+priv fn hist_compute_delta(cur_rows: Vec<HistQualityRow>, base_rows: Vec<HistQualityRow>) -> HistDeltaFold {
+    let base_ix: Map<str, u64> = Map.new()
+    for i in 0..base_rows.len() {
+        base_ix.insert(base_rows[i].key.clone(), i)
+    }
+    let cur_keys: Map<str, u64> = Map.new()
+    for i in 0..cur_rows.len() {
+        cur_keys.insert(cur_rows[i].key.clone(), i)
+    }
+    let rows: Vec<HistDeltaRow> = Vec.new()
+    let new_count: u64 = 0u64
+    for i in 0..cur_rows.len() {
+        let cur: HistQualityRow = cur_rows[i]
+        if base_ix.lookup_str(cur.key) is Option.Some(bi) {
+            let base: HistQualityRow = base_rows[bi]
+            let d_lines: i64 = hist_delta_u64(cur.lines, base.lines)
+            let d_cc: i64 = hist_delta_u64(cur.cc, base.cc)
+            let d_fan_in: i64 = hist_delta_u64(cur.fan_in, base.fan_in)
+            let d_fan_out: i64 = hist_delta_u64(cur.fan_out, base.fan_out)
+            let d_has_test: i64 = hist_delta_u64(cur.has_test, base.has_test)
+            if d_lines > 0i64 || d_cc > 0i64 || d_fan_in > 0i64 || d_fan_out > 0i64 || d_has_test < 0i64 {
+                rows.push(HistDeltaRow {
+                    path: cur.path.clone(),
+                    kind: cur.kind.clone(),
+                    name: cur.name.clone(),
+                    key: cur.key.clone(),
+                    d_lines,
+                    d_cc,
+                    d_fan_in,
+                    d_fan_out,
+                    d_has_test,
+                })
+            }
+        } else {
+            new_count = new_count + 1u64
+        }
+    }
+    rows.sort()
+    let removed_count: u64 = 0u64
+    for i in 0..base_rows.len() {
+        if cur_keys.lookup_str(base_rows[i].key) is Option.None {
+            removed_count = removed_count + 1u64
+        }
+    }
+    HistDeltaFold { rows, new_count, removed_count }
+}
+
+/// Compare the current index quality snapshot with `baseline_json` (from `quality_snapshot_json`).
+/// Reports definitions whose lines, complexity, fan-in/fan-out increased or whose test coverage
+/// regressed; new definitions are disclosed as `new_count` and never counted as debt.
+pub fn quality_delta_xml(idx: Index, baseline_json: str) -> str {
+    let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
+    if parsed is Option.None {
+        return "<quality-delta error='bad-baseline' count='0'/>\n"
+    }
+    let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
+    let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let out: str = ""
+    out.push("<quality-delta schema='${HIST_DELTA_SCHEMA}' baseline='${HIST_QUALITY_SCHEMA}' baseline_count='${base_rows.len()}' current_count='${idx.defs.len()}' new_count='${fold.new_count}' removed_count='${fold.removed_count}' count='${fold.rows.len()}' counts_floor='1'>\n")
+    for i in 0..fold.rows.len() {
+        let r: HistDeltaRow = fold.rows[i]
+        out.push("<row p='${xml_escape(r.path)}' t='${r.kind}' n='${xml_escape(r.name)}' key='${xml_escape(r.key)}' d_lines='${r.d_lines}' d_cc='${r.d_cc}' d_fan_in='${r.d_fan_in}' d_fan_out='${r.d_fan_out}' d_has_test='${r.d_has_test}'/>\n")
+    }
+    out.push("</quality-delta>\n")
+    out
+}
+
+/// JSON mirror of `quality_delta_xml`.
+pub fn quality_delta_json(idx: Index, baseline_json: str) -> str {
+    let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
+    if parsed is Option.None {
+        return "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"error\":\"bad-baseline\",\"count\":0,\"rows\":[]}\n"
+    }
+    let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
+    let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let out: str = "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"baseline\":\"${HIST_QUALITY_SCHEMA}\",\"baseline_count\":${base_rows.len()},\"current_count\":${idx.defs.len()},\"new_count\":${fold.new_count},\"removed_count\":${fold.removed_count},\"count\":${fold.rows.len()},\"rows\":["
+    for i in 0..fold.rows.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let r: HistDeltaRow = fold.rows[i]
+        out.push("{\"p\":${json_escape(r.path)},\"t\":${json_escape(r.kind)},\"n\":${json_escape(r.name)},\"key\":${json_escape(r.key)},\"d_lines\":${r.d_lines},\"d_cc\":${r.d_cc},\"d_fan_in\":${r.d_fan_in},\"d_fan_out\":${r.d_fan_out},\"d_has_test\":${r.d_has_test}}")
+    }
+    out.push("]}\n")
+    out
+}

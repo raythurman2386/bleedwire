@@ -5,8 +5,9 @@ CLI + MCP for Blood source trees — exact vendored compiler parser with M0 fall
 awareness (`package.blood`/`workspace.blood`), external/unresolved split, weighted PageRank
 with edge provenance and `amb=` disclosure, Blood-aligned test planner, per-file BLAKE3 parse
 cache, row-shaped `--max-tokens` map/`--for`, quota-governed pack-task v2, 60+ flags, 38
-read-only MCP tools, 38 batch verbs, git history, exact-parser-validated edit planning, 149
-tests across 20 test files, 0 lint findings. Still open: typed/K2 resolution, parallel
+read-only MCP tools, 38 batch verbs, git history, exact-parser-validated edit planning, 151
+tests across 24 test files, 0 lint findings, and a four-package workspace split (pure core,
+host CLI, MCP, vendored parser). Still open: typed/K2 resolution, parallel
 parse, manifest/graph cache and prune, post-apply compiler gate, HTTP MCP, evals/bench gates.
 
 This roadmap is ordered by dependency and user value. Effort is relative (S = days, M = 1–2

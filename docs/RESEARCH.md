@@ -134,10 +134,10 @@ compiler K2 store (`~/.cache/blood/v1/ws/.../k2`, internal store_v2 format). Pat
 fails on version skew/trust (compiler is 1,132 files / 766k LOC, dev uses newer std APIs); the
 K2 store is not a stable standalone format. The working route is now integrated:
 
-- `src/syntax/` vendors 28 Blood `compiler/syntax` files (~12.8k LOC, MIT, snapshot/patch notes
-  in `THIRD-PARTY-NOTICES.md`) with two small compatibility shims (`src/syntax_shim.blood`,
-  `src/syntax_codec_shim.blood`); only `priv` declarations were widened to `pub` for 0.0.25.
-- `src/parse_exact.blood` adapts `Surface` (items, members, fields, variants, impl/member owner
+- `vendor/blood-syntax/` vendors 28 Blood `compiler/syntax` files (~12.8k LOC, MIT, snapshot/patch notes
+  in `THIRD-PARTY-NOTICES.md`) with two small compatibility shims (`vendor/blood-syntax/syntax_shim.blood`,
+  `vendor/blood-syntax/syntax_codec_shim.blood`); only `priv` declarations were widened to `pub` for 0.0.25.
+- `src/core/parse_exact.blood` adapts `Surface` (items, members, fields, variants, impl/member owner
   types, docs, attrs, expression and type arenas, byte spans) to the existing `Parsed`/`Def`/
   `Ref` contract, adding `span_lo`/`span_hi`/`attrs` and `Parsed.exact`.
 - `parse_source` tries the exact parser first and falls back to `parse_source_scan` (M0) on
@@ -150,7 +150,7 @@ the vendored compiler parser is exact, in Blood, and compiles as a normal packag
 
 ### 3.4 Data model
 
-Implemented in `src/parse.blood` and `src/index.blood`:
+Implemented in `src/core/parse.blood` and `src/core/index.blood`:
 
 ```text
 Def { name, final_name, kind, ns, path, parent, line, end_line, vis, doc, sig, is_method }
@@ -221,7 +221,7 @@ generated-from-`@derive` marks.
 | `--pr-context`, `--merge-scout`, `--situ`, `--owners`, `--cochange` | git history + changed-file call graph seeds | pr-context/owners/cochange done; merge-scout/situ future |
 | `--from-trace`, `--run-trace` | parse compiler/backtrace frames (`path:line`), map to defs via `def_at` | from-trace done; run-trace future |
 | `--scan-skill(s)` | json/grammar heuristics; optional, Blood-only repo skills use `skills/blood` | M3 (optional) |
-| MCP server (38 tools) | hand-rolled stdio JSON-RPC in `src/mcp.blood`; same renderers as CLI; keep CLI primary | done (read-only tools, 4 MiB line bound) |
+| MCP server (38 tools) | hand-rolled stdio JSON-RPC in `src/mcp/server.blood`; same renderers as CLI; keep CLI primary | done (read-only tools, 4 MiB line bound) |
 | `--json` | JSON allow-list mirror of XML | done across verbs |
 | Edit verbs / safe-delete / slice | byte-span replace/insert/delete + line fallback; lexical slice | done (syntax-validated edits; lexical slice) |
 | `--arch`, `--doc-drift`, `--flags` | layering rules file; `///` docs vs defs; `--flags` not implemented | arch/doc-drift done; flags future |
@@ -248,7 +248,7 @@ generated-from-`@derive` marks.
 
 ### 3.9 MCP and agent integration
 
-`src/mcp.blood` implements the MCP stdio front door directly (newline-delimited JSON-RPC 2.0
+`src/mcp/server.blood` implements the MCP stdio front door directly (newline-delimited JSON-RPC 2.0
 over a bounded 4 MiB line reader) rather than depending on `pkg/mcp`. It exposes 38 read-only
 tools over the same renderers as the CLI: `bleedwire_map`, `bleedwire_defs`, `bleedwire_callers`,
 `bleedwire_callees`, `bleedwire_impact`, `bleedwire_for`, `bleedwire_grep`,
@@ -270,30 +270,35 @@ edits, agent configs remains future work.
 
 Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT syntax parser):
 
-- `src/lex.blood`, `src/parse.blood`, `src/parse_exact.blood`, `src/syntax/**` — exact-first
+- `src/core/lex.blood`, `src/core/parse.blood`, `src/core/parse_exact.blood`, `vendor/blood-syntax/**` — exact-first
   Blood parser with M0 fallback, byte spans, attrs, docs, receiver/owner hints.
-- `src/manifest.blood` — pure-data `package.blood`/`workspace.blood` reader (names, entries, deps, members).
-- `src/index.blood` — tiered resolution with manifest ownership (same file → namespace → owner
+- `src/core/manifest.blood` — pure-data `package.blood`/`workspace.blood` reader (names, entries, deps, members).
+- `src/core/index.blood` — tiered resolution with manifest ownership (same file → namespace → owner
   type → package/workspace → all), `external` vs `unresolved` split, edge provenance and weights,
   weighted + personalized PageRank, `amb` counts, Blood-aligned test planner (`blood_test_plan`),
   core queries.
-- `src/query.blood` — outline, tree, path, connect, around, uses, exemplar, classic pack-task,
+- `src/core/query.blood` — outline, tree, path, connect, around, uses, exemplar, classic pack-task,
   metrics, quality-panel, affected, from-trace.
-- `src/budget.blood` — row-shaped map/`--for` (`--max-tokens`), signature pack, skeleton, detail,
+- `src/core/budget.blood` — row-shaped map/`--for` (`--max-tokens`), signature pack, skeleton, detail,
   explain-rank, quota-governed pack-task v2.
-- `src/insights.blood` — `--deps`, `--external-surface`, `--doctor`, `--skipped`, `--graph-query`.
-- `src/clones.blood`, `src/slice.blood`, `src/recall.blood`, `src/lego.blood`, `src/docdrift.blood`,
-  `src/arch.blood` — clone groups, lexical slice, recall (index/docs), trait/service checklist,
-  doc-drift heuristic, layering rules gate.
-- `src/history.blood` — git hotspots, co-change, owners, PR context (validated base), quality
-  snapshot + delta.
-- `src/edit.blood`, `src/edit_verify.blood` — byte-span/line edit planning, exact-parser
+- `src/core/insights.blood` — pure `--deps`, `--external-surface`, `--skipped`, `--graph-query`;
+  `src/host/doctor.blood` adds the git-aware `--doctor` checks.
+- `src/core/clones.blood`, `src/core/slice.blood`, `src/core/recall.blood`, `src/core/lego.blood`, `src/core/docdrift.blood`,
+  `src/core/arch.blood` — clone groups, lexical slice, recall (index/docs), trait/service checklist,
+  doc-drift heuristic, layering rules gate; `src/core/quality.blood` owns the pure quality
+  snapshot/delta.
+- `src/host/history.blood` — git hotspots, co-change, owners, PR context (validated base).
+- `src/core/edit.blood`, `src/core/edit_verify.blood` — byte-span/line edit planning, exact-parser
   validation + diff preview, strong edit-check, edit-safety.
-- `src/cache.blood` — BLAKE3 content-hash per-file parse cache (v1, atomic stores, self-heal).
-- `src/mcp.blood` — hand-rolled stdio MCP JSON-RPC server with 38 read-only tools.
-- `src/batch.blood` — batch query runner over XML/JSON answers (38 verbs).
-- `src/render.blood`, `src/main.blood` — deterministic XML/JSON renderers, 60+ flags, cache/env
-  wiring, `--json`, `--max-tokens`, `--max-bytes`, `--apply`/`--dry-run`/`--force`.
+- `src/core/cache.blood` — pure BLAKE3 key/format/strict codec (`v1`); `src/host/cache_io.blood`
+  owns environment root resolution, atomic Fs load/store, and cached index builds.
+- `src/mcp/` (`server.blood`, `schema.blood`, `tools.blood`) — `bleedwire.mcp` package
+  (`caps: [.Stdio]`); hand-rolled stdio MCP JSON-RPC server with 38 read-only tools.
+- `src/core/batch/` (`runner.blood`, `answers.blood`) — batch query runner over XML/JSON
+  answers (38 verbs).
+- `src/core/render.blood`, `src/host/` (`main.blood`, `cli.blood`, `crawl.blood`, `output.blood`,
+  `loader.blood`, `dispatch.blood`) — deterministic XML/JSON renderers, 60+ flags, argv, crawl,
+  cache/env wiring, `--json`, `--max-tokens`, `--max-bytes`, `--apply`/`--dry-run`/`--force`.
 - Docs: `docs/COMMANDS.md`, `docs/MCP.md`, `docs/CONFIG.md`, `docs/SECURITY.md`,
   `docs/RELEASE.md`, plus research artifacts `docs/PARITY.md`, `docs/PARSER_REUSE.md`,
   `docs/DOGFOOD.md`.
@@ -301,16 +306,18 @@ Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT synt
 Verification with Blood 0.0.25 (current wave snapshot):
 
 - `blood check .` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test .` → 149 tests passed, 0 failed across 20 test files
-  (exact/M0 differential, manifests, cache format/self-heal, shaping/budget, new analysis
-  verbs, temp-git-repo history, validated edits, MCP stdio capture, batch, optimization
-  regressions, main/CLI capture)
-- `blood lint bleedwire` → 0 findings
+- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 151 tests passed, 0 failed across
+  24 test files (exact/M0 differential, manifests, cache format/self-heal, shaping/budget, new
+  analysis verbs, temp-git-repo history, validated edits, MCP stdio capture, batch, optimization
+  regressions, host CLI capture; pure core tests use no host capabilities)
+- `blood lint .` (or each package `bleedwire`, `bleedwire.host`, `bleedwire.mcp`, `blood-syntax`)
+  → 0 findings
 - release build `--release --opt 3 --lto full` → one ~3.4 MB binary
-- self-dogfood on `src --exclude=src/syntax` (42 indexed files because the substring exclude
-  also drops the two shim files): 1,169 printable symbols, 2,679 edges, 1,405 unresolved,
-  5,527 external, 37 ambiguous, 2 capped; `--dead-code` 0; `--doc-drift` 41 candidates;
-  `--clones` 53 groups; cache cold→warm round-trip produces byte-identical stdout.
+- self-dogfood on `src --exclude=vendor/blood-syntax` (60 indexed files: 57 parsed sources plus
+  3 package manifests, including 24 test files; the vendored parser package lives outside `src/`):
+  1,177 printable symbols, 2,584 edges, 1,432 unresolved, 5,615 external, 0 ambiguous, 0 capped;
+  `--dead-code` 0; `--doc-drift` 45 candidates; `--clones` 55 groups; cache cold→warm
+  round-trip (57 misses/stores → 57 hits) produces byte-identical stdout.
 
 Historical measurements below predate the cache and newer verbs (re-measure before citing as
 current release numbers; see `docs/RELEASE.md` for the benchmark template). They were taken on

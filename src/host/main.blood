@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host entry point: env-driven cache root wiring and CLI/MCP/batch startup over the core.
+namespace bleedwire
+
+pub const VERSION: str = "bleedwire 0.1.0"
+
+priv fn run_cli_early(o: Opts) -> Option<u8> needs { std.sys.Stdio } {
+    if o.mode == "help" { return Option<u8>.Some(write_stdout(usage_text())) }
+    if o.mode == "version" { return Option<u8>.Some(write_stdout("${VERSION}\n")) }
+    if o.mode == "bad" { return Option<u8>.Some(2u8) }
+    Option<u8>.None
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    run_cli_with_cache(args, Option<str>.None)
+}
+
+priv fn emit_cache_stats(stats: CacheStats, enabled: bool) needs { std.sys.Stdio } {
+    let en: u64 = if enabled { 1u64 } else { 0u64 }
+    eprint("bleedwire: cache enabled=${en} hits=${stats.hits} misses=${stats.misses} stores=${stats.stores} load_errors=${stats.load_errors}")
+}
+
+priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let o: Opts = parse_opts(args)
+    if run_cli_early(o) is Option.Some(code) { return code }
+    let cache_opt: Option<str> = if o.no_cache { Option<str>.None }
+        else if o.cache_dir.len() > 0u64 { Option<str>.Some(o.cache_dir.clone()) }
+        else { default_cache }
+    let cache_enabled: bool = cache_opt is Option.Some(_)
+    let (loaded_opt, stats) = load_index_report_cached(o.root, o.excludes.clone(), cache_opt, cache_stats_empty())
+    if o.cache_stats { emit_cache_stats(stats, cache_enabled) }
+    let .Some(loaded) = loaded_opt else { return 1u8 }
+    let LoadReport { idx, skipped } = loaded
+    if o.mode == "skipped" {
+        let out: str = if o.json { skipped_json(skipped) } else { skipped_xml(skipped) }
+        return emit_out(out, o, 0u8)
+    }
+    if o.mcp { return serve(idx) }
+    prepare_from_trace(mut o)
+    if o.batch_path.len() > 0u64 { return run_batch_file(idx, o) }
+    run_mode(idx, o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let default_cache: Option<str> = if cache_disabled_by_env() {
+            Option<str>.None
+        } else {
+            cache_root()
+        }
+        run_cli_with_cache(args, default_cache)
+    }
+}

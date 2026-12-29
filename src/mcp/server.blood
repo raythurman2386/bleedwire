@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Minimal Model Context Protocol stdio server over newline-delimited JSON-RPC 2.0:
+/// JSON helpers/envelopes, request dispatch, and the bounded stdio host loop. Tool catalog and
+/// handlers live in sibling `schema.blood` / `tools.blood`; no diagnostics go to stdout.
+namespace bleedwire
+
+pub const MCP_MAX_LINE: u64 = 4194304u64
+
+priv struct McpReply {
+    line: Option<str>,
+    stop: bool,
+}
+
+@derive(Copy)
+priv struct McpServeOutcome {
+    stop: bool,
+    io_ok: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small JSON helpers over std.json.Value
+
+priv fn mcp_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(obj.get(key)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+}
+
+priv fn mcp_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        std.json.Value.Number { value } => try {
+            Option.Some(std.num.parse_u64(value.text)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_id_literal(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Number { value } => Option.Some(value.text.clone()),
+        std.json.Value.Str { value } => Option.Some(json_escape(value)),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_id_or_null(root: std.json.Value) -> str {
+    let id_opt: Option<std.json.Value> = mcp_field(root, "id")
+    if id_opt is .Some(v) {
+        match mcp_id_literal(v) {
+            Option.Some(lit) => return lit,
+            Option.None => return "null",
+        }
+    }
+    "null"
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON-RPC envelopes
+
+priv fn mcp_result_response(id_lit: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_lit},\"result\":${result_json}}"
+}
+
+priv fn mcp_error_response(id_lit: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_lit},\"error\":{\"code\":${code},\"message\":${json_escape(message)}}}"
+}
+
+priv fn mcp_parse_error() -> str {
+    mcp_error_response("null", -32700, "parse error")
+}
+
+priv fn mcp_tool_ok(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(text)}}],\"isError\":false}"
+}
+
+priv fn mcp_tool_error(message: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(message)}}],\"isError\":true}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request dispatch
+
+priv fn mcp_protocol_version(root: std.json.Value) -> str {
+    let params_opt: Option<std.json.Value> = mcp_field(root, "params")
+    if params_opt is .Some(p) {
+        if p.is_object() {
+            let pv_opt: Option<std.json.Value> = mcp_field(p, "protocolVersion")
+            if pv_opt is .Some(pv) {
+                let s_opt: Option<str> = mcp_as_str(pv)
+                if s_opt is .Some(s) { return s }
+            }
+        }
+    }
+    "2025-03-26"
+}
+
+priv fn mcp_dispatch_call(idx: Index, root: std.json.Value) -> str {
+    let params_opt: Option<std.json.Value> = mcp_field(root, "params")
+    if params_opt is .None { return mcp_tool_error("tools/call requires a params object") }
+    let params: std.json.Value = params_opt ?? std.json.Value.Null
+    if !params.is_object() { return mcp_tool_error("tools/call params must be a JSON object") }
+    let name_opt: Option<std.json.Value> = mcp_field(params, "name")
+    if name_opt is .None { return mcp_tool_error("tools/call requires a string tool name") }
+    let name_val: std.json.Value = name_opt ?? std.json.Value.Null
+    let name_s_opt: Option<str> = mcp_as_str(name_val)
+    if name_s_opt is .None { return mcp_tool_error("tools/call 'name' must be a string") }
+    let name: str = name_s_opt ?? ""
+    let args_opt: Option<std.json.Value> = Option<std.json.Value>.None
+    let raw_args: Option<std.json.Value> = mcp_field(params, "arguments")
+    if raw_args is .Some(a) {
+        if a.is_null() {
+            // omitted/null arguments are treated as an empty object
+        } else if a.is_object() {
+            args_opt = Option<std.json.Value>.Some(a)
+        } else {
+            return mcp_tool_error("tools/call 'arguments' must be a JSON object")
+        }
+    }
+    mcp_run_tool(idx, name, args_opt)
+}
+
+priv fn mcp_handle(idx: Index, line: str) -> McpReply {
+    if line.trim().len() == 0u64 {
+        return McpReply { line: Option<str>.None, stop: false }
+    }
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return McpReply { line: Option<str>.Some(mcp_parse_error()), stop: false }
+    }
+    if !root.is_object() {
+        return McpReply {
+            line: Option<str>.Some(mcp_error_response("null", -32600, "invalid request")),
+            stop: false,
+        }
+    }
+    let jsonrpc_ok: bool = match mcp_field(root, "jsonrpc") {
+        Option.Some(v) => match mcp_as_str(v) {
+            Option.Some(s) => s == "2.0",
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+    if !jsonrpc_ok {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: jsonrpc must be \"2.0\"")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method_opt: Option<std.json.Value> = mcp_field(root, "method")
+    if method_opt is .None {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: method must be a string")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method_val: std.json.Value = method_opt ?? std.json.Value.Null
+    let method_s_opt: Option<str> = mcp_as_str(method_val)
+    if method_s_opt is .None {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: method must be a string")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method: str = method_s_opt ?? ""
+    let id_opt: Option<std.json.Value> = mcp_field(root, "id")
+    if id_opt is .None {
+        // Any notification (including notifications/initialized, notifications/cancelled, and
+        // notifications/exit) gets no response; exit also stops the serve loop.
+        return McpReply { line: Option<str>.None, stop: method == "exit" }
+    }
+    let id_val: std.json.Value = id_opt ?? std.json.Value.Null
+    let id_lit_opt: Option<str> = mcp_id_literal(id_val)
+    if id_lit_opt is .None {
+        let resp: str = mcp_error_response("null", -32600, "invalid request: id must be a string or number")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let id_lit: str = id_lit_opt ?? "null"
+    if method == "initialize" {
+        let ver: str = mcp_protocol_version(root)
+        let result: str = "{\"protocolVersion\":${json_escape(ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bleedwire\",\"version\":\"0.1.0\"}}"
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
+    }
+    if method == "ping" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: false }
+    }
+    if method == "tools/list" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, mcp_tools_list())), stop: false }
+    }
+    if method == "tools/call" {
+        let result: str = mcp_dispatch_call(idx, root)
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
+    }
+    if method == "shutdown" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: false }
+    }
+    if method == "exit" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: true }
+    }
+    let resp: str = mcp_error_response(id_lit, -32601, "method not found")
+    McpReply { line: Option<str>.Some(resp), stop: false }
+}
+
+/// Handle one JSON-RPC line against `idx`: returns one response JSON line (without a trailing
+/// newline), or `None` for notifications and blank lines. Malformed JSON returns a JSON-RPC
+/// parse error (`-32700`, id `null`); invalid requests return `-32600`; unknown methods return
+/// `-32601`. Tool failures (unknown tool, bad arguments, missing definition) are returned as
+/// `tools/call` results with `isError: true` rather than protocol errors.
+pub fn handle_request(idx: Index, line: str) -> Option<str> {
+    let reply: McpReply = mcp_handle(idx, line)
+    reply.line
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stdio host loop
+
+priv fn mcp_write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out: str = s.clone()
+    out.push("\n")
+    try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn mcp_line_text(buf: std.bytes.Bytes) -> Option<str> {
+    try {
+        Option<str>.Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+}
+
+/// True when a valid request/notification line names the `exit` method.
+priv fn mcp_line_is_exit(text: str) -> bool {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(text)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if !root.is_object() { return false }
+    let m_opt: Option<std.json.Value> = mcp_field(root, "method")
+    match m_opt {
+        Option.Some(v) => match mcp_as_str(v) {
+            Option.Some(s) => s == "exit",
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+}
+
+priv fn mcp_serve_line(idx: Index, mut line_buf: std.bytes.Bytes) -> McpServeOutcome needs { std.sys.Stdio } {
+    let len: u64 = line_buf.len()
+    if len > 0u64 && line_buf.byte(len - 1u64) == '\r' {
+        line_buf.truncate(len - 1u64)
+    }
+    let text_opt: Option<str> = mcp_line_text(line_buf)
+    let reply: McpReply = if text_opt is .Some(text) {
+        McpReply { line: handle_request(idx, text), stop: mcp_line_is_exit(text) }
+    } else {
+        McpReply {
+            line: Option<str>.Some(mcp_error_response("null", -32700, "parse error: invalid UTF-8")),
+            stop: false,
+        }
+    }
+    if reply.line is .Some(resp) {
+        if !mcp_write_line(resp) {
+            return McpServeOutcome { stop: false, io_ok: false }
+        }
+    }
+    McpServeOutcome { stop: reply.stop, io_ok: true }
+}
+
+/// Serve newline-delimited JSON-RPC on stdin/stdout until EOF, a write/read failure, or an
+/// `exit` request/notification. Lines longer than [[MCP_MAX_LINE]] bytes are discarded through
+/// the next newline and answered with a `-32600` error (id `null`). Returns `0` on clean EOF or
+/// `exit`, `1` on an I/O error.
+pub fn serve(idx: Index) -> u8 needs { std.sys.Stdio } {
+    serve_with_max_line(idx, MCP_MAX_LINE)
+}
+
+/// Like [[serve]], with an explicit inbound line size bound (used by tests).
+pub fn serve_with_max_line(idx: Index, max_line: u64) -> u8 needs { std.sys.Stdio } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let oversize: bool = false
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            if oversize {
+                let emsg: str = "request line exceeds ${max_line} bytes"
+                if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                oversize = false
+            } else if line_buf.len() > 0u64 {
+                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                line_buf.clear()
+                if !outcome.io_ok { return 1u8 }
+                if outcome.stop { return 0u8 }
+            }
+            break
+        }
+        let data: [u8] = chunk.view_of()
+        let pos: u64 = 0u64
+        while pos < data.len() {
+            let nl: u64 = std.bytes.find_byte(data, pos, data.len(), '\n')
+            let has_nl: bool = nl < data.len()
+            let seg_len: u64 = nl - pos
+            if oversize {
+                if has_nl {
+                    oversize = false
+                    let emsg: str = "request line exceeds ${max_line} bytes"
+                    if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                    pos = nl + 1u64
+                } else {
+                    pos = data.len()
+                }
+                continue
+            }
+            let too_long: bool = if seg_len > max_line {
+                true
+            } else {
+                line_buf.len() > max_line - seg_len
+            }
+            if too_long {
+                line_buf.clear()
+                if has_nl {
+                    let emsg: str = "request line exceeds ${max_line} bytes"
+                    if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                    pos = nl + 1u64
+                } else {
+                    oversize = true
+                    pos = data.len()
+                }
+                continue
+            }
+            if seg_len > 0u64 {
+                line_buf.push_bytes(data[pos..nl])
+            }
+            if has_nl {
+                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                line_buf.clear()
+                if !outcome.io_ok { return 1u8 }
+                if outcome.stop { return 0u8 }
+                pos = nl + 1u64
+            } else {
+                pos = data.len()
+            }
+        }
+    }
+    0u8
+}

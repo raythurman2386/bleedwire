@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
 // SPDX-License-Identifier: MIT
-/// Tests for insight renderers in `insights.blood`: deps, external surface, doctor,
+/// Tests for insight renderers in `insights.blood`: deps, external surface,
 /// skipped disclosure, graph-query, JSON validity, determinism, and empty-index behavior.
 namespace bleedwire
 
@@ -78,40 +78,6 @@ test "insights: external surface counts unresolved call/dot names sorted by coun
     assert j.contains("{\"n\":\"ext_std\",\"count\":2}")
     assert external_surface_xml(idx) == x
     assert external_surface_json(idx) == j
-}
-
-test "insights: doctor reports checks for populated and empty indexes" {
-    provide { std.sys.SystemProcess } {
-        let idx: Index = ins_test_corpus()
-        let x: str = doctor_xml(idx, "")
-        assert x.contains("<doctor schema='bleedwire.doctor/v1'")
-        assert x.contains("check_count='10'")
-        assert x.contains("counts_floor='1'")
-        assert x.contains("<check name='files_indexed' status='ok'")
-        assert x.contains("<check name='symbols_indexed' status='ok'")
-        assert x.contains("<check name='edges' status='ok'")
-        assert x.contains("<check name='dead_defs' status='info'")
-        assert x.contains("<check name='git_available' status='")
-        let j: str = doctor_json(idx, "")
-        let v: std.json.Value = std.json.decode<std.json.Value>(j)?
-        assert v.get("schema")? == std.json.Value.Str { value: "bleedwire.doctor/v1" }
-        assert v.get("check_count")? == std.json.decode<std.json.Value>("10")?
-        let checks: std.json.Value = v.get("checks")?
-        assert checks.len() == 10u64
-        assert checks.at(0)?.get("name")? == std.json.Value.Str { value: "files_indexed" }
-        assert doctor_xml(idx, "") == x
-        assert doctor_json(idx, "") == j
-
-        let empty: Index = ins_empty_index()
-        let ex: str = doctor_xml(empty, "")
-        assert ex.contains("<check name='files_indexed' status='warn'")
-        assert ex.contains("<check name='symbols_indexed' status='warn'")
-        assert ex.contains("<check name='edges' status='warn'")
-        assert ex.contains("<check name='dead_defs' status='ok'")
-        let ej: str = doctor_json(empty, "")
-        let ev: std.json.Value = std.json.decode<std.json.Value>(ej)?
-        assert ev.get("warn")? == std.json.decode<std.json.Value>("3")?
-    }
 }
 
 test "insights: skipped disclosure groups sorted by reason and handles empty" {

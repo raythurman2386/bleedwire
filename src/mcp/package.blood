@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// `bleedwire.mcp`: read-only Model Context Protocol service over one core index. Stdio only.
+Package {
+    name: "bleedwire.mcp"
+    version: "0.1.0"
+    src: "."
+    caps: [.Stdio]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "bleedwire", source: .Path { path: "../core" } }
+    ]
+    test_deps: []
+}

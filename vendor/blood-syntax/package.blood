@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Vendored Blood compiler syntax parser subset (MIT, Copyright (c) 2026 Anomaly) plus the
+/// small compatibility shims. Pure library with no dependencies or host capabilities.
+Package {
+    name: "blood-syntax"
+    version: "0.0.25"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+    test_deps: []
+}

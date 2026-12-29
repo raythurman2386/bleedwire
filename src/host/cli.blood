@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// CLI option model and flag/argv parsing for the host entry point.
+namespace bleedwire
+
+priv struct Opts {
+    root: str,
+    mode: str,
+    query: str,
+    top_k: u64,
+    depth: u64,
+    json: bool,
+    batch_path: str,
+    mcp: bool,
+    max_bytes: u64,
+    max_tokens: u64,
+    edit_payload: str,
+    apply: bool,
+    force: bool,
+    excludes: Vec<str>,
+    docs_dir: str,
+    cache_dir: str,
+    no_cache: bool,
+    cache_stats: bool,
+    all_reaching: bool,
+}
+
+priv fn find_eq(a: str) -> Option<u64> {
+    if !a.contains("=") { return Option<u64>.None }
+    let p: u64 = try { std.text.find(a, "=")? } catch { std.NotFound { .. } => 0u64 }
+    Option<u64>.Some(p)
+}
+
+priv fn usage_text() -> str { usage() }
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback
+    }
+}
+
+priv fn parse_help_version_json(mut o: Opts, a: str) -> bool {
+    if a == "--help" || a == "-h" { o.mode = "help"; return true }
+    if a == "--version" { o.mode = "version"; return true }
+    if a == "--json" { o.json = true; return true }
+    if a == "--dead-code" { o.mode = "dead"; return true }
+    false
+}
+
+priv fn parse_toggle_flag(mut o: Opts, a: str) -> bool {
+    if a == "--mcp" { o.mcp = true; return true }
+    if a == "--outline" { o.mode = "outline"; return true }
+    if a == "--tree" { o.mode = "tree"; return true }
+    if a == "--apply" { o.apply = true; return true }
+    if a == "--dry-run" { o.apply = false; return true }
+    if a == "--force" { o.force = true; return true }
+    false
+}
+
+priv fn parse_report_flag(mut o: Opts, a: str) -> bool {
+    if a == "--metrics" { o.mode = "metrics"; return true }
+    if a == "--quality-panel" { o.mode = "quality-panel"; return true }
+    if a == "--hotspots" { o.mode = "hotspots"; return true }
+    false
+}
+
+priv fn parse_feature_flag_a(mut o: Opts, a: str) -> bool {
+    if a == "--all-reaching" { o.all_reaching = true; return true }
+    if a == "--deps" { o.mode = "deps"; return true }
+    if a == "--external-surface" { o.mode = "external-surface"; return true }
+    if a == "--doctor" { o.mode = "doctor"; return true }
+    if a == "--skipped" { o.mode = "skipped"; return true }
+    if a == "--skeleton" { o.mode = "skeleton"; return true }
+    false
+}
+
+priv fn parse_feature_flag_b(mut o: Opts, a: str) -> bool {
+    if a == "--clones" { o.mode = "clones"; o.query = ""; return true }
+    if a == "--pack-signatures" { o.mode = "pack-signatures"; o.query = ""; return true }
+    if a == "--doc-drift" { o.mode = "doc-drift"; o.query = ""; return true }
+    if a == "--explain-rank" { o.mode = "explain-rank"; o.query = ""; return true }
+    false
+}
+
+priv fn parse_cache_flag(mut o: Opts, a: str) -> bool {
+    if a == "--no-cache" { o.no_cache = true; return true }
+    if a == "--cache-stats" { o.cache_stats = true; return true }
+    false
+}
+
+priv fn apply_nav_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "defs" { o.mode = "defs"; o.query = val.clone(); return true }
+    if flag == "callers" { o.mode = "callers"; o.query = val.clone(); return true }
+    if flag == "callees" { o.mode = "callees"; o.query = val.clone(); return true }
+    if flag == "impact" { o.mode = "impact"; o.query = val.clone(); return true }
+    if flag == "uses" { o.mode = "uses"; o.query = val.clone(); return true }
+    if flag == "expand" { o.mode = "expand"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_task_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "for" { o.mode = "for"; o.query = val.clone(); return true }
+    if flag == "grep" { o.mode = "grep"; o.query = val.clone(); return true }
+    if flag == "test-gate" { o.mode = "test-gate"; o.query = val.clone(); return true }
+    if flag == "exemplar" { o.mode = "exemplar"; o.query = val.clone(); return true }
+    if flag == "pack-task" { o.mode = "pack-task"; o.query = val.clone(); return true }
+    if flag == "around" { o.mode = "around"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_graph_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "path" { o.mode = "path"; o.query = val.clone(); return true }
+    if flag == "connect" { o.mode = "connect"; o.query = val.clone(); return true }
+    if flag == "affected" { o.mode = "affected"; o.query = val.clone(); return true }
+    if flag == "from-trace" { o.mode = "from-trace"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_edit_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "edit-check" { o.mode = "edit-check"; o.query = val.clone(); return true }
+    if flag == "replace-symbol-body" { o.mode = "replace"; o.query = val.clone(); return true }
+    if flag == "insert-before-symbol" { o.mode = "insert-before"; o.query = val.clone(); return true }
+    if flag == "insert-after-symbol" { o.mode = "insert-after"; o.query = val.clone(); return true }
+    if flag == "safe-delete" { o.mode = "safe-delete"; o.query = val.clone(); return true }
+    if flag == "edit-payload" { o.edit_payload = val.clone(); return true }
+    false
+}
+
+priv fn apply_edit_extra_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "edit-check-strong" { o.mode = "edit-check-strong"; o.query = val.clone(); return true }
+    if flag == "edit-safety" { o.mode = "edit-safety"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_knowledge_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "graph-query" { o.mode = "graph-query"; o.query = val.clone(); return true }
+    if flag == "recall" { o.mode = "recall"; o.query = val.clone(); return true }
+    if flag == "lego" { o.mode = "lego"; o.query = val.clone(); return true }
+    if flag == "slice" { o.mode = "slice"; o.query = val.clone(); return true }
+    if flag == "detail" { o.mode = "detail"; o.query = val.clone(); return true }
+    if flag == "doc-drift" { o.mode = "doc-drift"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_analysis_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "clones" { o.mode = "clones"; o.query = val.clone(); return true }
+    if flag == "pack-signatures" { o.mode = "pack-signatures"; o.query = val.clone(); return true }
+    if flag == "explain-rank" { o.mode = "explain-rank"; o.query = val.clone(); return true }
+    if flag == "arch" { o.mode = "arch"; o.query = val.clone(); return true }
+    if flag == "docs-dir" { o.docs_dir = val.clone(); return true }
+    false
+}
+
+priv fn apply_history_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "hotspots" { o.mode = "hotspots"; o.query = val.clone(); return true }
+    if flag == "cochange" { o.mode = "cochange"; o.query = val.clone(); return true }
+    if flag == "owners" { o.mode = "owners"; o.query = val.clone(); return true }
+    if flag == "pr-context" { o.mode = "pr-context"; o.query = val.clone(); return true }
+    if flag == "quality-snapshot" { o.mode = "quality-snapshot"; o.query = val.clone(); return true }
+    if flag == "quality-delta" { o.mode = "quality-delta"; o.query = val.clone(); return true }
+    false
+}
+
+priv fn apply_knob_flag(mut o: Opts, flag: str, val: str) -> bool {
+    if flag == "top-k" { o.top_k = parse_u64_or(val, 200u64); return true }
+    if flag == "depth" { o.depth = parse_u64_or(val, 64u64); return true }
+    if flag == "max-bytes" { o.max_bytes = parse_u64_or(val, 0u64); return true }
+    if flag == "max-tokens" { o.max_tokens = parse_u64_or(val, 0u64); return true }
+    if flag == "json-output" { o.json = true; return true }
+    false
+}
+
+priv fn apply_io_flag(mut o: Opts, flag: str, val: str) -> bool needs { std.sys.Stdio } {
+    if flag == "batch" {
+        if val.len() == 0u64 {
+            eprint("bleedwire: --batch needs a file path")
+            o.mode = "bad"
+            return true
+        }
+        o.batch_path = val.clone()
+        return true
+    }
+    if flag == "exclude" { o.excludes.push(val.clone()); return true }
+    if flag == "cache" {
+        if val.len() == 0u64 {
+            eprint("bleedwire: --cache needs a directory")
+            o.mode = "bad"
+            return true
+        }
+        o.cache_dir = val.clone()
+        return true
+    }
+    false
+}
+
+priv fn apply_value_flag(mut o: Opts, flag: str, val: str) -> bool needs { std.sys.Stdio } {
+    if apply_nav_flag(mut o, flag, val) { return true }
+    if apply_task_flag(mut o, flag, val) { return true }
+    if apply_graph_flag(mut o, flag, val) { return true }
+    if apply_edit_flag(mut o, flag, val) { return true }
+    if apply_edit_extra_flag(mut o, flag, val) { return true }
+    if apply_knowledge_flag(mut o, flag, val) { return true }
+    if apply_analysis_flag(mut o, flag, val) { return true }
+    if apply_history_flag(mut o, flag, val) { return true }
+    if apply_knob_flag(mut o, flag, val) { return true }
+    if apply_io_flag(mut o, flag, val) { return true }
+    eprint("bleedwire: unknown flag --$flag")
+    o.mode = "bad"
+    true
+}
+
+priv fn parse_opts(args: Vec<str>) -> Opts needs { std.sys.Stdio } {
+    let o: Opts = Opts { root: ".", mode: "map", query: "", top_k: 200u64, depth: 64u64, json: false, batch_path: "", mcp: false, max_bytes: 0u64, max_tokens: 0u64, edit_payload: "", apply: false, force: false, excludes: Vec.new<str>(), docs_dir: "", cache_dir: "", no_cache: false, cache_stats: false, all_reaching: false }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if parse_help_version_json(mut o, a) {
+            if o.mode == "help" || o.mode == "version" { return o }
+            i += 1u64
+            continue
+        }
+        if parse_toggle_flag(mut o, a) { i += 1u64; continue }
+        if parse_report_flag(mut o, a) { i += 1u64; continue }
+        if parse_feature_flag_a(mut o, a) { i += 1u64; continue }
+        if parse_feature_flag_b(mut o, a) { i += 1u64; continue }
+        if parse_cache_flag(mut o, a) { i += 1u64; continue }
+        if a.starts_with("--") {
+            let flag: str = ""
+            let val: str = ""
+            let eq: Option<u64> = find_eq(a)
+            if eq is Option.Some(pos) {
+                flag = a[2u64..pos].clone()
+                val = a[pos + 1u64..a.len()].clone()
+            } else {
+                flag = a[2u64..a.len()].clone()
+                if i + 1u64 < args.len() {
+                    i += 1u64
+                    val = args[i].clone()
+                }
+            }
+            let _accepted: bool = apply_value_flag(mut o, flag, val)
+            if o.mode == "bad" { return o }
+            i += 1u64
+            continue
+        }
+        if !a.starts_with("-") { o.root = a }
+        i += 1u64
+    }
+    o
+}

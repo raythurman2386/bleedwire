@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure quality snapshot/delta tests over an index (no host services).
+namespace bleedwire
+priv fn hist_test_quality_index() -> Index {
+    let a: str = "pub fn shared() -> u64 { 1u64 }\npub fn shared() -> u64 { 2u64 }\npub fn complex(x: u64) -> u64 {\n    if x > 0u64 && x < 10u64 {\n        for i in 0..x {\n            while false { }\n        }\n    }\n    x\n}\n"
+    let t: str = "test \"complex works\" { complex(1u64) }\n"
+    build([SourceFile { path: "src/a.blood", text: a }, SourceFile { path: "src/a_tests.blood", text: t }])
+}
+
+priv fn hist_test_base_index() -> Index {
+    let a: str = "pub fn target() -> u64 { 1u64 }\ntest \"t\" { target() }\n"
+    build([SourceFile { path: "src/a.blood", text: a }])
+}
+
+priv fn hist_test_cur_index() -> Index {
+    let a: str = "pub fn target(x: u64) -> u64 {\n    if x > 0u64 {\n        let y: u64 = x\n        if y > 0u64 && y < 10u64 {\n            return y\n        }\n    }\n    0u64\n}\npub fn newfn() -> u64 { 1u64 }\n"
+    build([SourceFile { path: "src/a.blood", text: a }])
+}
+test "history: quality snapshot has stable keys, collision suffix, and metrics" {
+    let idx: Index = hist_test_quality_index()
+    let snap: str = quality_snapshot_json(idx)
+    assert snap.contains("\"schema\":\"bleedwire.quality/v1\"")
+    assert snap.contains("\"version\":1")
+    assert snap.contains("\"count\":4")
+    assert snap.contains("\"key\":\"src/a.blood\\tfn\\tshared\"")
+    assert snap.contains("shared#1")
+    assert snap.contains("\"key\":\"src/a.blood\\tfn\\tcomplex\"")
+    assert snap.contains("\"name\":\"complex\",\"lines\":8,\"approx_cc\":4,\"fan_in\":1,\"fan_out\":0,\"has_test\":1")
+    assert snap.contains("\"name\":\"complex works\",\"lines\":1,\"approx_cc\":0,\"fan_in\":0,\"fan_out\":1,\"has_test\":1")
+    let ids: Vec<u64> = find_defs(idx, "shared")
+    assert ids.len() == 2u64
+    let again: str = quality_snapshot_json(idx)
+    assert snap == again
+}
+
+test "history: quality delta reports increased metrics and has_test regression, not new defs" {
+    let base_idx: Index = hist_test_base_index()
+    let cur_idx: Index = hist_test_cur_index()
+    let baseline: str = quality_snapshot_json(base_idx)
+    let x: str = quality_delta_xml(cur_idx, baseline)
+    assert x.contains("schema='bleedwire.quality-delta/v1'")
+    assert x.contains("baseline_count='2'")
+    assert x.contains("current_count='2'")
+    assert x.contains("new_count='1'")
+    assert x.contains("removed_count='1'")
+    assert x.contains("count='1'")
+    assert x.contains("<row p='src/a.blood' t='fn' n='target'")
+    assert x.contains("d_lines='8'")
+    assert x.contains("d_cc='3'")
+    assert x.contains("d_fan_in='-1'")
+    assert x.contains("d_fan_out='0'")
+    assert x.contains("d_has_test='-1'")
+    assert !x.contains("newfn")
+    let j: str = quality_delta_json(cur_idx, baseline)
+    assert j.contains("\"schema\":\"bleedwire.quality-delta/v1\"")
+    assert j.contains("\"new_count\":1")
+    assert j.contains("\"removed_count\":1")
+    assert j.contains("\"count\":1")
+    assert j.contains("\"n\":\"target\"")
+    assert j.contains("\"d_lines\":8")
+    assert j.contains("\"d_cc\":3")
+    assert j.contains("\"d_has_test\":-1")
+    assert !j.contains("newfn")
+}
+
+test "history: quality delta of identical snapshot has zero debt" {
+    let idx: Index = hist_test_cur_index()
+    let snap: str = quality_snapshot_json(idx)
+    let x: str = quality_delta_xml(idx, snap)
+    assert x.contains("count='0'")
+    assert x.contains("new_count='0'")
+    assert x.contains("removed_count='0'")
+    assert !x.contains("<row ")
+    let j: str = quality_delta_json(idx, snap)
+    assert j.contains("\"count\":0")
+    assert j.contains("\"rows\":[]")
+}
+
+test "history: bad baseline renders an error answer" {
+    let idx: Index = hist_test_base_index()
+    let x: str = quality_delta_xml(idx, "not json")
+    assert x.contains("error='bad-baseline'")
+    assert x.contains("count='0'")
+    let j: str = quality_delta_json(idx, "{}")
+    assert j.contains("\"error\":\"bad-baseline\"")
+    let bad: str = "{\"schema\":\"bleedwire.quality/v1\",\"version\":1,\"count\":5,\"defs\":[]}"
+    let x2: str = quality_delta_xml(idx, bad)
+    assert x2.contains("error='bad-baseline'")
+}

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
 // SPDX-License-Identifier: MIT
-/// Differential tests for the exact Blood compiler parser adapter (`parse_exact.blood`).
+/// Pure differential tests for the exact Blood compiler parser adapter (`parse_exact.blood`).
 namespace bleedwire
 
 test "exact parser extracts closures, interpolation, generics, containers and docs" {
@@ -91,26 +91,6 @@ test "exact parser refuses malformed input and parse_source falls back to M0" {
     assert parse_source_exact("empty.blood", "") is Option.None
     let pe: Parsed = parse_source("empty.blood", "")
     assert !pe.exact && pe.defs.len() == 0u64
-}
-
-test "exact parser parses a real repository source file" {
-    provide { std.sys.SystemFs } {
-        let path: str = "src/parse.blood"
-        let src: str = std.sys.Fs.read_text(path.clone()) ?? ""
-        assert src.len() > 1000u64
-        let Option.Some(p) = parse_source_exact(path, src) else { assert false; return }
-        assert p.exact
-        assert p.ns == "bleedwire"
-        assert p.defs.len() >= 30u64
-        let names: Vec<str> = Vec.new()
-        for d in p.defs { names.push(d.name.clone()) }
-        assert names.contains("Def") && names.contains("parse_source_scan") && names.contains("push_def")
-        let saw_call: bool = false
-        for r in p.refs {
-            if r.name == "contains_dot" && r.kind == "call" { saw_call = true }
-        }
-        assert saw_call
-    }
 }
 
 test "exact parser preserves owner types and receiver hints" {

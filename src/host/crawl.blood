@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Filesystem crawl and text reading for `.blood` sources (host `std.sys.Fs`).
+namespace bleedwire
+
+priv fn skip_dir(name: str) -> bool {
+    if name.len() == 0u64 { return true }
+    if name.byte(0u64) == '.' { return true }
+    match name {
+        "target" | "node_modules" | "dist" | "build" | "out" | "vendor" | "__pycache__" => true
+        _ => false
+    }
+}
+
+priv fn list_or_empty(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+}
+
+priv fn is_excluded(full: str, name: str, excludes: Vec<str>) -> bool {
+    for e in excludes {
+        if e.len() > 0u64 && (full.contains(e) || name == e) { return true }
+    }
+    false
+}
+
+priv fn skip_reason(name: str) -> str {
+    if name.len() == 0u64 { return "empty-name" }
+    if name.byte(0u64) == '.' { return "hidden" }
+    match name {
+        "target" | "build" | "dist" | "out" => "build"
+        "node_modules" | "vendor" => "vendor"
+        "__pycache__" => "cache"
+        _ => ""
+    }
+}
+
+priv fn collect_files_report(root: str, excludes: Vec<str>) -> (Vec<str>, Vec<SkipItem>) needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let skipped: Vec<SkipItem> = Vec.new()
+    let entries: Vec<std.sys.DirEntry> = list_or_empty(root)
+    if entries.len() == 0u64 {
+        if root.ends_with(".blood") { out.push(root.clone()) }
+        return (out, skipped)
+    }
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack.pop() ?? "."
+        let es: Vec<std.sys.DirEntry> = list_or_empty(dir)
+        for e in es {
+            let full: str = if dir == "." { e.name.clone() } else { std.path.join(dir, e.name) }
+            if is_excluded(full, e.name, excludes) {
+                skipped.push(SkipItem { path: full, reason: "excluded" })
+                continue
+            }
+            if e.kind is std.sys.FileKind.Dir {
+                let reason: str = skip_reason(e.name)
+                if reason.len() > 0u64 {
+                    skipped.push(SkipItem { path: full, reason })
+                } else {
+                    stack.push(full)
+                }
+            } else if e.kind is std.sys.FileKind.File {
+                if e.name.ends_with(".blood") { out.push(full) }
+            }
+        }
+    }
+    out.sort()
+    (out, skipped)
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+}

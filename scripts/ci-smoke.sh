@@ -69,13 +69,13 @@ rc=0
 "$BIN" --definitely-not-a-flag > /dev/null 2>&1 || rc=$?
 [[ "$rc" -eq 2 ]] || fail "unknown flag exit code: expected 2, got $rc"
 rc=0
-"$BIN" src --exclude=src/syntax --pr-context=-bad > "$TMP/badbase.txt" 2>/dev/null || rc=$?
+"$BIN" src --exclude=vendor/blood-syntax --pr-context=-bad > "$TMP/badbase.txt" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]] || fail "--pr-context=-bad expected exit 1, got $rc"
 grep -q "error='invalid-base'" "$TMP/badbase.txt" || fail "--pr-context=-bad missing invalid-base"
 note "version/help/unknown-flag/invalid-base ok ($ver)"
 
 # --- map smoke (XML + JSON) ---
-"$BIN" src --exclude=src/syntax --top-k=5 > "$TMP/map.xml"
+"$BIN" src --exclude=vendor/blood-syntax --top-k=5 > "$TMP/map.xml"
 [[ -s "$TMP/map.xml" ]] || fail "map XML output is empty"
 grep -q "<r schema='bleedwire.map/v1'" "$TMP/map.xml" || fail "map XML header missing"
 grep -q "external='" "$TMP/map.xml" || fail "map XML header missing external"
@@ -87,7 +87,7 @@ else
   note "map XML $(wc -c < "$TMP/map.xml" | tr -d ' ') bytes (sha256sum unavailable)"
 fi
 
-"$BIN" src --exclude=src/syntax --top-k=5 --json > "$TMP/map.json"
+"$BIN" src --exclude=vendor/blood-syntax --top-k=5 --json > "$TMP/map.json"
 [[ -s "$TMP/map.json" ]] || fail "map JSON output is empty"
 grep -q '"schema":"bleedwire.map/v1"' "$TMP/map.json" || fail "map JSON schema missing"
 grep -q '"external":' "$TMP/map.json" || fail "map JSON external missing"
@@ -122,15 +122,15 @@ else
 fi
 
 # --- deterministic alternate run (space-separated values, reversed flag order) ---
-"$BIN" src --top-k 5 --exclude src/syntax > "$TMP/map.alt.xml"
+"$BIN" src --top-k 5 --exclude vendor/blood-syntax > "$TMP/map.alt.xml"
 cmp -s "$TMP/map.xml" "$TMP/map.alt.xml" || fail "alternate-invocation map output differs"
 note "deterministic alternate run ok"
 
 # --- row-level --max-tokens shaping ---
-run_rc "$TMP/shaped.json" 3 "$BIN" src --exclude=src/syntax --top-k=10 --max-tokens=120 --json
+run_rc "$TMP/shaped.json" 3 "$BIN" src --exclude=vendor/blood-syntax --top-k=10 --max-tokens=120 --json
 grep -q '"withheld":' "$TMP/shaped.json" || fail "shaped JSON missing withheld"
 grep -q '"over_ceiling":' "$TMP/shaped.json" || fail "shaped JSON missing over_ceiling"
-run_rc "$TMP/shaped_ok.xml" 0 "$BIN" src --exclude=src/syntax --top-k=5 --max-tokens=2000
+run_rc "$TMP/shaped_ok.xml" 0 "$BIN" src --exclude=vendor/blood-syntax --top-k=5 --max-tokens=2000
 grep -q "over_ceiling='0'" "$TMP/shaped_ok.xml" || fail "roomy shaped XML should not exceed ceiling"
 if [[ "$HAS_PY" -eq 1 ]]; then
   python3 - "$TMP/shaped.json" "$TMP/shaped_ok.xml" <<'PY' || fail "shaped output validation failed"
@@ -150,12 +150,12 @@ fi
 note "max-tokens shaping ok"
 
 # --- new verbs sample: deps, doctor, skipped, graph-query, pack-task v2, dead-code 0 ---
-"$BIN" src --exclude=src/syntax --no-cache --deps --json > "$TMP/deps.json"
-"$BIN" src --exclude=src/syntax --no-cache --doctor --json > "$TMP/doctor.json"
-"$BIN" src --exclude=src/syntax --no-cache --skipped --json > "$TMP/skipped.json"
-"$BIN" src --exclude=src/syntax --no-cache --graph-query='callers(parse_opts)' --json > "$TMP/gq.json"
-"$BIN" src --exclude=src/syntax --no-cache --pack-task=cache --max-bytes=3000 --json > "$TMP/pack.json"
-"$BIN" src --exclude=src/syntax --no-cache --dead-code --json > "$TMP/dead.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --deps --json > "$TMP/deps.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --doctor --json > "$TMP/doctor.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --skipped --json > "$TMP/skipped.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --graph-query='callers(parse_opts)' --json > "$TMP/gq.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --pack-task=cache --max-bytes=3000 --json > "$TMP/pack.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --dead-code --json > "$TMP/dead.json"
 grep -q '"schema":"bleedwire.deps/v1"' "$TMP/deps.json" || fail "deps JSON schema missing"
 grep -q '"schema":"bleedwire.doctor/v1"' "$TMP/doctor.json" || fail "doctor JSON schema missing"
 grep -q '"schema":"bleedwire.skipped/v1"' "$TMP/skipped.json" || fail "skipped JSON schema missing"
@@ -188,16 +188,16 @@ note "new verbs (deps/doctor/skipped/graph-query/pack-task v2/dead-code=0) ok"
 
 # --- parse cache round-trip and determinism ---
 CACHE_DIR="$TMP/cache"
-"$BIN" src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > "$TMP/cache1.xml" 2> "$TMP/cache1.err"
-"$BIN" src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > "$TMP/cache2.xml" 2> "$TMP/cache2.err"
-"$BIN" src --exclude=src/syntax --top-k=5 --no-cache > "$TMP/nocache.xml"
+"$BIN" src --exclude=vendor/blood-syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > "$TMP/cache1.xml" 2> "$TMP/cache1.err"
+"$BIN" src --exclude=vendor/blood-syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > "$TMP/cache2.xml" 2> "$TMP/cache2.err"
+"$BIN" src --exclude=vendor/blood-syntax --top-k=5 --no-cache > "$TMP/nocache.xml"
 cmp -s "$TMP/cache1.xml" "$TMP/cache2.xml" || fail "cache run 1 vs cache run 2 stdout differs"
 cmp -s "$TMP/cache1.xml" "$TMP/nocache.xml" || fail "cache vs --no-cache stdout differs"
 grep -Eq 'cache enabled=1 hits=0 misses=[1-9][0-9]* stores=[1-9][0-9]* load_errors=0' "$TMP/cache1.err" \
   || fail "cold cache stats unexpected: $(cat "$TMP/cache1.err")"
 grep -Eq 'cache enabled=1 hits=[1-9][0-9]* misses=0 stores=0 load_errors=0' "$TMP/cache2.err" \
   || fail "warm cache stats unexpected: $(cat "$TMP/cache2.err")"
-find "$CACHE_DIR" -type f -name '*.cache' | grep -q . || fail "cache directory has no entries"
+[[ -n "$(find "$CACHE_DIR" -type f -name '*.cache' -print -quit)" ]] || fail "cache directory has no entries"
 note "cache round-trip ok (cold misses/stores, warm hits, --no-cache identical)"
 
 # --- MCP smoke via printf ---
@@ -207,7 +207,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"ping"}' \
   '{"jsonrpc":"2.0","id":4,"method":"exit"}' \
-  | "$BIN" src --exclude=src/syntax --no-cache --mcp > "$TMP/mcp.jsonl"
+  | "$BIN" src --exclude=vendor/blood-syntax --no-cache --mcp > "$TMP/mcp.jsonl"
 
 mcp_lines="$(wc -l < "$TMP/mcp.jsonl" | tr -d ' ')"
 [[ "$mcp_lines" -eq 4 ]] || fail "MCP expected 4 response lines, got $mcp_lines"
@@ -250,13 +250,13 @@ fi
 
 # --- batch smoke (old and new verbs) ---
 printf 'map\ndefs VERSION\ndeps\nclones 6\npack-signatures 5\ngraph-query callers(parse_opts)\n' > "$TMP/batch.txt"
-"$BIN" src --exclude=src/syntax --no-cache --batch="$TMP/batch.txt" > "$TMP/batch.xml"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --batch="$TMP/batch.txt" > "$TMP/batch.xml"
 grep -q "schema='bleedwire.map/v1'" "$TMP/batch.xml" || fail "batch XML map missing"
 grep -q "<defs name='VERSION'" "$TMP/batch.xml" || fail "batch XML defs VERSION missing"
 grep -q "schema='bleedwire.deps/v1'" "$TMP/batch.xml" || fail "batch XML deps missing"
 grep -q "schema='bleedwire.graph-query/v1'" "$TMP/batch.xml" || fail "batch XML graph-query missing"
 
-"$BIN" src --exclude=src/syntax --no-cache --batch="$TMP/batch.txt" --json > "$TMP/batch.json"
+"$BIN" src --exclude=vendor/blood-syntax --no-cache --batch="$TMP/batch.txt" --json > "$TMP/batch.json"
 grep -q '"results":\[' "$TMP/batch.json" || fail "batch JSON results missing"
 if [[ "$HAS_PY" -eq 1 ]]; then
   python3 - "$TMP/batch.json" <<'PY' || fail "batch JSON validation failed"

@@ -21,8 +21,9 @@ features.
   Cache enabling precedence in `run_cli_with_cache`: (1) `--no-cache` disables; (2) else
   `--cache=DIR` uses `DIR` (even if `BLEEDWIRE_NO_CACHE` is set); (3) else the env/default root
   above unless `BLEEDWIRE_NO_CACHE` disables it; (4) if no root resolves, cache is disabled.
-  `index.blood` also reads `package.blood`/`workspace.blood` manifests, and `history.blood`
-  runs `git`; no other environment variables are read.
+  `src/core/manifest.blood` parses `package.blood`/`workspace.blood` manifests, the cache
+  root/resolution code lives in `src/host/cache_io.blood`, and `src/host/history.blood` runs
+  `git`; no other environment variables are read.
 - **No source writes outside explicit requests.** Edit verbs write indexed source files only
   with `--apply`; `--quality-snapshot=FILE` always writes the caller-named file (no `--apply`);
   the cache writes only under its resolved cache root (or `--cache=DIR`).
@@ -81,35 +82,36 @@ Invalid/missing numeric values silently fall back to the knob's default; unknown
 
 Compiled in and not configurable in `0.1.0` (source in parentheses):
 
-- Only files ending `.blood` are indexed (`src/main.blood`). Manifests (`package.blood`,
-  `workspace.blood`) are read as data and contribute no symbols.
+- Only files ending `.blood` are indexed (`src/host/crawl.blood`). Manifests (`package.blood`,
+  `workspace.blood`) are read as data and contribute no symbols; the package/workspace
+  manifests declare the workspace members and capabilities.
 - Skipped directory names: any starting with `.`, plus `target`, `build`, `dist`, `out`
   (`build` reason), `node_modules`, `vendor` (`vendor`), `__pycache__` (`cache`)
-  (`src/main.blood`). There is no `.gitignore`/`.ignore` parsing and no opt-out flag yet.
+  (`src/host/crawl.blood`). There is no `.gitignore`/`.ignore` parsing and no opt-out flag yet.
   Unreadable/invalid-UTF-8 source files are skipped with reason `unreadable` and disclosed by
   `--skipped`.
 - Resolution: tiered heuristic (same file → namespace → owner type → package/workspace →
   all), candidate fan-out cap `MAX_FANOUT = 16` (`capped=` disclosure), weighted edges
   (`weight = 1/limit` for multi-candidate refs, provenance `call`/`dot`/`final-segment`/`impl`/
   `split`). PageRank damping `0.85`, `32` fixed iterations, weighted outgoing edges
-  (`src/index.blood`).
+  (`src/core/index.blood`).
 - `--path`/`--connect`/`graph-query path` search budget: `200000` popped nodes
-  (`src/query.blood`, `src/insights.blood`).
+  (`src/core/query.blood`, `src/core/insights.blood`).
 - History: churn/hotspots scan at most `500` commits; co-change at most `300`; owners show
   top `10` authors; PR risk thresholds `churn >= 100`, `commits >= 10`, `callers >= 5`
-  (`src/history.blood`). `--pr-context` rejects empty or leading-`-` bases.
+  (`src/host/history.blood`). `--pr-context` rejects empty or leading-`-` bases.
 - Pack-task: CLI `--pack-task` uses the v2 quota bundle with default `16000` bytes and quotas
-  sigs 45% / callers 20% / tests 8% / bodies 25% / envelope reserve 2% (`src/budget.blood`).
+  sigs 45% / callers 20% / tests 8% / bodies 25% / envelope reserve 2% (`src/core/budget.blood`).
   Classic pack-task (batch `pack-task`, MCP `bleedwire_pack_task`) defaults to `12000`
-  (`src/query.blood`). Token estimate is `bytes * 10 / 23`.
+  (`src/core/query.blood`). Token estimate is `bytes * 10 / 23`.
 - Shaping/analysis defaults: `--clones` min body lines `4`; `--pack-signatures` top-k `50`;
   `--slice` shows at most `120` matching lines; `--recall`/`--lego` default `10` rows;
   `--explain-rank` default top-k `10`; edit diff preview cap `80` changed lines (`EV_DIFF_MAX_LINES`).
 - Cache: format `v1`, parser mode `exact-first+m0-fallback`, max decoded items `1,000,000`
-  (`src/cache.blood`).
-- MCP maximum inbound line: `4194304` bytes (4 MiB) (`src/mcp.blood`).
+  (`src/core/cache.blood`; filesystem I/O and environment root in `src/host/cache_io.blood`).
+- MCP maximum inbound line: `4194304` bytes (4 MiB) (`src/mcp/server.blood`).
 - Quality snapshot schema `bleedwire.quality/v1` (version `1`); delta schema
-  `bleedwire.quality-delta/v1` (`src/history.blood`).
+  `bleedwire.quality-delta/v1` (`src/core/quality.blood`).
 
 ## Git path expectations
 

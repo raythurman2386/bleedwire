@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host filesystem test: exact parser reads `src/core/parse.blood` through `std.sys.Fs`.
+namespace bleedwire
+
+test "exact parser parses a real repository source file" {
+    provide { std.sys.SystemFs } {
+        let path: str = "src/core/parse.blood"
+        let src: str = std.sys.Fs.read_text(path.clone()) ?? ""
+        assert src.len() > 1000u64
+        let Option.Some(p) = parse_source_exact(path, src) else { assert false; return }
+        assert p.exact
+        assert p.ns == "bleedwire"
+        assert p.defs.len() >= 30u64
+        let names: Vec<str> = Vec.new()
+        for d in p.defs { names.push(d.name.clone()) }
+        assert names.contains("Def") && names.contains("parse_source_scan") && names.contains("push_def")
+        let saw_call: bool = false
+        for r in p.refs {
+            if r.name == "contains_dot" && r.kind == "call" { saw_call = true }
+        }
+        assert saw_call
+    }
+}
