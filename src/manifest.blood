@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure-data manifest reader for Blood `package.blood` and `workspace.blood` files.
+///
+/// Manifests are data, not symbol sources: they are tokenized by `lex` (so comments and strings
+/// are folded) and read structurally without requiring the exact Blood parser to accept them.
+/// Supported fields:
+///   Package   { name: "...", entry: "...", src: "...", deps: [Dep { name: "..." }], test_deps: [...] }
+///   Workspace { members: ["...", ...] }
+/// Extracted lists are deterministic: sorted ascending and deduplicated.
+namespace bleedwire
+
+pub struct ManifestPackage {
+    /// Declared `name` (empty when omitted).
+    pub name: str
+    /// Declared `entry` symbol path (e.g. "pkg.main"), empty when omitted.
+    pub entry: str
+    /// Declared `src` directory relative to the manifest directory (empty or "." when omitted).
+    pub src: str
+    /// Manifest path that declared this package.
+    pub path: str
+    /// Directory prefix of the manifest path ("" for a root manifest, "dir/" otherwise).
+    pub dir: str
+    /// Sorted, deduplicated dependency names from `deps` and `test_deps`.
+    pub deps: Vec<str>
+}
+
+pub struct ManifestInfo {
+    /// One record per `Package { ... }` block found in indexed manifest files.
+    pub packages: Vec<ManifestPackage>
+    /// Sorted, deduplicated package names.
+    pub names: Vec<str>
+    /// Sorted, deduplicated `entry` values.
+    pub entries: Vec<str>
+    /// Sorted, deduplicated dependency names across all packages.
+    pub deps: Vec<str>
+    /// Sorted, deduplicated workspace member patterns.
+    pub members: Vec<str>
+}
+
+pub fn is_manifest_path(path: str) -> bool {
+    let base: str = mf_base_name(path)
+    base == "package.blood" || base == "workspace.blood"
+}
+
+priv fn mf_base_name(path: str) -> str {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i + 1u64 }
+        i += 1u64
+    }
+    path[last..path.len()].clone()
+}
+
+priv fn mf_dir_prefix(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i; found = true }
+        i += 1u64
+    }
+    if !found { return "" }
+    path[0u64..last + 1u64].clone()
+}
+
+/// Strip surrounding double quotes from a string token (escapes are not needed for names/paths).
+priv fn mf_unquote(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 2u64 && s.byte(0u64) == '"' && s.byte(n - 1u64) == '"' {
+        return s[1u64..n - 1u64].clone()
+    }
+    s.clone()
+}
+
+/// Index of the matching `}` for the `{` at `open_idx`, or `hi` when unbalanced.
+priv fn mf_skip_braces(toks: [Tok], open_idx: u64, hi: u64) -> u64 {
+    let depth: u64 = 0u64
+    let k: u64 = open_idx
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" { depth += 1u64 }
+            else if t.text == "}" {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return k }
+            }
+        }
+        k += 1u64
+    }
+    hi
+}
+
+/// Index of the matching `]` for the `[` at `open_idx`, or `hi` when unbalanced.
+priv fn mf_skip_brackets(toks: [Tok], open_idx: u64, hi: u64) -> u64 {
+    let depth: u64 = 0u64
+    let k: u64 = open_idx
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "[" { depth += 1u64 }
+            else if t.text == "]" {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return k }
+            }
+        }
+        k += 1u64
+    }
+    hi
+}
+
+/// `key: "value"` at direct brace depth inside the block `open..close`.
+priv fn mf_string_field(toks: [Tok], open: u64, close: u64, key: str) -> str {
+    let depth: u64 = 1u64
+    let k: u64 = open + 1u64
+    while k < close {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" { depth += 1u64; k += 1u64; continue }
+            if t.text == "}" { if depth > 0u64 { depth -= 1u64 }; k += 1u64; continue }
+        }
+        if depth == 1u64 && t.kind == TOK_IDENT && t.text == key
+            && k + 2u64 < close && toks[k + 1u64].kind == TOK_PUNCT && toks[k + 1u64].text == ":"
+            && toks[k + 2u64].kind == TOK_STRING {
+            return mf_unquote(toks[k + 2u64].text)
+        }
+        k += 1u64
+    }
+    ""
+}
+
+/// Collect `Dep { name: "..." }` names at direct brace depth inside a Package block.
+priv fn mf_collect_deps(toks: [Tok], open: u64, close: u64, mut deps: Vec<str>) {
+    let depth: u64 = 1u64
+    let k: u64 = open + 1u64
+    while k < close {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" { depth += 1u64; k += 1u64; continue }
+            if t.text == "}" { if depth > 0u64 { depth -= 1u64 }; k += 1u64; continue }
+        }
+        if depth == 1u64 && t.kind == TOK_IDENT && t.text == "Dep" {
+            let j: u64 = k + 1u64
+            while j < close && toks[j].kind == TOK_DOC { j += 1u64 }
+            if j < close && toks[j].kind == TOK_PUNCT && toks[j].text == "{" {
+                let end: u64 = mf_skip_braces(toks, j, close)
+                let dn: str = mf_string_field(toks, j, end, "name")
+                if dn.len() > 0u64 { deps.push(dn) }
+                k = if end < close { end + 1u64 } else { close }
+                continue
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Collect strings inside `members: [...]` at direct brace depth inside a Workspace block.
+priv fn mf_collect_members(toks: [Tok], open: u64, close: u64, mut members: Vec<str>) {
+    let depth: u64 = 1u64
+    let k: u64 = open + 1u64
+    while k < close {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" { depth += 1u64; k += 1u64; continue }
+            if t.text == "}" { if depth > 0u64 { depth -= 1u64 }; k += 1u64; continue }
+        }
+        if depth == 1u64 && t.kind == TOK_IDENT && t.text == "members"
+            && k + 2u64 < close && toks[k + 1u64].kind == TOK_PUNCT && toks[k + 1u64].text == ":"
+            && toks[k + 2u64].kind == TOK_PUNCT && toks[k + 2u64].text == "[" {
+            let end: u64 = mf_skip_brackets(toks, k + 2u64, close)
+            let j: u64 = k + 3u64
+            while j < end {
+                if toks[j].kind == TOK_STRING {
+                    let s: str = mf_unquote(toks[j].text)
+                    if s.len() > 0u64 { members.push(s) }
+                }
+                j += 1u64
+            }
+            k = if end < close { end + 1u64 } else { close }
+            continue
+        }
+        k += 1u64
+    }
+}
+
+priv fn mf_str_less(a: str, b: str) -> bool {
+    std.Ord.cmp(a, b) is Ordering.Less
+}
+
+/// Insertion-sort a string vector ascending, drop duplicates, return a fresh vector.
+priv fn mf_sorted_unique(move xs: Vec<str>) -> Vec<str> {
+    let n: u64 = xs.len()
+    let mut_i: u64 = 1u64
+    while mut_i < n {
+        let cur: str = xs[mut_i].clone()
+        let mut_j: u64 = mut_i
+        while mut_j > 0u64 && mf_str_less(cur, xs[mut_j - 1u64]) {
+            xs[mut_j] = xs[mut_j - 1u64].clone()
+            mut_j -= 1u64
+        }
+        xs[mut_j] = cur
+        mut_i += 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    for x in move xs {
+        if out.len() == 0u64 || out[out.len() - 1u64] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn mf_finalize(move packages: Vec<ManifestPackage>, move names: Vec<str>, move entries: Vec<str>, move deps: Vec<str>, move members: Vec<str>) -> ManifestInfo {
+    ManifestInfo {
+        packages,
+        names: mf_sorted_unique(move names),
+        entries: mf_sorted_unique(move entries),
+        deps: mf_sorted_unique(move deps),
+        members: mf_sorted_unique(move members),
+    }
+}
+
+/// Parse one manifest file's source. Non-manifest paths still parse any `Package`/`Workspace`
+/// blocks found in the text, so callers can use this directly on test sources.
+pub fn manifest_parse(path: str, src: str) -> ManifestInfo {
+    let toks: Vec<Tok> = lex(src)
+    let hi: u64 = toks.len()
+    let packages: Vec<ManifestPackage> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let entries: Vec<str> = Vec.new()
+    let all_deps: Vec<str> = Vec.new()
+    let all_members: Vec<str> = Vec.new()
+    let dir: str = mf_dir_prefix(path)
+    let k: u64 = 0u64
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && (t.text == "Package" || t.text == "Workspace") {
+            let j: u64 = k + 1u64
+            while j < hi && toks[j].kind == TOK_DOC { j += 1u64 }
+            if j < hi && toks[j].kind == TOK_PUNCT && toks[j].text == "{" {
+                let end: u64 = mf_skip_braces(toks, j, hi)
+                if t.text == "Package" {
+                    let name: str = mf_string_field(toks, j, end, "name")
+                    let entry: str = mf_string_field(toks, j, end, "entry")
+                    let src_dir: str = mf_string_field(toks, j, end, "src")
+                    let pdeps: Vec<str> = Vec.new()
+                    mf_collect_deps(toks, j, end, mut pdeps)
+                    let sdeps: Vec<str> = mf_sorted_unique(move pdeps)
+                    for d in sdeps.view_of() { all_deps.push(d.clone()) }
+                    if name.len() > 0u64 { names.push(name.clone()) }
+                    if entry.len() > 0u64 { entries.push(entry.clone()) }
+                    packages.push(ManifestPackage {
+                        name,
+                        entry,
+                        src: src_dir,
+                        path: path.clone(),
+                        dir: dir.clone(),
+                        deps: sdeps,
+                    })
+                } else {
+                    mf_collect_members(toks, j, end, mut all_members)
+                }
+                k = if end < hi { end + 1u64 } else { hi }
+                continue
+            }
+        }
+        k += 1u64
+    }
+    mf_finalize(move packages, move names, move entries, move all_deps, move all_members)
+}
+
+/// Merge manifest records from all indexed files (deterministic, sorted/deduped summaries).
+pub fn manifest_info(idx: Index) -> ManifestInfo {
+    mf_info_from_recs(idx.files.view_of())
+}
+
+pub fn mf_info_from_recs(recs: [FileRec]) -> ManifestInfo {
+    let packages: Vec<ManifestPackage> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let entries: Vec<str> = Vec.new()
+    let deps: Vec<str> = Vec.new()
+    let members: Vec<str> = Vec.new()
+    for r in recs {
+        if !is_manifest_path(r.path) { continue }
+        let one: ManifestInfo = manifest_parse(r.path.clone(), r.text.clone())
+        let ManifestInfo { packages: op, names: on, entries: oe, deps: od, members: om } = move one
+        for p in move op { packages.push(p) }
+        for n in move on { names.push(n) }
+        for e in move oe { entries.push(e) }
+        for d in move od { deps.push(d) }
+        for m in move om { members.push(m) }
+    }
+    mf_finalize(move packages, move names, move entries, move deps, move members)
+}
+
+/// Sorted, deduplicated `entry` symbol paths declared by indexed manifests.
+pub fn entry_names(idx: Index) -> Vec<str> {
+    manifest_info(idx).entries
+}

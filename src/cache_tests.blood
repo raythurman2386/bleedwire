@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Phase 2 parse-cache tests: serialization round-trip/strictness, key stability, root rules,
+/// MemFs hit/miss/corruption self-heal, and build identity with/without cache.
+namespace bleedwire
+
+priv fn ct_empty_def() -> Def {
+    Def {
+        name: "",
+        final_name: "",
+        kind: "",
+        ns: "",
+        path: "",
+        parent: "",
+        line: 0u64,
+        end_line: 0u64,
+        vis: "",
+        doc: "",
+        sig: "",
+        is_method: false,
+        owner_type: "",
+        span_lo: 0u64,
+        span_hi: 0u64,
+        attrs: Vec.new<str>(),
+    }
+}
+
+priv fn ct_tricky_parsed() -> Parsed {
+    let attrs: Vec<str> = Vec.new<str>()
+    attrs.push("derive")
+    attrs.push("inline(always)")
+    let d0: Def = Def {
+        name: "pkg.Line.total",
+        final_name: "total",
+        kind: "fn",
+        ns: "pkg.sub",
+        path: "src/a.blood",
+        parent: "impl pkg.Line",
+        line: 3u64,
+        end_line: 9u64,
+        vis: "pub",
+        doc: "line\tone\n\"quoted\" \\ café ✓\n:;0123",
+        sig: "fn Line.total(self) -> u64\tneeds { std.sys.Fs }",
+        is_method: true,
+        owner_type: "pkg.Line",
+        span_lo: 12u64,
+        span_hi: 210u64,
+        attrs,
+    }
+    let defs: Vec<Def> = Vec.new<Def>()
+    defs.push(d0)
+    defs.push(ct_empty_def())
+    let refs: Vec<Ref> = Vec.new<Ref>()
+    refs.push(Ref { from: 0u64, name: "total", kind: "call", line: 7u64, recv: "Line", qual: "pkg.Line.total", span_lo: 44u64, span_hi: 52u64 })
+    refs.push(Ref { from: 0u64, name: "", kind: "", line: 0u64, recv: "", qual: "", span_lo: 0u64, span_hi: 0u64 })
+    Parsed { defs, refs, ns: "pkg.sub", exact: true }
+}
+
+priv fn ct_ascii_parsed() -> Parsed {
+    let d: Def = Def {
+        name: "a.b",
+        final_name: "b",
+        kind: "fn",
+        ns: "a",
+        path: "a.blood",
+        parent: "",
+        line: 1u64,
+        end_line: 2u64,
+        vis: "pub",
+        doc: "tab\there\nnewline",
+        sig: "fn a.b() -> ()",
+        is_method: false,
+        owner_type: "",
+        span_lo: 0u64,
+        span_hi: 9u64,
+        attrs: Vec.new<str>(),
+    }
+    let defs: Vec<Def> = Vec.new<Def>()
+    defs.push(d)
+    let refs: Vec<Ref> = Vec.new<Ref>()
+    refs.push(Ref { from: 0u64, name: "x", kind: "call", line: 2u64, recv: "", qual: "a.x", span_lo: 1u64, span_hi: 3u64 })
+    Parsed { defs, refs, ns: "a", exact: false }
+}
+
+priv fn ct_src_a() -> str {
+    "namespace demo\n/// Adds two values.\npub fn add(x: u64, y: u64) -> u64 { x + y }\npub fn call_add() -> u64 { add(1u64, 2u64) }\n"
+}
+
+priv fn ct_src_tests() -> str {
+    "test \"adds\" { call_add() }\n"
+}
+
+priv fn ct_src_fallback() -> str {
+    "namespace demo\npub fn broken( -> u64 {\n"
+}
+
+priv fn ct_sample_sources() -> Vec<SourceFile> {
+    let files: Vec<SourceFile> = Vec.new<SourceFile>()
+    files.push(SourceFile { path: "package.blood", text: "Package {\n    name: \"demo\"\n    src: \"src\"\n    entry: \"demo.main\"\n}\n" })
+    files.push(SourceFile { path: "src/a.blood", text: ct_src_a() })
+    files.push(SourceFile { path: "src/a_tests.blood", text: ct_src_tests() })
+    files.push(SourceFile { path: "src/empty.blood", text: "" })
+    files.push(SourceFile { path: "src/fallback.blood", text: ct_src_fallback() })
+    files
+}
+
+priv fn ct_fingerprint(idx: Index) -> str {
+    let out: str = "files=${idx.files.len()};defs=${idx.defs.len()};sites=${idx.sites.len()};unresolved=${idx.unresolved};external=${idx.external};ambiguous=${idx.ambiguous};capped=${idx.capped};type_refs=${idx.type_refs}\n"
+    for i in 0..idx.files.len() {
+        let f: FileRec = idx.files[i]
+        out.push("f=${f.path}|${f.ns}|${f.lines}|${f.text.len()}\n")
+    }
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        out.push("d=${d.name}|${d.final_name}|${d.kind}|${d.ns}|${d.path}|${d.parent}|${d.line}|${d.end_line}|${d.vis}|${d.doc}|${d.sig}|${d.is_method}|${d.owner_type}|${d.span_lo}|${d.span_hi}|${d.attrs.len()}\n")
+        for a in d.attrs { out.push("a=${a}\n") }
+    }
+    for i in 0..idx.sites.len() {
+        let s: Site = idx.sites[i]
+        out.push("s=${s.from}>${s.to}@${s.line}:${s.kind}:${s.prov}:${s.weight}\n")
+    }
+    for i in 0..idx.rank.len() {
+        out.push("r=${idx.rank[i]}\n")
+    }
+    out
+}
+
+test "cache: encode/decode round-trips all Def/Ref fields and tricky UTF-8 strings" {
+    let p: Parsed = ct_tricky_parsed()
+    let enc: str = encode_parsed(p)
+    assert enc.starts_with(CACHE_MAGIC)
+    let dec: Option<Parsed> = decode_parsed(enc)
+    assert dec is Option.Some(_)
+    let q: Parsed = dec ?? ct_tricky_parsed()
+    assert encode_parsed(q) == enc
+    assert q.ns == "pkg.sub" && q.exact
+    assert q.defs.len() == 2u64 && q.refs.len() == 2u64
+    let d: Def = q.defs[0]
+    assert d.name == "pkg.Line.total" && d.final_name == "total" && d.kind == "fn"
+    assert d.ns == "pkg.sub" && d.path == "src/a.blood" && d.parent == "impl pkg.Line"
+    assert d.line == 3u64 && d.end_line == 9u64 && d.vis == "pub"
+    assert d.doc == "line\tone\n\"quoted\" \\ café ✓\n:;0123"
+    assert d.sig == "fn Line.total(self) -> u64\tneeds { std.sys.Fs }"
+    assert d.is_method && d.owner_type == "pkg.Line"
+    assert d.span_lo == 12u64 && d.span_hi == 210u64
+    assert d.attrs.len() == 2u64 && d.attrs[0] == "derive" && d.attrs[1] == "inline(always)"
+    let e: Def = q.defs[1]
+    assert e.name == "" && e.doc == "" && e.attrs.len() == 0u64 && !e.is_method
+    let r0: Ref = q.refs[0]
+    assert r0.from == 0u64 && r0.name == "total" && r0.kind == "call" && r0.line == 7u64
+    assert r0.recv == "Line" && r0.qual == "pkg.Line.total" && r0.span_lo == 44u64 && r0.span_hi == 52u64
+    let r1: Ref = q.refs[1]
+    assert r1.name == "" && r1.kind == "" && r1.recv == "" && r1.qual == "" && r1.span_lo == 0u64
+    // Exact parser output also round-trips; M0 fallback keeps exact=false.
+    let parsed_a: Parsed = parse_source("src/a.blood", ct_src_a())
+    let enc_a: str = encode_parsed(parsed_a)
+    let dec_a: Option<Parsed> = decode_parsed(enc_a)
+    assert dec_a is Option.Some(_)
+    let qa: Parsed = dec_a ?? ct_ascii_parsed()
+    assert encode_parsed(qa) == enc_a && qa.exact == parsed_a.exact
+    let p_false: Parsed = ct_ascii_parsed()
+    let enc_f: str = encode_parsed(p_false)
+    let dec_f: Option<Parsed> = decode_parsed(enc_f)
+    assert dec_f is Option.Some(_)
+    let qf: Parsed = dec_f ?? ct_tricky_parsed()
+    assert !qf.exact && qf.defs.len() == 1u64 && qf.refs.len() == 1u64
+}
+
+test "cache: decoder rejects truncation, trailing bytes, bad magic, and malformed tokens" {
+    assert decode_parsed("") is Option.None
+    assert decode_parsed(CACHE_MAGIC.clone()) is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v2\n0:0;0;0;0;") is Option.None
+    assert decode_parsed("${CACHE_MAGIC}0:0;0;0;0;") is Option.None
+    let enc: str = encode_parsed(ct_ascii_parsed())
+    assert decode_parsed("${enc}x") is Option.None
+    assert decode_parsed("${enc}\n") is Option.None
+    let cut: u64 = 0u64
+    while cut < enc.len() {
+        let prefix: str = enc[0u64..cut].clone()
+        assert decode_parsed(prefix) is Option.None
+        cut += 1u64
+    }
+    let tricky: str = encode_parsed(ct_tricky_parsed())
+    assert decode_parsed(tricky[0u64..tricky.len() - 1u64].clone()) is Option.None
+    assert decode_parsed(tricky[0u64..tricky.len() - 5u64].clone()) is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n0:0;0;999999999;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n0:0;2;0;0;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n-1:x0;0;0;0;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n2:x0;0;0;0;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n0:0;0;1;0;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n0:0;0;0;1;0:0;0;0;0:0;0;0;0;0;") is Option.None
+    assert decode_parsed("bleedwire.parse-cache/v1\n0:0;0;0;0;999999999999999999999999;") is Option.None
+}
+
+test "cache: key is stable 64-hex and changes with path, content, version, and parser mode" {
+    let src: str = "namespace demo\npub fn a() -> u64 { 1u64 }\n"
+    let k1: str = cache_key("src/a.blood", src)
+    let k2: str = cache_key("src/a.blood", src)
+    assert k1.len() == 64u64 && cache_key_valid(k1)
+    assert k1 == k2
+    assert k1 != cache_key("src/b.blood", src)
+    assert k1 != cache_key("src/a.blood", "namespace demo\npub fn a() -> u64 { 2u64 }\n")
+    assert k1 != cache_key("src/a.blood", "namespace demo\npub fn a() -> u64 { 1u64 }\n\n")
+    assert k1 != cache_key_with("src/a.blood", src, CACHE_FORMAT_VERSION + 1u64, CACHE_PARSER_MODE)
+    assert k1 != cache_key_with("src/a.blood", src, CACHE_FORMAT_VERSION, "m0-only")
+    assert !cache_key_valid("")
+    assert !cache_key_valid("../../etc/passwd")
+    assert !cache_key_valid("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789")
+    assert !cache_key_valid("g${k1[1u64..64u64]}")
+    let p: str = cache_entry_path("/root", k1)
+    assert p.starts_with("/root/v1/parse/")
+    assert p.contains("/${k1[0u64..2u64]}/")
+    assert p.ends_with("${k1}.cache")
+    assert cache_entry_path("/root", "bad") == ""
+}
+
+test "cache: root resolution follows env precedence and missing HOME disables" {
+    assert cache_root_from(Option.Some("/direct"), Option.Some("/xdg"), Option.Some("/home")) == Option.Some("/direct")
+    assert cache_root_from(Option.Some(""), Option.Some("/xdg"), Option.Some("/home")) == Option.Some(std.path.join("/xdg", "bleedwire"))
+    assert cache_root_from(Option.None, Option.Some("/xdg"), Option.Some("/home")) == Option.Some(std.path.join("/xdg", "bleedwire"))
+    assert cache_root_from(Option.None, Option.None, Option.Some("/home")) == Option.Some(std.path.join(std.path.join("/home", ".cache"), "bleedwire"))
+    assert cache_root_from(Option.None, Option.Some(""), Option.Some("/home")) == Option.Some(std.path.join(std.path.join("/home", ".cache"), "bleedwire"))
+    assert cache_root_from(Option.None, Option.None, Option.Some("")) is Option.None
+    assert cache_root_from(Option.None, Option.None, Option.None) is Option.None
+    let m1: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("BLEEDWIRE_CACHE_DIR", "/direct"), ("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home")])?
+    provide { std.sys.Env.Fixed(move m1) } {
+        assert cache_root() == Option.Some("/direct")
+        assert !cache_disabled_by_env()
+    }
+    let m2: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home")])?
+    provide { std.sys.Env.Fixed(move m2) } {
+        assert cache_root() == Option.Some(std.path.join("/xdg", "bleedwire"))
+    }
+    let m3: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home")])?
+    provide { std.sys.Env.Fixed(move m3) } {
+        assert cache_root() == Option.Some(std.path.join(std.path.join("/home", ".cache"), "bleedwire"))
+    }
+    provide { std.sys.Env.Empty } {
+        assert cache_root() is Option.None
+        assert !cache_disabled_by_env()
+    }
+    let m4: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home"), ("BLEEDWIRE_NO_CACHE", "1")])?
+    provide { std.sys.Env.Fixed(move m4) } {
+        assert cache_disabled_by_env()
+    }
+    let m5: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home"), ("BLEEDWIRE_NO_CACHE", "0")])?
+    provide { std.sys.Env.Fixed(move m5) } {
+        assert !cache_disabled_by_env()
+    }
+}
+
+test "cache: MemFs store/load round-trip, invalid keys, and parse_source_cached hit/miss stats" {
+    provide { std.sys.MemFs } {
+        let root: str = "/cache-root"
+        let p: Parsed = ct_tricky_parsed()
+        let key: str = cache_key("src/a.blood", "raw")
+        assert cache_load(root, key) is Option.None
+        assert cache_load(root, "bad") is Option.None
+        assert !cache_store(root, "bad", p)
+        assert cache_store(root, key, p)
+        let path: str = cache_entry_path(root, key)
+        assert std.sys.Fs.exists(path)?
+        let got: Option<Parsed> = cache_load(root, key)
+        assert got is Option.Some(_)
+        let q: Parsed = got ?? ct_tricky_parsed()
+        assert encode_parsed(q) == encode_parsed(p)
+        assert cache_store(root, key, p)
+
+        let src: str = "namespace demo\npub fn target() -> u64 { 1u64 }\npub fn caller() -> u64 { target() }\n"
+        let spath: str = "src/demo.blood"
+        let expected: Parsed = parse_source(spath, src)
+        let (p0, st0) = parse_source_cached(spath, src, Option<str>.None, cache_stats_empty())
+        assert encode_parsed(p0) == encode_parsed(expected)
+        assert st0.hits == 0u64 && st0.misses == 0u64 && st0.stores == 0u64 && st0.load_errors == 0u64
+        let croot: str = "/cache-parse"
+        let (p1, st1) = parse_source_cached(spath, src, Option<str>.Some(croot.clone()), st0)
+        assert encode_parsed(p1) == encode_parsed(expected)
+        assert st1.hits == 0u64 && st1.misses == 1u64 && st1.stores == 1u64 && st1.load_errors == 0u64
+        let (p2, st2) = parse_source_cached(spath, src, Option<str>.Some(croot.clone()), st1)
+        assert encode_parsed(p2) == encode_parsed(expected)
+        assert st2.hits == 1u64 && st2.misses == 1u64 && st2.stores == 1u64 && st2.load_errors == 0u64
+        let (p3, st3) = parse_source_cached(spath, src, Option<str>.Some(""), st2)
+        assert encode_parsed(p3) == encode_parsed(expected)
+        assert st3.hits == st2.hits && st3.misses == st2.misses && st3.stores == st2.stores
+
+        let src2: str = "namespace demo\npub fn target() -> u64 { 2u64 }\n"
+        let (p4, st4) = parse_source_cached(spath, src2, Option<str>.Some(croot.clone()), st3)
+        assert encode_parsed(p4) == encode_parsed(parse_source(spath, src2))
+        assert st4.hits == 1u64 && st4.misses == 2u64 && st4.stores == 2u64
+        assert cache_key(spath, src) != cache_key(spath, src2)
+        let (_, st5) = parse_source_cached("src/other.blood", src, Option<str>.Some(croot.clone()), st4)
+        assert st5.hits == 1u64 && st5.misses == 3u64 && st5.stores == 3u64
+
+        // Corrupt entry: miss is counted as a load error, reparse, and rewrite heals it.
+        let key_a: str = cache_key(spath, src)
+        let cpath: str = cache_entry_path(croot, key_a)
+        std.sys.write_text(cpath, "not a cache entry")?
+        assert cache_load(croot, key_a) is Option.None
+        let (p6, st6) = parse_source_cached(spath, src, Option<str>.Some(croot.clone()), st5)
+        assert encode_parsed(p6) == encode_parsed(expected)
+        assert st6.hits == 1u64 && st6.misses == 4u64 && st6.stores == 4u64 && st6.load_errors == 1u64
+        let healed: Option<Parsed> = cache_load(croot, key_a)
+        assert healed is Option.Some(_)
+        let hp: Parsed = healed ?? ct_tricky_parsed()
+        assert encode_parsed(hp) == encode_parsed(expected)
+        // Truncated entry also self-heals.
+        let good: str = encode_parsed(expected)
+        std.sys.write_text(cpath, good[0u64..good.len() - 1u64].clone())?
+        let (_, st7) = parse_source_cached(spath, src, Option<str>.Some(croot.clone()), st6)
+        assert st7.hits == 1u64 && st7.misses == 5u64 && st7.stores == 5u64 && st7.load_errors == 2u64
+        let healed2: Option<Parsed> = cache_load(croot, key_a)
+        assert healed2 is Option.Some(_)
+    }
+}
+
+test "cache: build_from_parsed and build_with_cache keep output identical; warm hits and corrupt heal" {
+    let idx0: Index = build(ct_sample_sources())
+    let files_a: Vec<SourceFile> = ct_sample_sources()
+    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files_a.len())
+    for i in 0..files_a.len() {
+        if is_manifest_path(files_a[i].path) {
+            let none: Parsed = Parsed { defs: Vec.new<Def>(), refs: Vec.new<Ref>(), ns: "", exact: false }
+            parsed.push(none)
+        } else {
+            parsed.push(parse_source(files_a[i].path, files_a[i].text))
+        }
+    }
+    let idx_bp: Index = build_from_parsed(files_a, parsed)
+    let fp0: str = ct_fingerprint(idx0)
+    assert ct_fingerprint(idx_bp) == fp0
+    assert quality_snapshot_json(idx_bp) == quality_snapshot_json(idx0)
+
+    provide { std.sys.MemFs } {
+        let root: str = "/cache-build"
+        let (idx_cold, st1) = build_with_cache(ct_sample_sources(), Option<str>.Some(root.clone()), cache_stats_empty())
+        assert ct_fingerprint(idx_cold) == fp0
+        assert quality_snapshot_json(idx_cold) == quality_snapshot_json(idx0)
+        assert st1.hits == 0u64 && st1.misses == 4u64 && st1.stores == 4u64 && st1.load_errors == 0u64
+        let (idx_warm, st2) = build_with_cache(ct_sample_sources(), Option<str>.Some(root.clone()), st1)
+        assert ct_fingerprint(idx_warm) == fp0
+        assert st2.hits == 4u64 && st2.misses == 4u64 && st2.stores == 4u64 && st2.load_errors == 0u64
+        let (idx_off, st3) = build_with_cache(ct_sample_sources(), Option<str>.Some(""), st2)
+        assert ct_fingerprint(idx_off) == fp0
+        assert st3.hits == st2.hits && st3.misses == st2.misses && st3.stores == st2.stores
+        let (idx_none, st4) = build_with_cache(ct_sample_sources(), Option<str>.None, st3)
+        assert ct_fingerprint(idx_none) == fp0
+        assert st4.hits == st3.hits && st4.misses == st3.misses && st4.stores == st3.stores
+
+        let key_a: str = cache_key("src/a.blood", ct_src_a())
+        let cpath: str = cache_entry_path(root, key_a)
+        std.sys.write_text(cpath, "garbage")?
+        let (idx_heal, st5) = build_with_cache(ct_sample_sources(), Option<str>.Some(root.clone()), st4)
+        assert ct_fingerprint(idx_heal) == fp0
+        assert st5.hits == 7u64 && st5.misses == 5u64 && st5.stores == 5u64 && st5.load_errors == 1u64
+        let healed: Option<Parsed> = cache_load(root, key_a)
+        assert healed is Option.Some(_)
+
+        // Same content at a different path gets a different key and keeps the new path in defs.
+        let renamed: Vec<SourceFile> = Vec.new<SourceFile>()
+        renamed.push(SourceFile { path: "src/renamed.blood", text: ct_src_a() })
+        let (idx_renamed, st6) = build_with_cache(renamed, Option<str>.Some(root.clone()), st5)
+        assert st6.misses == 6u64 && st6.hits == 7u64 && st6.stores == 6u64
+        assert idx_renamed.defs.len() > 0u64 && idx_renamed.defs[0].path == "src/renamed.blood"
+        let key_r: str = cache_key("src/renamed.blood", ct_src_a())
+        assert key_r != key_a
+        assert cache_load(root, key_r) is Option.Some(_)
+    }
+}

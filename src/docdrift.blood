@@ -1,0 +1,435 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// `--doc-drift`: heuristic detection of documented claims that no longer resolve to an
+/// indexed definition. It scans `Def.doc` strings (and orphan `///` comment lines) for:
+///
+/// 1. backticked code spans containing identifier/path tokens (`name`, `Type.method`), and
+/// 2. bare `name(` call mentions in `///` comments (outside backticked spans).
+///
+/// A token is reported as `missing-symbol` when neither the token, any dot-suffix, nor its
+/// final segment matches any indexed def name/final_name and it is not in the builtin/keyword
+/// allowlist or a `std.`/`pkg.`/`blood.` qualified path. This is lexical/hierarchical only:
+/// no type checking, macro expansion, or local-variable awareness. Deterministic.
+namespace bleedwire
+
+priv struct DdRow {
+    kind: str,
+    path: str,
+    line: u64,
+    in_name: str,
+    symbol: str,
+    via: str,
+    claim: str,
+}
+
+impl std.Eq for DdRow {
+    @inline fn eq(a: Self, b: Self) -> bool {
+        a.kind == b.kind && a.path == b.path && a.line == b.line
+            && a.in_name == b.in_name && a.symbol == b.symbol && a.via == b.via
+    }
+}
+
+impl std.Ord for DdRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        let pc: Ordering = std.Ord.cmp(a.path, b.path)
+        if pc != Ordering.Equal { return pc }
+        if a.line < b.line { return Ordering.Less }
+        if a.line > b.line { return Ordering.Greater }
+        let ic: Ordering = std.Ord.cmp(a.in_name, b.in_name)
+        if ic != Ordering.Equal { return ic }
+        let sc: Ordering = std.Ord.cmp(a.symbol, b.symbol)
+        if sc != Ordering.Equal { return sc }
+        let vc: Ordering = std.Ord.cmp(a.via, b.via)
+        if vc != Ordering.Equal { return vc }
+        std.Ord.cmp(a.claim, b.claim)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct DdState {
+    names: Map<str, u64>,
+    seen: Map<str, u64>,
+    rows: Vec<DdRow>,
+    checked: u64,
+    all_drift: u64,
+    filter: str,
+}
+
+@inline
+priv fn dd_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn dd_ident_cont(b: u8) -> bool {
+    dd_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn dd_clip(s: str) -> str {
+    let t: str = s.trim().clone()
+    if t.len() <= 160u64 { return t }
+    let cut: u64 = 160u64
+    while cut > 0u64 && !t.is_char_boundary(cut) { cut -= 1u64 }
+    t[0u64..cut].clone()
+}
+
+/// True for Blood keywords, builtin/common std type names, and qualified external paths
+/// (`std.*`, `pkg.*`, `blood.*`) that should not be reported as missing local symbols.
+priv fn dd_common(s: str) -> bool {
+    if s.starts_with("std.") || s.starts_with("pkg.") || s.starts_with("blood.")
+        || s.starts_with("Option.") || s.starts_with("Result.") || s.starts_with("Ordering.") {
+        return true
+    }
+    match s {
+        "fn" | "let" | "pub" | "priv" | "struct" | "enum" | "trait" | "service" | "layer"
+        | "impl" | "bundle" | "type" | "alias" | "const" | "test" | "prop" | "namespace"
+        | "needs" | "fails" | "requires" | "ensures" | "return" | "if" | "else" | "match"
+        | "loop" | "for" | "while" | "break" | "continue" | "recur" | "try" | "catch"
+        | "assert" | "fail" | "provide" | "scope" | "fork" | "all" | "race" | "quote"
+        | "dyn" | "buf" | "simd" | "is" | "as" | "in" | "where" | "from" | "defer"
+        | "errdefer" | "shareable" | "default" | "view" | "region" | "extern"
+        | "with_timeout" | "race_ok" | "linear" | "copy" | "mut" | "move" | "self" | "Self"
+        | "true" | "false" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
+        | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bool" | "char"
+        | "str" | "void" | "unit" | "Option" | "Some" | "None" | "Result" | "Ok" | "Err"
+        | "Vec" | "Map" | "Set" | "Box" | "String" | "Bytes" | "Ordering" | "Less" | "Equal"
+        | "Greater" | "Copy" | "Clone" | "Eq" | "Ord" | "Hash" | "Default" | "Debug"
+        | "Display" | "Iterator" | "IntoIterator" | "Send" | "Sync" | "Any" | "View"
+        | "Owned" | "Linear" | "Shareable" | "Nat" | "Int" | "Float" | "Text" | "List"
+        | "Dict" | "Array" | "Slice" | "Buf" | "Mutex" | "Atomic" | "Shared" | "Span"
+        | "Token" | "Error" | "Fs" | "Stdio" | "Env" | "Process" | "Tasks" | "std" | "pkg"
+        | "blood" => true
+        _ => false
+    }
+}
+
+priv fn dd_strip_trailing_dots(s: str) -> str {
+    let mut_n: u64 = s.len()
+    while mut_n > 0u64 && s.byte(mut_n - 1u64) == '.' { mut_n -= 1u64 }
+    if mut_n == s.len() { s.clone() } else { s[0u64..mut_n].clone() }
+}
+
+/// Resolve a dotted token against known def names/final_names by full token or any dot-suffix.
+priv fn dd_resolves(names: Map<str, u64>, token: str) -> bool {
+    if names.contains_str(token) { return true }
+    let n: u64 = token.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        if token.byte(mut_i) == '.' {
+            let suf: str = token[mut_i + 1u64..n].clone()
+            // Strip further leading dots defensively; dot-suffixes start at identifiers.
+            if suf.len() > 0u64 && suf.byte(0u64) != '.' && names.contains_str(suf) {
+                return true
+            }
+        }
+        mut_i += 1u64
+    }
+    false
+}
+
+priv fn dd_eval_token(
+    mut st: DdState,
+    raw_token: str,
+    path: str,
+    line: u64,
+    in_name: str,
+    via: str,
+    claim: str,
+) {
+    let token: str = dd_strip_trailing_dots(raw_token)
+    if token.len() == 0u64 { return }
+    st.checked += 1u64
+    if dd_common(token) { return }
+    if dd_resolves(st.names, token) { return }
+    let key: str = "${path}|${line}|${in_name}|${token}"
+    if st.seen.contains_str(key) { return }
+    st.seen.insert_str_view(key, 1u64)
+    st.all_drift += 1u64
+    if st.filter.len() > 0u64 {
+        if !path.contains(st.filter) && !in_name.contains(st.filter) && !token.contains(st.filter) {
+            return
+        }
+    }
+    st.rows.push(DdRow {
+        kind: "missing-symbol".clone(),
+        path: path.clone(),
+        line,
+        in_name: in_name.clone(),
+        symbol: token.clone(),
+        via: via.clone(),
+        claim: dd_clip(claim),
+    })
+}
+
+/// Backtick prose words like `git` or `Type` are not symbol claims; require a separator,
+/// a digit, or camelCase internal capitalization (e.g. `parse_source`, `std.Vec`, `FooBar`).
+priv fn dd_plausible_backtick(tok: str) -> bool {
+    if tok.ends_with(".blood") || tok.ends_with(".md") || tok.ends_with(".sh")
+        || tok.ends_with(".json") || tok.ends_with(".txt") || tok.ends_with(".toml") {
+        return false
+    }
+    let has_lower: bool = false
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let b: u8 = tok.byte(i)
+        if b == '_' || b == '.' { return true }
+        if b >= '0' && b <= '9' { return true }
+        if b >= 'a' && b <= 'z' { has_lower = true }
+        if i > 0u64 && has_lower && b >= 'A' && b <= 'Z' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Extract identifier/path tokens inside backtick spans and evaluate them.
+priv fn dd_scan_backticks(
+    mut st: DdState,
+    text: str,
+    path: str,
+    line: u64,
+    in_name: str,
+    claim: str,
+) {
+    let n: u64 = text.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        if text.byte(mut_i) != '`' {
+            mut_i += 1u64
+            continue
+        }
+        let start: u64 = mut_i + 1u64
+        let mut_j: u64 = start
+        while mut_j < n && text.byte(mut_j) != '`' { mut_j += 1u64 }
+        if mut_j >= n { break }
+        let content: str = text[start..mut_j].clone()
+        let cn: u64 = content.len()
+        let mut_k: u64 = 0u64
+        while mut_k < cn {
+            let b: u8 = content.byte(mut_k)
+            if !dd_ident_start(b) {
+                mut_k += 1u64
+                continue
+            }
+            let ts: u64 = mut_k
+            while mut_k < cn {
+                let c: u8 = content.byte(mut_k)
+                if dd_ident_cont(c) || c == '.' { mut_k += 1u64 } else { break }
+            }
+            let tok: str = content[ts..mut_k].clone()
+            if dd_plausible_backtick(tok) {
+                dd_eval_token(mut st, tok, path, line, in_name, "backtick", claim)
+            }
+        }
+        mut_i = mut_j + 1u64
+    }
+}
+
+/// Extract bare `name(` mentions outside backtick spans and evaluate them.
+priv fn dd_scan_calls(
+    mut st: DdState,
+    text: str,
+    path: str,
+    line: u64,
+    in_name: str,
+    claim: str,
+) {
+    let n: u64 = text.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let b: u8 = text.byte(mut_i)
+        if b == '`' {
+            mut_i += 1u64
+            while mut_i < n && text.byte(mut_i) != '`' { mut_i += 1u64 }
+            if mut_i < n { mut_i += 1u64 }
+            continue
+        }
+        if !dd_ident_start(b) {
+            mut_i += 1u64
+            continue
+        }
+        let ts: u64 = mut_i
+        while mut_i < n {
+            let c: u8 = text.byte(mut_i)
+            if dd_ident_cont(c) || c == '.' { mut_i += 1u64 } else { break }
+        }
+        let te: u64 = mut_i
+        // Require an immediate `(` (not prose "(...)" or markdown `[text](url)`).
+        let prev_bracket: bool = ts > 0u64 && text.byte(ts - 1u64) == '['
+        if mut_i < n && text.byte(mut_i) == '(' && !prev_bracket {
+            let tok: str = text[ts..te].clone()
+            dd_eval_token(mut st, tok, path, line, in_name, "comment-call", claim)
+        }
+    }
+}
+
+/// If `line` (1-based) starts an optional-whitespace `///` (but not `////`) doc comment,
+/// return (true, trimmed body after `///`).
+priv fn dd_doc_line(line: str) -> (bool, str) {
+    let n: u64 = line.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let b: u8 = line.byte(mut_i)
+        if b == ' ' || b == '\t' || b == '\r' { mut_i += 1u64 } else { break }
+    }
+    if mut_i + 2u64 >= n { return (false, "".clone()) }
+    if line.byte(mut_i) != '/' || line.byte(mut_i + 1u64) != '/' || line.byte(mut_i + 2u64) != '/' {
+        return (false, "".clone())
+    }
+    if mut_i + 3u64 < n && line.byte(mut_i + 3u64) == '/' { return (false, "".clone()) }
+    (true, line[mut_i + 3u64..n].trim().clone())
+}
+
+/// True when a `///` line body is already part of some def's `Def.doc` in the same file
+/// (so the Def.doc pass covered it at `def.line` with `in=<def name>`).
+priv fn dd_covered_by_doc(idx: Index, path: str, body: str) -> bool {
+    if body.len() == 0u64 { return false }
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.path != path { continue }
+        if d.doc.len() == 0u64 { continue }
+        if d.doc.contains(body) { return true }
+    }
+    false
+}
+
+pub fn docdrift_xml(idx: Index, filter: str) -> str {
+    let names: Map<str, u64> = Map.with_capacity<str, u64>(idx.defs.len() * 2u64 + 8u64)
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.name.len() > 0u64 && !names.contains_str(d.name) {
+            names.insert(d.name.clone(), 1u64)
+        }
+        if d.final_name.len() > 0u64 && !names.contains_str(d.final_name) {
+            names.insert(d.final_name.clone(), 1u64)
+        }
+    }
+    let st: DdState = DdState {
+        names,
+        seen: Map.new<str, u64>(),
+        rows: Vec.new(),
+        checked: 0u64,
+        all_drift: 0u64,
+        filter: filter.clone(),
+    }
+    let mut_docs: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.doc.trim().len() == 0u64 { continue }
+        mut_docs += 1u64
+        let claim: str = dd_clip(d.doc)
+        dd_scan_backticks(mut st, d.doc, d.path, d.line, d.name, claim)
+        dd_scan_calls(mut st, d.doc, d.path, d.line, d.name, claim)
+    }
+    for fi in 0..idx.files.len() {
+        let f: FileRec = idx.files[fi]
+        let parts: Vec<str> = f.text.split("\n")
+        let n: u64 = if f.text.ends_with("\n") && parts.len() > 0u64 {
+            parts.len() - 1u64
+        } else {
+            parts.len()
+        }
+        for li in 0..n {
+            let (is_doc, body): (bool, str) = dd_doc_line(parts[li])
+            if !is_doc || body.len() == 0u64 { continue }
+            if dd_covered_by_doc(idx, f.path, body) { continue }
+            mut_docs += 1u64
+            let line_no: u64 = li + 1u64
+            dd_scan_backticks(mut st, parts[li], f.path, line_no, "", body)
+            dd_scan_calls(mut st, parts[li], f.path, line_no, "", body)
+        }
+    }
+    let rows: Vec<DdRow> = Vec.new()
+    for r in st.rows {
+        rows.push(DdRow {
+            kind: r.kind.clone(),
+            path: r.path.clone(),
+            line: r.line,
+            in_name: r.in_name.clone(),
+            symbol: r.symbol.clone(),
+            via: r.via.clone(),
+            claim: r.claim.clone(),
+        })
+    }
+    rows.sort()
+    let drift: u64 = rows.len()
+    let found: u64 = if drift > 0u64 { 1u64 } else { 0u64 }
+    let out: str = ""
+    out.push("<doc-drift filter='${xml_escape(filter)}' found='${found}' drift='${drift}' total_drift='${st.all_drift}' count='${drift}' docs_scanned='${mut_docs}' claims_checked='${st.checked}' counts_floor='1' heuristic='backtick+comment-call' lexical='1'>\n")
+    out.push("<disclosure>heuristic: backticked identifier/path tokens and bare name( mentions in /// docs checked against indexed def name/final_name; not type checking</disclosure>\n")
+    for r in rows {
+        out.push("<r kind='missing-symbol' p='${xml_escape(r.path)}' line='${r.line}' in='${xml_escape(r.in_name)}' symbol='${xml_escape(r.symbol)}' via='${r.via}' claim='${xml_escape(r.claim)}'/>\n")
+    }
+    out.push("</doc-drift>\n")
+    out
+}
+
+pub fn docdrift_json(idx: Index, filter: str) -> str {
+    let names: Map<str, u64> = Map.with_capacity<str, u64>(idx.defs.len() * 2u64 + 8u64)
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.name.len() > 0u64 && !names.contains_str(d.name) {
+            names.insert(d.name.clone(), 1u64)
+        }
+        if d.final_name.len() > 0u64 && !names.contains_str(d.final_name) {
+            names.insert(d.final_name.clone(), 1u64)
+        }
+    }
+    let st: DdState = DdState {
+        names,
+        seen: Map.new<str, u64>(),
+        rows: Vec.new(),
+        checked: 0u64,
+        all_drift: 0u64,
+        filter: filter.clone(),
+    }
+    let mut_docs: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.doc.trim().len() == 0u64 { continue }
+        mut_docs += 1u64
+        let claim: str = dd_clip(d.doc)
+        dd_scan_backticks(mut st, d.doc, d.path, d.line, d.name, claim)
+        dd_scan_calls(mut st, d.doc, d.path, d.line, d.name, claim)
+    }
+    for fi in 0..idx.files.len() {
+        let f: FileRec = idx.files[fi]
+        let parts: Vec<str> = f.text.split("\n")
+        let n: u64 = if f.text.ends_with("\n") && parts.len() > 0u64 {
+            parts.len() - 1u64
+        } else {
+            parts.len()
+        }
+        for li in 0..n {
+            let (is_doc, body): (bool, str) = dd_doc_line(parts[li])
+            if !is_doc || body.len() == 0u64 { continue }
+            if dd_covered_by_doc(idx, f.path, body) { continue }
+            mut_docs += 1u64
+            let line_no: u64 = li + 1u64
+            dd_scan_backticks(mut st, parts[li], f.path, line_no, "", body)
+            dd_scan_calls(mut st, parts[li], f.path, line_no, "", body)
+        }
+    }
+    let rows: Vec<DdRow> = Vec.new()
+    for r in st.rows {
+        rows.push(DdRow {
+            kind: r.kind.clone(),
+            path: r.path.clone(),
+            line: r.line,
+            in_name: r.in_name.clone(),
+            symbol: r.symbol.clone(),
+            via: r.via.clone(),
+            claim: r.claim.clone(),
+        })
+    }
+    rows.sort()
+    let drift: u64 = rows.len()
+    let found: u64 = if drift > 0u64 { 1u64 } else { 0u64 }
+    let out: str = "{\"schema\":\"bleedwire.doc-drift/v1\",\"filter\":${json_escape(filter)},\"found\":${found},\"drift\":${drift},\"total_drift\":${st.all_drift},\"count\":${drift},\"docs_scanned\":${mut_docs},\"claims_checked\":${st.checked},\"counts_floor\":1,\"heuristic\":\"backtick+comment-call\",\"lexical\":true,\"rows\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: DdRow = rows[i]
+        out.push("{\"kind\":\"missing-symbol\",\"p\":${json_escape(r.path)},\"line\":${r.line},\"in\":${json_escape(r.in_name)},\"symbol\":${json_escape(r.symbol)},\"via\":${json_escape(r.via)},\"claim\":${json_escape(r.claim)}}")
+    }
+    out.push("]}\n")
+    out
+}

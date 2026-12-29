@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Blood-only lexer for the bleedwire index. Skips whitespace and `//` comments, keeps a
+/// `///` doc token, and folds strings/raw strings/char literals into opaque tokens so braces
+/// and keywords inside text never reach the parser.
+namespace bleedwire
+
+pub const TOK_IDENT: u8 = 1u8
+pub const TOK_PUNCT: u8 = 2u8
+pub const TOK_STRING: u8 = 3u8
+pub const TOK_NUMBER: u8 = 4u8
+pub const TOK_DOC: u8 = 5u8
+
+pub struct Tok {
+    pub kind: u8
+    pub text: str
+    pub line: u64
+    pub lo: u64
+    pub hi: u64
+}
+
+@inline
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+pub fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Byte index just past the quote starting at `at` (which is the opening `"`).
+priv fn skip_double(src: str, at: u64, n: u64) -> u64 {
+    let i: u64 = at + 1u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '"' { return i + 1u64 }
+        if b == '$' && i + 1u64 < n && src.byte(i + 1u64) == '{' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                let c: u8 = src.byte(i)
+                if c == '"' {
+                    i = skip_double(src, i, n)
+                    continue
+                }
+                if c == '\'' {
+                    i = skip_char(src, i, n)
+                    continue
+                }
+                if c == '{' {
+                    depth += 1u64
+                    i += 1u64
+                    continue
+                }
+                if c == '}' {
+                    depth -= 1u64
+                    i += 1u64
+                    continue
+                }
+                i += 1u64
+            }
+            continue
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Byte index just past the `'...'` literal starting at `at`.
+priv fn skip_char(src: str, at: u64, n: u64) -> u64 {
+    let i: u64 = at + 1u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '\'' { return i + 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Raw string `r"..."` / `r#"..."#` starting at `at`. `at` points at the `r`.
+priv fn skip_raw(src: str, at: u64, n: u64) -> u64 {
+    let i: u64 = at + 1u64
+    let hashes: u64 = 0u64
+    while i < n && src.byte(i) == '#' {
+        hashes += 1u64
+        i += 1u64
+    }
+    if i >= n || src.byte(i) != '"' { return at + 1u64 }
+    i += 1u64
+    while i < n {
+        if src.byte(i) == '"' {
+            let mut_end: u64 = i + 1u64
+            let h: u64 = 0u64
+            while h < hashes && mut_end < n && src.byte(mut_end) == '#' {
+                h += 1u64
+                mut_end += 1u64
+            }
+            if h == hashes { return mut_end }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// True when `at` starts `r"..."` or `r#"..."#` (not an identifier that merely starts with r).
+priv fn raw_string_at(src: str, at: u64, n: u64) -> bool {
+    if src.byte(at) != 'r' || at + 1u64 >= n { return false }
+    let b: u8 = src.byte(at + 1u64)
+    if b == '"' { return true }
+    if b != '#' { return false }
+    let mut_i: u64 = at + 1u64
+    while mut_i < n && src.byte(mut_i) == '#' { mut_i += 1u64 }
+    mut_i < n && src.byte(mut_i) == '"'
+}
+
+pub fn lex(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = Vec.new()
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '\n' {
+            line += 1u64
+            i += 1u64
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            let start: u64 = i
+            let third_slash: bool = i + 2u64 < n && src.byte(i + 2u64) == '/'
+            let fourth_slash: bool = i + 3u64 < n && src.byte(i + 3u64) == '/'
+            while i < n && src.byte(i) != '\n' { i += 1u64 }
+            if third_slash && !fourth_slash {
+                let body: str = src[start + 3u64..i].trim().clone()
+                out.push(Tok { kind: TOK_DOC, text: body, line, lo: start, hi: i })
+            }
+            continue
+        }
+        if b == '"' {
+            let start: u64 = i
+            let start_line: u64 = line
+            let end: u64 = skip_double(src, i, n)
+            i = end
+            out.push(Tok { kind: TOK_STRING, text: src[start..end].clone(), line: start_line, lo: start, hi: end })
+            let k: u64 = start
+            while k < end {
+                if src.byte(k) == '\n' { line += 1u64 }
+                k += 1u64
+            }
+            continue
+        }
+        if b == '\'' {
+            let start: u64 = i
+            let start_line: u64 = line
+            let end: u64 = skip_char(src, i, n)
+            i = end
+            out.push(Tok { kind: TOK_STRING, text: src[start..end].clone(), line: start_line, lo: start, hi: end })
+            let k: u64 = start
+            while k < end {
+                if src.byte(k) == '\n' { line += 1u64 }
+                k += 1u64
+            }
+            continue
+        }
+        if b == 'r' && raw_string_at(src, i, n) {
+            let start: u64 = i
+            let start_line: u64 = line
+            let end: u64 = skip_raw(src, i, n)
+            i = end
+            out.push(Tok { kind: TOK_STRING, text: src[start..end].clone(), line: start_line, lo: start, hi: end })
+            let k: u64 = start
+            while k < end {
+                if src.byte(k) == '\n' { line += 1u64 }
+                k += 1u64
+            }
+            continue
+        }
+        if is_ident_start(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_byte(src.byte(i)) { i += 1u64 }
+            out.push(Tok { kind: TOK_IDENT, text: src[start..i].clone(), line, lo: start, hi: i })
+            continue
+        }
+        if is_digit(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && (is_ident_byte(src.byte(i)) || src.byte(i) == '.') {
+                // A `.` only continues a float when a digit follows; otherwise it is field/range.
+                if src.byte(i) == '.' && !(i + 1u64 < n && is_digit(src.byte(i + 1u64))) { break }
+                i += 1u64
+            }
+            out.push(Tok { kind: TOK_NUMBER, text: src[start..i].clone(), line, lo: start, hi: i })
+            continue
+        }
+        let start: u64 = i
+        i += 1u64
+        if b >= 0x80u8 {
+            while i < n && (src.byte(i) & 0xC0u8) == 0x80u8 { i += 1u64 }
+        }
+        let one: str = src[start..i].clone()
+        out.push(Tok { kind: TOK_PUNCT, text: one, line, lo: start, hi: i })
+    }
+    out
+}

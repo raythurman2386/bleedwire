@@ -1,0 +1,236 @@
+# CI for bleedwire.
+#
+# Assumptions (edit here if upstream changes):
+#   - Blood releases are published at github.com/<BLOOD_REPO> as tag v<BLOOD_VERSION>
+#     with prebuilt archives named blood-<version>-linux-x86_64.tar.gz plus SHA256SUMS.txt
+#     (the layout consumed by tools/install/install.sh).
+#   - tools/install/install.sh on the default branch installs --version/--repo into
+#     --root and verifies checksums fail-closed.
+#   - If the installer or release asset names change, replace the "Install Blood toolchain"
+#     step with a pinned archive download + sha256 verification; keep BLOOD_VERSION pinned.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_REPO: anomalyco/blood
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+          clang --version
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -o /tmp/blood-install.sh \
+            "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh"
+          sh /tmp/blood-install.sh \
+            --version "$BLOOD_VERSION" \
+            --repo "$BLOOD_REPO" \
+            --root "$HOME/.blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check
+        run: blood check .
+
+      - name: Fresh tests (no verdict cache)
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: blood test .
+
+      - name: Lint
+        run: blood lint bleedwire
+
+      - name: Release build
+        run: |
+          mkdir -p target
+          blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
+          test -x target/bleedwire
+          sha256sum target/bleedwire
+
+      - name: Map smoke (XML and JSON) + alternate deterministic compare
+        run: |
+          set -euo pipefail
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 > /tmp/map1.xml
+          test -s /tmp/map1.xml
+          sha256sum /tmp/map1.xml
+          python3 - <<'PY'
+          import hashlib
+          import xml.etree.ElementTree as ET
+
+          raw = open("/tmp/map1.xml", "rb").read()
+          root = ET.fromstring(raw)
+          assert root.tag == "r", root.tag
+          assert root.attrib.get("schema") == "bleedwire.map/v1"
+          assert "external" in root.attrib, root.attrib
+          rows = list(root)
+          assert 0 < len(rows) <= 5, f"unexpected row count {len(rows)}"
+          print("xml ok sha256=" + hashlib.sha256(raw).hexdigest(), "rows=" + str(len(rows)))
+          PY
+
+          # Alternative deterministic run: space-separated values and reversed flag order.
+          ./target/bleedwire src --top-k 5 --exclude src/syntax > /tmp/map2.xml
+          cmp /tmp/map1.xml /tmp/map2.xml
+          echo "deterministic map bytes: $(wc -c < /tmp/map1.xml)"
+
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 --json > /tmp/map.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/map.json"))
+          assert d["schema"] == "bleedwire.map/v1"
+          assert "external" in d, d.keys()
+          assert 0 < len(d["rows"]) <= 5
+          print("json ok rows=" + str(len(d["rows"])))
+          PY
+
+      - name: Shaping and new-verb smoke
+        run: |
+          set -euo pipefail
+          # Row-level --max-tokens: complete JSON doc, budget fields, exit 3 when rows withheld.
+          rc=0
+          ./target/bleedwire src --exclude=src/syntax --top-k=10 --max-tokens=120 --json > /tmp/shaped.json || rc=$?
+          test "$rc" -eq 3
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/shaped.json"))
+          for k in ("est_tokens", "max_tokens", "fit_bytes", "shown", "withheld", "total", "over_ceiling"):
+              assert k in d, k
+          assert d["withheld"] > 0 and d["over_ceiling"] == 0
+          assert isinstance(d["rows"], list)
+          print("shape ok shown=" + str(d["shown"]) + " withheld=" + str(d["withheld"]))
+          PY
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 --max-tokens=2000 > /tmp/shaped.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.fromstring(open("/tmp/shaped.xml", "rb").read())
+          assert root.tag == "r" and "over_ceiling" in root.attrib
+          PY
+
+          # New verbs: deps, doctor, graph-query, skipped, doc-drift, clones, pack-task v2.
+          ./target/bleedwire src --exclude=src/syntax --deps --json > /tmp/deps.json
+          ./target/bleedwire src --exclude=src/syntax --doctor --json > /tmp/doctor.json
+          ./target/bleedwire src --exclude=src/syntax --skipped --json > /tmp/skipped.json
+          ./target/bleedwire src --exclude=src/syntax --graph-query='callers(parse_opts)' --json > /tmp/gq.json
+          ./target/bleedwire src --exclude=src/syntax --pack-task=cache --max-bytes=3000 --json > /tmp/pack.json
+          python3 - <<'PY'
+          import json
+          deps = json.load(open("/tmp/deps.json"))
+          assert deps["schema"] == "bleedwire.deps/v1"
+          doctor = json.load(open("/tmp/doctor.json"))
+          assert doctor["schema"] == "bleedwire.doctor/v1" and doctor["check_count"] == 10
+          skipped = json.load(open("/tmp/skipped.json"))
+          assert skipped["schema"] == "bleedwire.skipped/v1"
+          gq = json.load(open("/tmp/gq.json"))
+          assert gq["schema"] == "bleedwire.graph-query/v1" and gq["found"] == 1
+          pack = json.load(open("/tmp/pack.json"))
+          assert pack["schema"] == "bleedwire.pack-task/v2"
+          assert pack["bytes_used"] <= pack["bytes_limit"]
+          print("new verbs ok check_count=" + str(doctor["check_count"]))
+          PY
+
+      - name: Cache roundtrip and determinism
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${RUNNER_TEMP:-/tmp}/bleedwire-cache-$$"
+          rm -rf "$CACHE_DIR"
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache1.xml 2> /tmp/cache1.err
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 --cache="$CACHE_DIR" --cache-stats > /tmp/cache2.xml 2> /tmp/cache2.err
+          ./target/bleedwire src --exclude=src/syntax --top-k=5 --no-cache > /tmp/nocache.xml
+          cmp /tmp/cache1.xml /tmp/cache2.xml
+          cmp /tmp/cache1.xml /tmp/nocache.xml
+          cmp /tmp/cache1.xml /tmp/map1.xml
+          grep -Eq 'cache enabled=1 hits=0 misses=[1-9][0-9]* stores=[1-9][0-9]* load_errors=0' /tmp/cache1.err
+          grep -Eq 'cache enabled=1 hits=[1-9][0-9]* misses=0 stores=0 load_errors=0' /tmp/cache2.err
+          cat /tmp/cache1.err /tmp/cache2.err
+          test "$(find "$CACHE_DIR" -type f -name '*.cache' | wc -l)" -gt 0
+          echo "cache roundtrip ok"
+
+      - name: MCP smoke
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"ping"}' \
+            '{"jsonrpc":"2.0","id":4,"method":"exit"}' \
+            | ./target/bleedwire src --exclude=src/syntax --no-cache --mcp > /tmp/mcp.jsonl
+          python3 - <<'PY'
+          import json
+
+          lines = [l for l in open("/tmp/mcp.jsonl").read().splitlines() if l.strip()]
+          assert len(lines) == 4, f"expected 4 responses (notification has none), got {len(lines)}"
+          msgs = [json.loads(l) for l in lines]
+          assert [m["id"] for m in msgs] == [1, 2, 3, 4]
+          init = msgs[0]["result"]
+          assert init["protocolVersion"] == "2025-03-26"
+          assert init["capabilities"] == {"tools": {}}
+          assert init["serverInfo"] == {"name": "bleedwire", "version": "0.1.0"}
+          tools = msgs[1]["result"]["tools"]
+          assert len(tools) == 38, len(tools)
+          names = {t["name"] for t in tools}
+          assert "bleedwire_map" in names and "bleedwire_pack_task_budget" in names
+          assert "bleedwire_graph_query" in names and "bleedwire_edit_safety" in names
+          assert msgs[2]["result"] == {}
+          assert msgs[3]["result"] == {}
+          print("mcp ok tools=" + str(len(tools)))
+          PY
+
+      - name: Batch smoke (old and new verbs)
+        run: |
+          set -euo pipefail
+          printf 'map\ndefs VERSION\ndeps\nclones 6\npack-signatures 5\ngraph-query callers(parse_opts)\n' > /tmp/batch.txt
+          ./target/bleedwire src --exclude=src/syntax --no-cache --batch=/tmp/batch.txt > /tmp/batch.xml
+          grep -q "schema='bleedwire.map/v1'" /tmp/batch.xml
+          grep -q "<defs name='VERSION'" /tmp/batch.xml
+          grep -q "schema='bleedwire.deps/v1'" /tmp/batch.xml
+          grep -q "schema='bleedwire.graph-query/v1'" /tmp/batch.xml
+          ./target/bleedwire src --exclude=src/syntax --no-cache --batch=/tmp/batch.txt --json > /tmp/batch.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/batch.json"))
+          assert len(d["results"]) == 6, len(d["results"])
+          assert d["results"][0]["schema"] == "bleedwire.map/v1"
+          assert d["results"][1]["name"] == "VERSION"
+          assert d["results"][2]["schema"] == "bleedwire.deps/v1"
+          assert d["results"][3]["schema"] == "bleedwire.clones/v1"
+          assert d["results"][4]["schema"] == "bleedwire.signatures/v1"
+          assert d["results"][5]["schema"] == "bleedwire.graph-query/v1"
+          print("batch ok")
+          PY
+
+      - name: Self-dogfood gate (dead-code 0, quality-panel valid)
+        run: |
+          set -euo pipefail
+          ./target/bleedwire src --exclude=src/syntax --no-cache --dead-code --json > /tmp/dead.json
+          ./target/bleedwire src --exclude=src/syntax --no-cache --quality-panel --json > /tmp/panel.json
+          python3 - <<'PY'
+          import json
+          dead = json.load(open("/tmp/dead.json"))
+          assert dead["count"] == 0, dead
+          panel = json.load(open("/tmp/panel.json"))
+          assert "rows" in panel and "signal_defs" in panel
+          print("dogfood ok risky=" + str(panel["risky"]))
+          PY
+
+      - name: Portable smoke script
+        run: bash scripts/ci-smoke.sh

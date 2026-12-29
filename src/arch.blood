@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Architecture layering rules over the resolved call graph (`--arch=FILE`).
+/// Rule text line syntax: `deny <from-glob> -> <to-glob>` or `allow <from-glob> -> <to-glob>`;
+/// `#` and `//` start comments. Only `deny` rules produce violations (`allow` is recorded as
+/// informational). Pure, deterministic, XML and JSON renderers with a gate marker.
+namespace bleedwire
+
+const AR_MAX_SAMPLES: u64 = 8u64
+
+const AR_HEURISTIC: str = "rule line = deny|allow <from-glob> -> <to-glob>; '#' and '//' start comments; allow is informational; '*' matches any byte sequence in path or namespace; a literal pattern without '*' also matches children at '/' or '.' segment boundaries; edges are resolved call edges between matching defs, skipping same-file (self-group) edges; count = distinct def-to-def call edges; samples = first up to 8 edges in index order; counts are call-graph floors; malformed lines are warnings"
+
+priv struct ArRule {
+    kind: str,
+    from: str,
+    to: str,
+    line: u64,
+}
+
+priv struct ArWarning {
+    line: u64,
+    text: str,
+}
+
+priv struct ArSample {
+    rule: str,
+    caller: str,
+    caller_p: str,
+    callee: str,
+    callee_p: str,
+}
+
+priv struct ArViolation {
+    rule: str,
+    from: str,
+    to: str,
+    line: u64,
+    count: u64,
+    samples: Vec<ArSample>,
+}
+
+priv struct ArParsed {
+    rules: Vec<ArRule>,
+    warnings: Vec<ArWarning>,
+}
+
+priv fn ar_strip_comment(line: str) -> str {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '#' { return line[0u64..i].clone() }
+        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            return line[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn ar_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ar_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && ar_is_space(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && !ar_is_space(s.byte(i)) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn ar_has_star(pat: str) -> bool {
+    let i: u64 = 0u64
+    while i < pat.len() {
+        if pat.byte(i) == '*' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Simple wildcard glob: `*` matches any byte sequence (including `/` and `.`); all other
+/// bytes match literally. Greedy with backtracking to the last `*`.
+priv fn ar_glob_match(pat: str, s: str) -> bool {
+    let p: u64 = 0u64
+    let i: u64 = 0u64
+    let star: u64 = u64.MAX
+    let mark: u64 = 0u64
+    while i < s.len() {
+        if p < pat.len() && pat.byte(p) == '*' {
+            star = p
+            p += 1u64
+            mark = i
+            continue
+        }
+        if p < pat.len() && pat.byte(p) == s.byte(i) {
+            p += 1u64
+            i += 1u64
+            continue
+        }
+        if star != u64.MAX {
+            p = star + 1u64
+            mark += 1u64
+            i = mark
+            continue
+        }
+        return false
+    }
+    while p < pat.len() && pat.byte(p) == '*' { p += 1u64 }
+    p == pat.len()
+}
+
+/// Match one glob against a path or namespace. Literal patterns (no `*`) match exactly or
+/// as a parent segment (next byte `/` or `.`).
+priv fn ar_match_one(pat: str, s: str) -> bool {
+    if pat.len() == 0u64 || s.len() == 0u64 { return false }
+    if ar_has_star(pat) { return ar_glob_match(pat, s) }
+    if pat == s { return true }
+    if s.len() > pat.len() && s.starts_with(pat) {
+        let lastp: u8 = pat.byte(pat.len() - 1u64)
+        if lastp == '/' || lastp == '.' { return true }
+        let b: u8 = s.byte(pat.len())
+        return b == '/' || b == '.'
+    }
+    false
+}
+
+priv fn ar_def_matches(pat: str, d: Def) -> bool {
+    if ar_match_one(pat, d.path) { return true }
+    if d.ns.len() > 0u64 && ar_match_one(pat, d.ns) { return true }
+    false
+}
+
+priv fn ar_rule_text(r: ArRule) -> str {
+    "${r.kind} ${r.from} -> ${r.to}"
+}
+
+priv fn ar_parse_rules(rules_text: str) -> ArParsed {
+    let rules: Vec<ArRule> = Vec.new()
+    let warnings: Vec<ArWarning> = Vec.new()
+    let lines: Vec<str> = rules_text.split("\n")
+    for li in 0..lines.len() {
+        let raw: str = lines[li].trim().clone()
+        let stripped: str = ar_strip_comment(raw).trim().clone()
+        if stripped.len() == 0u64 { continue }
+        let toks: Vec<str> = ar_tokens(stripped)
+        let verb: str = if toks.len() > 0u64 { toks[0].clone() } else { "".clone() }
+        let ok: bool = toks.len() == 4u64
+            && (verb == "deny" || verb == "allow")
+            && toks[2] == "->"
+            && toks[1].len() > 0u64 && toks[3].len() > 0u64
+        if ok {
+            rules.push(ArRule {
+                kind: verb.clone(),
+                from: toks[1].clone(),
+                to: toks[3].clone(),
+                line: li + 1u64,
+            })
+        } else {
+            warnings.push(ArWarning { line: li + 1u64, text: raw })
+        }
+    }
+    ArParsed { rules, warnings }
+}
+
+priv fn ar_violations(idx: Index, rules: Vec<ArRule>) -> Vec<ArViolation> {
+    let out: Vec<ArViolation> = Vec.new()
+    for ri in 0..rules.len() {
+        let r: ArRule = rules[ri]
+        if r.kind != "deny" { continue }
+        let rtext: str = ar_rule_text(r)
+        let samples: Vec<ArSample> = Vec.new()
+        let mut_count: u64 = 0u64
+        for fid in 0..idx.defs.len() {
+            let df: Def = idx.defs[fid]
+            if !ar_def_matches(r.from, df) { continue }
+            for tid in idx.out_adj[fid] {
+                let dt: Def = idx.defs[tid]
+                if df.path == dt.path { continue }
+                if !ar_def_matches(r.to, dt) { continue }
+                mut_count += 1u64
+                if samples.len() < AR_MAX_SAMPLES {
+                    samples.push(ArSample {
+                        rule: rtext.clone(),
+                        caller: df.name.clone(),
+                        caller_p: df.path.clone(),
+                        callee: dt.name.clone(),
+                        callee_p: dt.path.clone(),
+                    })
+                }
+            }
+        }
+        if mut_count > 0u64 {
+            out.push(ArViolation {
+                rule: rtext,
+                from: r.from.clone(),
+                to: r.to.clone(),
+                line: r.line,
+                count: mut_count,
+                samples,
+            })
+        }
+    }
+    out
+}
+
+priv fn ar_count_samples(violations: [ArViolation]) -> u64 {
+    let n: u64 = 0u64
+    for v in violations { n += v.samples.len() }
+    n
+}
+
+/// Architecture rule violations over resolved call edges, as XML (gate='1' when violations).
+pub fn arch_xml(idx: Index, rules_text: str) -> str {
+    let parsed: ArParsed = ar_parse_rules(rules_text)
+    let rules: Vec<ArRule> = parsed.rules
+    let warnings: Vec<ArWarning> = parsed.warnings
+    let mut_denies: u64 = 0u64
+    let mut_allows: u64 = 0u64
+    for r in rules {
+        if r.kind == "deny" { mut_denies += 1u64 } else { mut_allows += 1u64 }
+    }
+    let violations: Vec<ArViolation> = ar_violations(idx, rules.clone())
+    let mut_vcount: u64 = 0u64
+    for v in violations { mut_vcount += v.count }
+    let sample_count: u64 = ar_count_samples(violations.view_of())
+    let gate: str = if mut_vcount > 0u64 { "1" } else { "0" }
+    let out: str = ""
+    out.push("<!-- bleedwire arch schema=bleedwire.arch/v1: ${AR_HEURISTIC}. gate=1 iff violations>0 (exit 2 on the CLI). Zero means none found. -->\n")
+    out.push("<arch schema='bleedwire.arch/v1' violations='${mut_vcount}' count='${mut_vcount}' violation_rules='${violations.len()}' gate='${gate}' rules_checked='${rules.len()}' denies='${mut_denies}' allows='${mut_allows}' warnings='${warnings.len()}' samples='${sample_count}' counts_floor='1' heuristic='${xml_escape(AR_HEURISTIC)}'>\n")
+    for v in violations {
+        out.push("<violation rule='${xml_escape(v.rule)}' from='${xml_escape(v.from)}' to='${xml_escape(v.to)}' count='${v.count}' line='${v.line}'/>\n")
+    }
+    for v in violations {
+        for s in v.samples {
+            out.push("<sample rule='${xml_escape(s.rule)}' caller='${xml_escape(s.caller)}' caller_p='${xml_escape(s.caller_p)}' callee='${xml_escape(s.callee)}' callee_p='${xml_escape(s.callee_p)}'/>\n")
+        }
+    }
+    for r in rules {
+        if r.kind == "allow" {
+            out.push("<allow rule='${xml_escape(ar_rule_text(r))}' from='${xml_escape(r.from)}' to='${xml_escape(r.to)}' line='${r.line}'/>\n")
+        }
+    }
+    for w in warnings {
+        out.push("<warning line='${w.line}' text='${xml_escape(w.text)}'/>\n")
+    }
+    out.push("</arch>\n")
+    out
+}
+
+/// Architecture rule violations over resolved call edges, as JSON (gate 1 when violations).
+pub fn arch_json(idx: Index, rules_text: str) -> str {
+    let parsed: ArParsed = ar_parse_rules(rules_text)
+    let rules: Vec<ArRule> = parsed.rules
+    let warnings: Vec<ArWarning> = parsed.warnings
+    let mut_denies: u64 = 0u64
+    let mut_allows: u64 = 0u64
+    for r in rules {
+        if r.kind == "deny" { mut_denies += 1u64 } else { mut_allows += 1u64 }
+    }
+    let violations: Vec<ArViolation> = ar_violations(idx, rules.clone())
+    let mut_vcount: u64 = 0u64
+    for v in violations { mut_vcount += v.count }
+    let sample_count: u64 = ar_count_samples(violations.view_of())
+    let gate_num: u64 = if mut_vcount > 0u64 { 1u64 } else { 0u64 }
+    let out: str = "{\"schema\":\"bleedwire.arch/v1\",\"violations\":${mut_vcount},\"count\":${mut_vcount},\"violation_rules\":${violations.len()},\"gate\":${gate_num},\"rules_checked\":${rules.len()},\"denies\":${mut_denies},\"allows\":${mut_allows},\"warnings\":${warnings.len()},\"samples\":${sample_count},\"counts_floor\":1,\"heuristic\":${json_escape(AR_HEURISTIC)},\"rows\":["
+    for i in 0..violations.len() {
+        if i > 0u64 { out.push(",") }
+        let v: ArViolation = violations[i]
+        out.push("{\"rule\":${json_escape(v.rule)},\"from\":${json_escape(v.from)},\"to\":${json_escape(v.to)},\"count\":${v.count},\"line\":${v.line}}")
+    }
+    out.push("],\"sample_rows\":[")
+    let mut_first: bool = true
+    for v in violations {
+        for s in v.samples {
+            if !mut_first { out.push(",") }
+            mut_first = false
+            out.push("{\"rule\":${json_escape(s.rule)},\"caller\":${json_escape(s.caller)},\"caller_p\":${json_escape(s.caller_p)},\"callee\":${json_escape(s.callee)},\"callee_p\":${json_escape(s.callee_p)}}")
+        }
+    }
+    out.push("],\"allowed_rows\":[")
+    let mut_first_allow: bool = true
+    for r in rules {
+        if r.kind == "allow" {
+            if !mut_first_allow { out.push(",") }
+            mut_first_allow = false
+            out.push("{\"rule\":${json_escape(ar_rule_text(r))},\"from\":${json_escape(r.from)},\"to\":${json_escape(r.to)},\"line\":${r.line}}")
+        }
+    }
+    out.push("],\"warning_rows\":[")
+    for i in 0..warnings.len() {
+        if i > 0u64 { out.push(",") }
+        let w: ArWarning = warnings[i]
+        out.push("{\"line\":${w.line},\"text\":${json_escape(w.text)}}")
+    }
+    out.push("]}\n")
+    out
+}

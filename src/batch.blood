@@ -1,0 +1,473 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Batch mode: run several bleedwire queries against one already-built [[Index]].
+///
+/// Input is line-oriented: blank lines and lines whose first non-space characters are `//` or `#`
+/// are skipped. Every other line is `<verb> [arg...]`, where `verb` is one of `map`, `defs`,
+/// `callers`, `callees`, `impact`, `for`, `grep`, `dead-code`, `test-gate`, `expand`,
+/// `outline`, `tree`, `path`, `connect`, `around`, `uses`, `exemplar`, `pack-task`, `metrics`,
+/// `quality-panel`, `affected`, `from-trace`, `deps`, `external-surface`, `graph-query`,
+/// `clones`, `pack-signatures`, `skeleton`, `slice`, `arch`, `pack-task-budget`, `recall`,
+/// `lego`, `doc-drift`, `detail`, `explain-rank`, `edit-check-strong`, or `edit-safety`. The
+/// argument is the rest of the line (spaces preserved, for `for`, `grep`, `path`, `exemplar`,
+/// `pack-task`, `from-trace`, `graph-query`, `slice`, `arch`, `pack-task-budget`, `recall`,
+/// `explain-rank`, and name/filter verbs), trimmed; one pair of matching double quotes around
+/// the argument is stripped. No escape processing is done. `path` accepts `SRC->DST`,
+/// `SRC DST`, or `SRC,DST`; `connect` accepts comma-separated names; `from-trace` takes inline
+/// stack-trace text because batch mode has no file access; `arch` takes inline rule text
+/// (no file access); `clones` and `pack-signatures` take an optional numeric `N` argument
+/// (default 0, which means the renderer default).
+///
+/// Exit codes: a missing definition on name-based verbs (`lego`, `detail`,
+/// `edit-check-strong`, `edit-safety`) uses the missing-definition rendering and sets the error
+/// flag; `arch` sets the error flag (exit 1, not the CLI's gate exit 2) when `gate='1'` /
+/// `"gate":1` (violations found). Zero-result graph/query verbs (`graph-query`, `slice`,
+/// `recall`, `lego`) set the error flag when their `found` marker is zero; report verbs whose
+/// CLI mode exits 0 on zero (`doc-drift`, `deps`, `external-surface`, `clones`,
+/// `pack-signatures`, `skeleton`, `explain-rank`, `pack-task-budget`) keep error=false.
+///
+/// Output:
+/// - XML mode (`json == false`): the single-shot renderers' blocks concatenated in input order;
+///   a missing definition emits the same zero-count block as the single-shot CLI, and an
+///   unknown verb emits `<!-- error='unknown-verb' -->`.
+/// - JSON mode (`json == true`): one JSON document `{"results":[...]}` whose elements are the
+///   single-shot JSON renderer objects in input order. A missing definition element is
+///   `{"error":"no-definition-matches","of":...,"mode":...,"found":0,"count":0}`; an unknown
+///   verb element is `{"error":"unknown-verb","verb":...,"line":...}`.
+///
+/// Exit code precedence: `1` if any line had an unknown verb or a query matched no definition,
+/// else `4` if any `test-gate` query found reaching tests, else `0`.
+namespace bleedwire
+
+pub struct BatchResult {
+    pub text: str,
+    pub exit_code: u8,
+}
+
+priv struct BatchLine {
+    verb: str,
+    arg: str,
+    raw: str,
+}
+
+priv struct BatchAnswer {
+    text: str,
+    error: bool,
+    gate_hit: bool,
+}
+
+priv fn batch_unquote(s: str) -> str {
+    if s.len() >= 2u64 && s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"' {
+        s[1u64..s.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn batch_split_line(line: str) -> BatchLine {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+        i += 1u64
+    }
+    let verb: str = line[0u64..i].clone()
+    let rest: str = if i < n { line[i..n].trim().clone() } else { "" }
+    BatchLine { verb, arg: batch_unquote(rest), raw: line.clone() }
+}
+
+priv fn batch_missing_xml(mode: str, query: str) -> str {
+    match mode {
+        "defs" => "<defs name='${xml_escape(query)}' count='0'/>\n"
+        "callers" => "<callers of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "callees" => "<callees of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "impact" => "<impact of='${xml_escape(query)}' found='0' count='0'/>\n"
+        "test-gate" => "<test-gate of='${xml_escape(query)}' found='0' count='0'/>\n"
+        _ => "// no definition matches '${query}'\n"
+    }
+}
+
+priv fn batch_missing_json(mode: str, query: str) -> str {
+    "{\"error\":\"no-definition-matches\",\"of\":${json_escape(query)},\"mode\":${json_escape(mode)},\"found\":0,\"count\":0}\n"
+}
+
+priv fn batch_found_zero(out: str) -> bool {
+    out.contains("found='0'") || out.contains("\"found\":0")
+}
+
+priv fn batch_answer_ok(text: str) -> BatchAnswer {
+    BatchAnswer { text: text.clone(), error: false, gate_hit: false }
+}
+
+priv fn batch_answer_query(text: str) -> BatchAnswer {
+    BatchAnswer { text: text.clone(), error: batch_found_zero(text), gate_hit: false }
+}
+
+priv fn batch_answer_index(idx: Index, verb: str, json: bool) -> Option<BatchAnswer> {
+    if verb == "map" {
+        let out: str = if json {
+            render_map_json(idx, idx.rank.clone(), 200u64)
+        } else {
+            render_map(idx, idx.rank.clone(), 200u64, true)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "outline" {
+        let out: str = if json { outline_json(idx) } else { outline_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "tree" {
+        let out: str = if json { tree_json(idx) } else { tree_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    Option<BatchAnswer>.None
+}
+
+priv fn batch_answer_report(idx: Index, verb: str, json: bool) -> Option<BatchAnswer> {
+    if verb == "dead-code" {
+        let ids: Vec<u64> = dead_defs(idx)
+        let out: str = if json { render_dead_json(idx, ids) } else { render_dead(idx, ids) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "metrics" {
+        let out: str = if json { metrics_json(idx) } else { metrics_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "quality-panel" {
+        let out: str = if json { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    Option<BatchAnswer>.None
+}
+
+priv fn batch_answer_task(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    if verb == "grep" {
+        let hits: Vec<GrepHit> = grep(idx, arg)
+        let out: str = if json {
+            render_grep_json(idx, arg, hits)
+        } else {
+            render_grep(idx, arg, hits)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "for" {
+        let scores: Vec<f64> = rank_for(idx, arg)
+        let out: str = if json {
+            render_for_json(idx, arg, scores, 25u64)
+        } else {
+            render_for(idx, arg, scores, 25u64)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "pack-task" {
+        let out: str = if json {
+            pack_task_json(idx, arg, 0u64)
+        } else {
+            pack_task_xml(idx, arg, 0u64)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    Option<BatchAnswer>.None
+}
+
+priv fn batch_answer_graph_query(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    let out: str = match verb {
+        "path" => {
+            if json { path_json(idx, arg) } else { path_xml(idx, arg) }
+        }
+        "connect" => {
+            if json { connect_json(idx, arg) } else { connect_xml(idx, arg) }
+        }
+        "around" => {
+            if json { around_json(idx, arg) } else { around_xml(idx, arg) }
+        }
+        "uses" => {
+            if json { uses_json(idx, arg) } else { uses_xml(idx, arg) }
+        }
+        _ => "",
+    }
+    Option<BatchAnswer>.Some(batch_answer_query(out))
+}
+
+priv fn batch_answer_task_query(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    let out: str = match verb {
+        "exemplar" => {
+            if json {
+                exemplar_json(idx, arg, 10u64)
+            } else {
+                exemplar_xml(idx, arg, 10u64)
+            }
+        }
+        "affected" => {
+            if json { affected_json(idx, arg) } else { affected_xml(idx, arg) }
+        }
+        "from-trace" => {
+            if json { from_trace_json(idx, arg) } else { from_trace_xml(idx, arg) }
+        }
+        _ => "",
+    }
+    Option<BatchAnswer>.Some(batch_answer_query(out))
+}
+
+priv fn batch_parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback
+    }
+}
+
+priv fn batch_arch_gate(out: str) -> bool {
+    out.contains("gate='1'") || out.contains("\"gate\":1")
+}
+
+priv fn batch_answer_insights(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    if verb == "deps" {
+        let out: str = if json { deps_json(idx) } else { deps_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "external-surface" {
+        let out: str = if json { external_surface_json(idx) } else { external_surface_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "clones" {
+        let n: u64 = batch_parse_u64_or(arg, 0u64)
+        let out: str = if json { clones_json(idx, n) } else { clones_xml(idx, n) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "pack-signatures" {
+        let n: u64 = batch_parse_u64_or(arg, 0u64)
+        let out: str = if json { pack_signatures_json(idx, n) } else { pack_signatures_xml(idx, n) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "skeleton" {
+        let out: str = if json { skeleton_json(idx) } else { skeleton_xml(idx) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "graph-query" {
+        let out: str = if json { graph_query_json(idx, arg) } else { graph_query_xml(idx, arg) }
+        return Option<BatchAnswer>.Some(batch_answer_query(out))
+    }
+    if verb == "slice" {
+        let out: str = if json { slice_json(idx, arg) } else { slice_xml(idx, arg) }
+        return Option<BatchAnswer>.Some(batch_answer_query(out))
+    }
+    if verb == "arch" {
+        let out: str = if json { arch_json(idx, arg) } else { arch_xml(idx, arg) }
+        return Option<BatchAnswer>.Some(BatchAnswer {
+            text: out.clone(),
+            error: batch_arch_gate(out),
+            gate_hit: false,
+        })
+    }
+    Option<BatchAnswer>.None
+}
+
+priv fn batch_answer_knowledge(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    if verb == "pack-task-budget" {
+        let out: str = if json {
+            pack_task_budget_json(idx, arg, 0u64)
+        } else {
+            pack_task_budget_xml(idx, arg, 0u64)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "recall" {
+        let out: str = if json { recall_json(idx, arg, 0u64) } else { recall_xml(idx, arg, 0u64) }
+        return Option<BatchAnswer>.Some(batch_answer_query(out))
+    }
+    if verb == "doc-drift" {
+        let out: str = if json { docdrift_json(idx, arg) } else { docdrift_xml(idx, arg) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "explain-rank" {
+        let out: str = if json {
+            explain_rank_json(idx, arg, 10u64)
+        } else {
+            explain_rank_xml(idx, arg, 10u64)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "lego" || verb == "detail" || verb == "edit-check-strong" || verb == "edit-safety" {
+        let targets: Vec<u64> = find_defs(idx, arg)
+        if targets.len() == 0u64 {
+            return Option<BatchAnswer>.Some(batch_answer_missing(verb, arg, json))
+        }
+        if verb == "lego" {
+            let out: str = if json { lego_json(idx, arg, 0u64) } else { lego_xml(idx, arg, 0u64) }
+            return Option<BatchAnswer>.Some(batch_answer_query(out))
+        }
+        if verb == "detail" {
+            let out: str = if json {
+                detail_json(idx, arg, 1u64)
+            } else {
+                detail_xml(idx, arg, 1u64)
+            }
+            return Option<BatchAnswer>.Some(batch_answer_query(out))
+        }
+        let id: u64 = targets[0]
+        if verb == "edit-check-strong" {
+            let out: str = if json {
+                edit_check_strong_json(idx, id)
+            } else {
+                edit_check_strong_xml(idx, id)
+            }
+            return Option<BatchAnswer>.Some(batch_answer_ok(out))
+        }
+        let out: str = if json { edit_safety_json(idx, id) } else { edit_safety_xml(idx, id) }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    Option<BatchAnswer>.None
+}
+
+priv fn batch_answer_expand(idx: Index, targets: Vec<u64>, json: bool) -> str {
+    let out: str = ""
+    if json {
+        out.push("{\"matches\":[")
+        for i in 0..targets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(render_expand_json(idx, targets[i]).trim_end().clone())
+        }
+        out.push("]}\n")
+    } else {
+        for id in targets {
+            out.push(render_expand(idx, id))
+        }
+    }
+    out
+}
+
+priv fn batch_answer_missing(verb: str, arg: str, json: bool) -> BatchAnswer {
+    let out: str = if json {
+        batch_missing_json(verb, arg)
+    } else {
+        batch_missing_xml(verb, arg)
+    }
+    BatchAnswer { text: out, error: true, gate_hit: false }
+}
+
+priv fn batch_answer_nav(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    let targets: Vec<u64> = find_defs(idx, arg)
+    if targets.len() == 0u64 {
+        return Option<BatchAnswer>.Some(batch_answer_missing(verb, arg, json))
+    }
+    let out: str = match verb {
+        "defs" => {
+            if json {
+                render_defs_json(idx, arg, targets)
+            } else {
+                render_defs(idx, arg, targets)
+            }
+        }
+        "callers" => {
+            let rows: Vec<CallerRow> = caller_rows(idx, targets.clone())
+            if json {
+                render_callers_json(idx, arg, targets, rows)
+            } else {
+                render_callers(idx, arg, targets, rows)
+            }
+        }
+        "callees" => {
+            if json {
+                render_callees_json(idx, arg, targets)
+            } else {
+                render_callees(idx, arg, targets)
+            }
+        }
+        _ => "",
+    }
+    Option<BatchAnswer>.Some(batch_answer_ok(out))
+}
+
+priv fn batch_answer_flow(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {
+    let targets: Vec<u64> = find_defs(idx, arg)
+    if targets.len() == 0u64 {
+        return Option<BatchAnswer>.Some(batch_answer_missing(verb, arg, json))
+    }
+    if verb == "impact" {
+        let rows: Vec<ImpactRow> = impact_rows(idx, targets.clone(), 64u64)
+        let out: str = if json {
+            render_impact_json(idx, arg, targets, rows)
+        } else {
+            render_impact(idx, arg, targets, rows)
+        }
+        return Option<BatchAnswer>.Some(batch_answer_ok(out))
+    }
+    if verb == "test-gate" {
+        let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+        let hit: bool = tests.len() > 0u64
+        let out: str = if json {
+            render_tests_json(idx, arg, tests.clone())
+        } else {
+            render_tests(idx, arg, tests.clone(), true)
+        }
+        return Option<BatchAnswer>.Some(BatchAnswer { text: out, error: false, gate_hit: hit })
+    }
+    let out: str = batch_answer_expand(idx, targets, json)
+    Option<BatchAnswer>.Some(batch_answer_ok(out))
+}
+
+priv fn batch_answer(idx: Index, verb: str, arg: str, raw: str, json: bool) -> BatchAnswer {
+    let found: Option<BatchAnswer> = match verb {
+        "map" | "outline" | "tree" => batch_answer_index(idx, verb, json),
+        "dead-code" | "metrics" | "quality-panel" => batch_answer_report(idx, verb, json),
+        "grep" | "for" | "pack-task" => batch_answer_task(idx, verb, arg, json),
+        "path" | "connect" | "around" | "uses" => batch_answer_graph_query(idx, verb, arg, json),
+        "exemplar" | "affected" | "from-trace" => batch_answer_task_query(idx, verb, arg, json),
+        "defs" | "callers" | "callees" => batch_answer_nav(idx, verb, arg, json),
+        "impact" | "test-gate" | "expand" => batch_answer_flow(idx, verb, arg, json),
+        "deps" | "external-surface" | "clones" | "pack-signatures" | "skeleton" | "graph-query" | "slice" | "arch" => batch_answer_insights(idx, verb, arg, json),
+        "pack-task-budget" | "recall" | "lego" | "doc-drift" | "detail" | "explain-rank" | "edit-check-strong" | "edit-safety" => batch_answer_knowledge(idx, verb, arg, json),
+        _ => Option<BatchAnswer>.None,
+    }
+    if found is .Some(ans) { return ans }
+    let out: str = if json {
+        "{\"error\":\"unknown-verb\",\"verb\":${json_escape(verb)},\"line\":${json_escape(raw)}}\n"
+    } else {
+        "<!-- error='unknown-verb' -->\n"
+    }
+    BatchAnswer { text: out, error: true, gate_hit: false }
+}
+
+/// Execute every query in `text` against `idx` and return the combined output and exit code.
+/// See the module docs for syntax, output shape, and exit-code precedence.
+pub fn run_batch(idx: Index, text: str, json: bool) -> BatchResult {
+    let lines: Vec<str> = text.split("\n")
+    let xml_out: str = ""
+    let json_items: str = ""
+    let has_error: bool = false
+    let has_gate: bool = false
+    let count: u64 = 0u64
+    for raw in lines {
+        let line: str = raw.trim().clone()
+        if line.len() > 0u64 && !line.starts_with("//") && !line.starts_with("#") {
+            let bl: BatchLine = batch_split_line(line)
+            let ans: BatchAnswer = batch_answer(idx, bl.verb, bl.arg, bl.raw, json)
+            if ans.error { has_error = true }
+            if ans.gate_hit { has_gate = true }
+            if json {
+                if count > 0u64 { json_items.push(",") }
+                json_items.push(ans.text.trim_end().clone())
+            } else {
+                xml_out.push(ans.text)
+                if !ans.text.ends_with("\n") { xml_out.push("\n") }
+            }
+            count += 1u64
+        }
+    }
+    let exit_code: u8 = if has_error {
+        1u8
+    } else if has_gate {
+        4u8
+    } else {
+        0u8
+    }
+    let out: str = if json {
+        let s: str = "{\"results\":["
+        s.push(json_items)
+        s.push("]}\n")
+        s
+    } else {
+        xml_out
+    }
+    BatchResult { text: out, exit_code }
+}

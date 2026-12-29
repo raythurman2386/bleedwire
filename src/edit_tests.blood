@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure tests for span edit planning and edit-check over the index.
+namespace bleedwire
+
+priv fn edit_test_source() -> str {
+    "namespace demo\n/// Adds.\npub fn add(x: u64) -> u64 {\n    let y: u64 = x\n    y\n}\n\npub fn caller() -> u64 {\n    add(1u64)\n}\n"
+}
+
+priv fn edit_test_index() -> Index {
+    let a: str = edit_test_source()
+    let t: str = "test \"add works\" { add(2u64) }\n"
+    build([SourceFile { path: "src/a.blood", text: a }, SourceFile { path: "src/a_tests.blood", text: t }])
+}
+
+priv fn edit_test_id(idx: Index, name: str, path: str) -> u64 {
+    let ids: Vec<u64> = find_defs(idx, name)
+    for id in ids {
+        if idx.defs[id].path == path {
+            return id
+        }
+    }
+    999999u64
+}
+
+test "edit: replace multi-line body preserves trailing newline and payload newline is optional" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    assert add_id != 999999u64
+    let payload: str = "pub fn add(x: u64) -> u64 {\n    x + 1u64\n}"
+    let r1: Option<EditResult> = edit_replace_body(idx, src, add_id, payload)
+    let r2: Option<EditResult> = edit_replace_body(idx, src, add_id, "${payload}\n")
+    if r1 is Option.Some(v1) {
+        assert v1.path == "src/a.blood"
+        assert v1.start_line == 3u64 && v1.end_line == 6u64
+        assert v1.old_lines == 4u64 && v1.new_lines == 3u64
+        assert v1.new_text.ends_with("\n")
+        assert v1.new_text.contains("    x + 1u64\n}")
+        assert !v1.new_text.contains("let y: u64 = x")
+        assert v1.new_text.contains("pub fn caller() -> u64")
+        if r2 is Option.Some(v2) {
+            assert v2.new_text == v1.new_text
+            assert v2.old_lines == 4u64 && v2.new_lines == 3u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "edit: payload CRLF is normalized to LF" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let r1: Option<EditResult> = edit_replace_body(idx, src, add_id, "pub fn add(x: u64) -> u64 {\n    x + 1u64\n}")
+    let r2: Option<EditResult> = edit_replace_body(idx, src, add_id, "pub fn add(x: u64) -> u64 {\r\n    x + 1u64\r\n}")
+    if r1 is Option.Some(v1) {
+        if r2 is Option.Some(v2) {
+            assert v1.new_text == v2.new_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "edit: insert before and after target lines, including end of file" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let caller_id: u64 = edit_test_id(idx, "caller", "src/a.blood")
+    let rb: Option<EditResult> = edit_insert_before(idx, src, add_id, "// inserted")
+    if rb is Option.Some(v) {
+        assert v.start_line == 3u64 && v.end_line == 3u64
+        assert v.old_lines == 0u64 && v.new_lines == 1u64
+        assert v.new_text.contains("/// Adds.\n// inserted\npub fn add")
+        assert v.new_text.ends_with("\n")
+        assert count_lines(v.new_text) == 11u64
+    } else {
+        assert false
+    }
+    let ra: Option<EditResult> = edit_insert_after(idx, src, add_id, "// after add")
+    if ra is Option.Some(v) {
+        assert v.start_line == 6u64 && v.end_line == 6u64
+        assert v.old_lines == 0u64 && v.new_lines == 1u64
+        assert v.new_text.contains("}\n// after add\n\npub fn caller")
+        assert count_lines(v.new_text) == 11u64
+    } else {
+        assert false
+    }
+    let re: Option<EditResult> = edit_insert_after(idx, src, caller_id, "pub fn extra() -> u64 { 1u64 }")
+    if re is Option.Some(v) {
+        assert v.start_line == 10u64 && v.end_line == 10u64
+        assert v.old_lines == 0u64 && v.new_lines == 1u64
+        assert v.new_text.ends_with("pub fn extra() -> u64 { 1u64 }\n")
+        assert count_lines(v.new_text) == 11u64
+    } else {
+        assert false
+    }
+}
+
+test "edit: no-final-newline file keeps its convention across replace and insert" {
+    let src: str = "pub fn a() -> u64 { 1u64 }"
+    let idx: Index = build([SourceFile { path: "src/b.blood", text: src.clone() }])
+    let a_id: u64 = edit_test_id(idx, "a", "src/b.blood")
+    assert a_id != 999999u64
+    let r: Option<EditResult> = edit_replace_body(idx, src, a_id, "pub fn a() -> u64 { 2u64 }")
+    if r is Option.Some(v) {
+        assert v.new_text == "pub fn a() -> u64 { 2u64 }"
+        assert !v.new_text.ends_with("\n")
+    } else {
+        assert false
+    }
+    let i: Option<EditResult> = edit_insert_after(idx, src, a_id, "pub fn b() -> u64 { 3u64 }")
+    if i is Option.Some(v) {
+        assert v.new_text == "pub fn a() -> u64 { 1u64 }\npub fn b() -> u64 { 3u64 }"
+        assert !v.new_text.ends_with("\n")
+    } else {
+        assert false
+    }
+}
+
+test "edit: delete plans removal of the full line range" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let d: Option<EditResult> = edit_delete_symbol(idx, src, add_id)
+    if d is Option.Some(v) {
+        assert v.start_line == 3u64 && v.end_line == 6u64
+        assert v.old_lines == 4u64 && v.new_lines == 0u64
+        assert !v.new_text.contains("pub fn add")
+        assert v.new_text.contains("pub fn caller() -> u64")
+        assert v.new_text.ends_with("\n")
+        assert count_lines(v.new_text) == 6u64
+    } else {
+        assert false
+    }
+}
+
+test "edit: invalid target id or out-of-range file text returns none" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    assert edit_replace_body(idx, src, 999999u64, "x") is Option.None
+    assert edit_insert_before(idx, src, 999999u64, "x") is Option.None
+    assert edit_insert_after(idx, "fn x() {}\n", add_id, "x") is Option.None
+    assert edit_delete_symbol(idx, "fn x() {}\n", add_id) is Option.None
+    assert edit_replace_body(idx, "", add_id, "x") is Option.None
+}
+
+test "edit: result JSON and XML renderers escape and carry metadata" {
+    let idx: Index = edit_test_index()
+    let src: str = edit_test_source()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let r: Option<EditResult> = edit_replace_body(idx, src, add_id, "pub fn add(x: u64) -> u64 { x }")
+    if r is Option.Some(v) {
+        let j: str = edit_result_json(v)
+        assert j.contains("\"path\":\"src/a.blood\"")
+        assert j.contains("\"old_lines\":4")
+        assert j.contains("\"new_lines\":1")
+        assert j.contains("\"new_text\":\"namespace demo\\n/// Adds.\\npub fn add(x: u64) -> u64 { x }\\n")
+        let x: str = edit_result_xml(v)
+        assert x.starts_with("<edit path='src/a.blood'")
+        assert x.contains("old_lines='4'")
+        assert x.contains("new_lines='1'")
+    } else {
+        assert false
+    }
+}
+
+test "edit: check reports parameter count and callers-to-recheck honestly" {
+    let idx: Index = edit_test_index()
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let x: str = edit_check_xml(idx, add_id)
+    assert x.contains("<edit-check of='add'")
+    assert x.contains("params='1' params_known='1'")
+    assert x.contains("arity_checked='0'")
+    assert x.contains("<sinfo t='fn' n='add'")
+    assert x.contains("in_test_file='0'")
+    assert x.contains("in_test_file='1'")
+    assert x.contains("sites_at='9'")
+    assert x.contains("</callers-to-recheck>")
+    let j: str = edit_check_json(idx, add_id)
+    assert j.contains("\"of\":\"add\"")
+    assert j.contains("\"params\":1")
+    assert j.contains("\"arity_checked\":0")
+    assert j.contains("\"in_test_file\":0")
+    assert j.contains("\"in_test_file\":1")
+    let bad: str = edit_check_xml(idx, 999999u64)
+    assert bad.contains("error='unknown-target'")
+    let badj: str = edit_check_json(idx, 999999u64)
+    assert badj.contains("\"error\":\"unknown-target\"")
+}
+
+test "edit: check handles zero-parameter signatures" {
+    let idx: Index = edit_test_index()
+    let caller_id: u64 = edit_test_id(idx, "caller", "src/a.blood")
+    let x: str = edit_check_xml(idx, caller_id)
+    assert x.contains("params='0' params_known='1'")
+}
+
+test "edit: exact span preserves docs and indented impl member with nested calls" {
+    let src: str = "namespace demo\n/// Doc T.\npub trait T {\n    /// Doc m.\n    fn m(x: u64) -> u64\n}\n/// Doc S.\npub struct S { pub v: u64 }\nimpl T for S {\n    /// Doc impl m.\n    fn m(x: u64) -> u64 {\n        helper(x + 1u64)\n    }\n}\npub fn helper(x: u64) -> u64 {\n    if x > 0u64 { x } else { 0u64 }\n}\n"
+    let idx: Index = build([SourceFile { path: "src/t.blood", text: src.clone() }])
+    assert idx.defs.len() >= 7u64
+    let impl_m: u64 = 999999u64
+    let ids: Vec<u64> = find_defs(idx, "m")
+    for id in ids {
+        if idx.defs[id].path == "src/t.blood" && idx.defs[id].parent == "impl T for S" {
+            impl_m = id
+        }
+    }
+    assert impl_m != 999999u64
+    assert idx.defs[impl_m].span_lo > 0u64
+    let payload: str = "    fn m(x: u64) -> u64 {\n        let y: u64 = helper(x)\n        y + 2u64\n    }"
+    let r: Option<EditResult> = edit_replace_body(idx, src, impl_m, payload)
+    if r is Option.Some(v) {
+        assert v.start_line == 11u64 && v.end_line == 13u64
+        assert v.old_lines == 3u64 && v.new_lines == 4u64
+        assert v.new_text.contains("    /// Doc impl m.\n    fn m(x: u64) -> u64 {\n        let y: u64 = helper(x)\n        y + 2u64\n    }\n}\n")
+        assert v.new_text.contains("    /// Doc m.\n    fn m(x: u64) -> u64\n}")
+        assert !v.new_text.contains("helper(x + 1u64)")
+        assert v.new_text.ends_with("}\n")
+    } else {
+        assert false
+    }
+    let ib: Option<EditResult> = edit_insert_before(idx, src, impl_m, "    /// New doc line.")
+    if ib is Option.Some(v) {
+        assert v.new_text.contains("    /// Doc impl m.\n    /// New doc line.\n    fn m(x: u64) -> u64 {")
+        assert v.new_text.contains("/// Doc T.\npub trait T {")
+    } else {
+        assert false
+    }
+}
+
+test "edit: exact span preserves CRLF across replace, insert and delete" {
+    let src: str = "namespace demo\r\n/// A doc.\r\npub fn a() -> u64 {\r\n    1u64\r\n}\r\n\r\npub fn b() -> u64 { 2u64 }\r\n"
+    let idx: Index = build([SourceFile { path: "src/c.blood", text: src.clone() }])
+    let a_id: u64 = edit_test_id(idx, "a", "src/c.blood")
+    assert a_id != 999999u64
+    let r1: Option<EditResult> = edit_replace_body(idx, src, a_id, "pub fn a() -> u64 {\n    2u64\n}")
+    let r2: Option<EditResult> = edit_replace_body(idx, src, a_id, "pub fn a() -> u64 {\r\n    2u64\r\n}")
+    if r1 is Option.Some(v1) {
+        assert v1.new_text == "namespace demo\r\n/// A doc.\r\npub fn a() -> u64 {\r\n    2u64\r\n}\r\n\r\npub fn b() -> u64 { 2u64 }\r\n"
+        assert v1.start_line == 3u64 && v1.end_line == 5u64 && v1.old_lines == 3u64
+        if r2 is Option.Some(v2) {
+            assert v2.new_text == v1.new_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let ib: Option<EditResult> = edit_insert_before(idx, src, a_id, "// note")
+    if ib is Option.Some(v) {
+        assert v.new_text == "namespace demo\r\n/// A doc.\r\n// note\r\npub fn a() -> u64 {\r\n    1u64\r\n}\r\n\r\npub fn b() -> u64 { 2u64 }\r\n"
+    } else {
+        assert false
+    }
+    let ia: Option<EditResult> = edit_insert_after(idx, src, a_id, "// after")
+    if ia is Option.Some(v) {
+        assert v.new_text == "namespace demo\r\n/// A doc.\r\npub fn a() -> u64 {\r\n    1u64\r\n}\r\n// after\r\n\r\npub fn b() -> u64 { 2u64 }\r\n"
+    } else {
+        assert false
+    }
+    let d: Option<EditResult> = edit_delete_symbol(idx, src, a_id)
+    if d is Option.Some(v) {
+        assert v.new_text == "namespace demo\r\n/// A doc.\r\n\r\npub fn b() -> u64 { 2u64 }\r\n"
+        assert v.old_lines == 3u64 && v.new_lines == 0u64
+    } else {
+        assert false
+    }
+}
+
+test "edit: exact span keeps no-final-newline conventions for multi-line and last-line delete" {
+    let src: str = "pub fn a() -> u64 {\n    1u64\n}"
+    let idx: Index = build([SourceFile { path: "src/n.blood", text: src.clone() }])
+    let a_id: u64 = edit_test_id(idx, "a", "src/n.blood")
+    assert a_id != 999999u64
+    let r: Option<EditResult> = edit_replace_body(idx, src, a_id, "pub fn a() -> u64 {\n    2u64\n}")
+    if r is Option.Some(v) {
+        assert v.new_text == "pub fn a() -> u64 {\n    2u64\n}"
+        assert !v.new_text.ends_with("\n")
+    } else {
+        assert false
+    }
+    let src2: str = "fn a() -> u64 { 1u64 }\nfn b() -> u64 { 2u64 }"
+    let idx2: Index = build([SourceFile { path: "src/n2.blood", text: src2.clone() }])
+    let b_id: u64 = edit_test_id(idx2, "b", "src/n2.blood")
+    let d: Option<EditResult> = edit_delete_symbol(idx2, src2, b_id)
+    if d is Option.Some(v) {
+        assert v.new_text == "fn a() -> u64 { 1u64 }"
+    } else {
+        assert false
+    }
+    let ia: Option<EditResult> = edit_insert_after(idx2, src2, b_id, "fn c() -> u64 { 3u64 }")
+    if ia is Option.Some(v) {
+        assert v.new_text == "fn a() -> u64 { 1u64 }\nfn b() -> u64 { 2u64 }\nfn c() -> u64 { 3u64 }"
+    } else {
+        assert false
+    }
+}
+
+test "edit: exact span rule includes attributes and preserves leading docs" {
+    let src: str = "namespace demo\n/// Doc.\n@inline\npub fn f(x: u64) -> u64 { x }\n"
+    let idx: Index = build([SourceFile { path: "src/attr.blood", text: src.clone() }])
+    let f_id: u64 = edit_test_id(idx, "f", "src/attr.blood")
+    assert f_id != 999999u64
+    assert idx.defs[f_id].attrs.contains("inline")
+    assert idx.defs[f_id].span_lo > 0u64
+    let ib: Option<EditResult> = edit_insert_before(idx, src, f_id, "// before")
+    if ib is Option.Some(v) {
+        assert v.new_text == "namespace demo\n/// Doc.\n// before\n@inline\npub fn f(x: u64) -> u64 { x }\n"
+    } else {
+        assert false
+    }
+    let r: Option<EditResult> = edit_replace_body(idx, src, f_id, "pub fn f(x: u64) -> u64 { 2u64 }")
+    if r is Option.Some(v) {
+        assert v.new_text == "namespace demo\n/// Doc.\npub fn f(x: u64) -> u64 { 2u64 }\n"
+        assert v.start_line == 3u64 && v.end_line == 4u64
+        assert v.old_lines == 2u64 && v.new_lines == 1u64
+    } else {
+        assert false
+    }
+    let d: Option<EditResult> = edit_delete_symbol(idx, src, f_id)
+    if d is Option.Some(v) {
+        assert v.new_text == "namespace demo\n/// Doc.\n"
+    } else {
+        assert false
+    }
+}

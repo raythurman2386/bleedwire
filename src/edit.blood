@@ -1,0 +1,605 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure span-based edit planning over a bleedwire index: replace a definition body, insert
+/// lines before/after it, or plan a deletion. No filesystem access here; the host reads the
+/// file text, calls these planners, and writes `EditResult.new_text` only after any gate.
+namespace bleedwire
+
+/// One planned edit. `start_line`/`end_line` are the 1-based inclusive target range from the
+/// index (for inserts they are the anchor line); `old_lines`/`new_lines` are the replaced and
+/// inserted line counts; `new_text` is the complete resulting file text.
+pub struct EditResult {
+    pub path: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub old_lines: u64,
+    pub new_lines: u64,
+    pub new_text: str,
+}
+
+/// Split file text into logical lines, dropping only the phantom line after a trailing newline.
+priv fn edit_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = text.split("\n")
+    let has_nl: bool = text.ends_with("\n")
+    let take: u64 = if has_nl && parts.len() > 0u64 { parts.len() - 1u64 } else { parts.len() }
+    for i in 0..take {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// Join logical lines back with LF, preserving whether the original file had a trailing newline.
+priv fn edit_join_lines(lines: Vec<str>, had_final_nl: bool) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    if had_final_nl && lines.len() > 0u64 {
+        out.push("\n")
+    }
+    out
+}
+
+/// Normalize CRLF/CR in a payload and split it into lines; a trailing payload newline is accepted
+/// and dropped (the file's own trailing-newline convention is preserved on join).
+priv fn edit_payload_lines(payload: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if payload.len() == 0u64 {
+        return out
+    }
+    let norm: str = payload.replace("\r\n", "\n").replace("\r", "\n")
+    let parts: Vec<str> = norm.split("\n")
+    let has_nl: bool = norm.ends_with("\n")
+    let take: u64 = if has_nl && parts.len() > 0u64 { parts.len() - 1u64 } else { parts.len() }
+    for i in 0..take {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact-span helpers (Phase 4): when a Def carries a valid exact byte span, edits are anchored
+// to the source lines covered by that span and applied by byte splice, preserving bytes outside
+// the target window (including CRLF and the final-newline convention). Leading `///` docs are
+// outside the exact item span and are preserved; written attributes are inside the span and are
+// therefore replaced/deleted with the item and anchored before by insert-before.
+
+priv fn ev_span_ok(d: Def, file_text: str) -> bool {
+    d.span_lo > 0u64 && d.span_hi > d.span_lo && d.span_lo <= d.span_hi && d.span_hi <= file_text.len()
+}
+
+priv fn ev_line_start(text: str, off: u64) -> u64 {
+    let k: u64 = if off > text.len() { text.len() } else { off }
+    while k > 0u64 && text.byte(k - 1u64) != '\n' {
+        k = k - 1u64
+    }
+    k
+}
+
+priv fn ev_find_nl(text: str, from: u64) -> Option<u64> {
+    let i: u64 = if from > text.len() { text.len() } else { from }
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn ev_line_num(text: str, off: u64) -> u64 {
+    let n: u64 = if off > text.len() { text.len() } else { off }
+    let line: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == '\n' {
+            line = line + 1u64
+        }
+        i = i + 1u64
+    }
+    line
+}
+
+/// File EOL convention: CRLF when the first line break is CRLF, otherwise LF.
+priv fn ev_eol(text: str) -> str {
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            if i > 0u64 && text.byte(i - 1u64) == '\r' {
+                return "\r\n"
+            }
+            return "\n"
+        }
+        i = i + 1u64
+    }
+    "\n"
+}
+
+/// EOL convention of the line starting at `line_start`, falling back to the file convention.
+priv fn ev_eol_at_line(text: str, line_start: u64) -> str {
+    let nl: Option<u64> = ev_find_nl(text, line_start)
+    if nl is Option.Some(pos) {
+        if pos > 0u64 && text.byte(pos - 1u64) == '\r' {
+            return "\r\n"
+        }
+        return "\n"
+    }
+    ev_eol(text)
+}
+
+priv fn ev_join_payload(lines: Vec<str>, eol: str, trailing: bool) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push(eol)
+        }
+        out.push(lines[i])
+    }
+    if trailing && lines.len() > 0u64 {
+        out.push(eol)
+    }
+    out
+}
+
+priv fn ev_splice(text: str, lo: u64, hi: u64, middle: str) -> str {
+    let out: str = ""
+    if lo > 0u64 {
+        out.push(text[0u64..lo])
+    }
+    out.push(middle)
+    if hi < text.len() {
+        out.push(text[hi..text.len()])
+    }
+    out
+}
+
+priv fn ev_strip_trailing_eol(s: str) -> str {
+    if s.ends_with("\r\n") {
+        return s[0u64..s.len() - 2u64].clone()
+    }
+    if s.ends_with("\n") {
+        return s[0u64..s.len() - 1u64].clone()
+    }
+    s.clone()
+}
+
+priv fn ev_span_replace(d: Def, file_text: str, payload: str) -> EditResult {
+    let lo: u64 = d.span_lo
+    let last: u64 = d.span_hi - 1u64
+    let start_b: u64 = ev_line_start(file_text, lo)
+    let end_line_start: u64 = ev_line_start(file_text, last)
+    let nl: Option<u64> = ev_find_nl(file_text, end_line_start)
+    let has_break: bool = nl is Option.Some(_)
+    let end_b: u64 = if has_break {
+        (nl ?? end_line_start) + 1u64
+    } else {
+        file_text.len()
+    }
+    let eol: str = ev_eol_at_line(file_text, end_line_start)
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    let start_line: u64 = ev_line_num(file_text, lo)
+    let end_line: u64 = ev_line_num(file_text, last)
+    let middle: str = ev_join_payload(payload_lines.clone(), eol, has_break)
+    let mut_new: str = ev_splice(file_text, start_b, end_b, middle)
+    if !has_break && end_b == file_text.len() && payload_lines.len() == 0u64 && !file_text.ends_with("\n") {
+        // Deleting the last line of a no-final-newline file also drops its separator, matching
+        // the line-based planner's final-newline convention.
+        let prefix: str = if start_b > 0u64 { file_text[0u64..start_b].clone() } else { "" }
+        mut_new = ev_strip_trailing_eol(prefix)
+    }
+    EditResult {
+        path: d.path.clone(),
+        start_line,
+        end_line,
+        old_lines: end_line - start_line + 1u64,
+        new_lines: payload_lines.len(),
+        new_text: mut_new,
+    }
+}
+
+priv fn ev_span_insert_before(d: Def, file_text: str, payload: str) -> EditResult {
+    let line_start: u64 = ev_line_start(file_text, d.span_lo)
+    let eol: str = ev_eol_at_line(file_text, line_start)
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    let content: str = ev_join_payload(payload_lines.clone(), eol, true)
+    let anchor_line: u64 = ev_line_num(file_text, d.span_lo)
+    EditResult {
+        path: d.path.clone(),
+        start_line: anchor_line,
+        end_line: anchor_line,
+        old_lines: 0u64,
+        new_lines: payload_lines.len(),
+        new_text: ev_splice(file_text, line_start, line_start, content),
+    }
+}
+
+priv fn ev_span_insert_after(d: Def, file_text: str, payload: str) -> EditResult {
+    let last: u64 = d.span_hi - 1u64
+    let end_line_start: u64 = ev_line_start(file_text, last)
+    let anchor_line: u64 = ev_line_num(file_text, last)
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    if payload_lines.len() == 0u64 {
+        return EditResult {
+            path: d.path.clone(),
+            start_line: anchor_line,
+            end_line: anchor_line,
+            old_lines: 0u64,
+            new_lines: 0u64,
+            new_text: file_text.clone(),
+        }
+    }
+    let nl: Option<u64> = ev_find_nl(file_text, end_line_start)
+    if nl is Option.Some(pos) {
+        let at: u64 = pos + 1u64
+        let eol: str = if pos > 0u64 && file_text.byte(pos - 1u64) == '\r' { "\r\n" } else { "\n" }
+        let content: str = ev_join_payload(payload_lines.clone(), eol, true)
+        return EditResult {
+            path: d.path.clone(),
+            start_line: anchor_line,
+            end_line: anchor_line,
+            old_lines: 0u64,
+            new_lines: payload_lines.len(),
+            new_text: ev_splice(file_text, at, at, content),
+        }
+    }
+    let eol: str = ev_eol(file_text)
+    let content: str = "${eol}${ev_join_payload(payload_lines.clone(), eol, false)}"
+    EditResult {
+        path: d.path.clone(),
+        start_line: anchor_line,
+        end_line: anchor_line,
+        old_lines: 0u64,
+        new_lines: payload_lines.len(),
+        new_text: "${file_text}${content}",
+    }
+}
+
+priv fn edit_validate(idx: Index, file_text: str, target_id: u64) -> Option<(u64, u64, str, Vec<str>, bool)> {
+    if target_id >= idx.defs.len() {
+        return Option.None
+    }
+    let line: u64 = idx.defs[target_id].line
+    let end_line: u64 = idx.defs[target_id].end_line
+    let path: str = idx.defs[target_id].path.clone()
+    let lines: Vec<str> = edit_split_lines(file_text)
+    let total: u64 = lines.len()
+    if line == 0u64 || end_line < line || end_line > total {
+        return Option.None
+    }
+    let had_nl: bool = file_text.len() > 0u64 && file_text.ends_with("\n")
+    Option.Some((line, end_line, path, lines, had_nl))
+}
+
+/// Replace the target definition's full source range with `payload` lines. With a valid exact
+/// span, the range is the source lines from `span_lo` through `span_hi` (attributes included,
+/// leading docs preserved), spliced into the original bytes with the file's EOL convention;
+/// otherwise the index line range `[line..end_line]` is used. Accepts a payload with or without a
+/// trailing newline; returns the complete new file text.
+pub fn edit_replace_body(idx: Index, file_text: str, target_id: u64, payload: str) -> Option<EditResult> {
+    if target_id < idx.defs.len() {
+        let d: Def = idx.defs[target_id]
+        if ev_span_ok(d, file_text) {
+            let r: EditResult = ev_span_replace(d, file_text, payload)
+            return Option.Some(r)
+        }
+    }
+    let checked: Option<(u64, u64, str, Vec<str>, bool)> = edit_validate(idx, file_text, target_id)
+    if checked is Option.None {
+        return Option.None
+    }
+    let (line, end_line, path, lines, had_nl) = checked ?? (0u64, 0u64, "", Vec.new<str>(), false)
+    let total: u64 = lines.len()
+    let lo: u64 = line - 1u64
+    let hi: u64 = end_line
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    let out_lines: Vec<str> = Vec.with_capacity(total - (hi - lo) + payload_lines.len())
+    for i in 0..lo {
+        out_lines.push(lines[i].clone())
+    }
+    for i in 0..payload_lines.len() {
+        out_lines.push(payload_lines[i].clone())
+    }
+    for i in hi..total {
+        out_lines.push(lines[i].clone())
+    }
+    let old_lines: u64 = hi - lo
+    let new_lines: u64 = payload_lines.len()
+    let new_text: str = edit_join_lines(out_lines, had_nl)
+    Option.Some(EditResult {
+        path,
+        start_line: line,
+        end_line,
+        old_lines,
+        new_lines,
+        new_text,
+    })
+}
+
+/// Insert `payload` lines immediately before the target definition's first line (span-anchored
+/// line when exact spans exist; leading docs stay above the insertion).
+pub fn edit_insert_before(idx: Index, file_text: str, target_id: u64, payload: str) -> Option<EditResult> {
+    if target_id < idx.defs.len() {
+        let d: Def = idx.defs[target_id]
+        if ev_span_ok(d, file_text) {
+            let r: EditResult = ev_span_insert_before(d, file_text, payload)
+            return Option.Some(r)
+        }
+    }
+    let checked: Option<(u64, u64, str, Vec<str>, bool)> = edit_validate(idx, file_text, target_id)
+    if checked is Option.None {
+        return Option.None
+    }
+    let (line, end_line, path, lines, had_nl) = checked ?? (0u64, 0u64, "", Vec.new<str>(), false)
+    let total: u64 = lines.len()
+    let at: u64 = line - 1u64
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    let out_lines: Vec<str> = Vec.with_capacity(total + payload_lines.len())
+    for i in 0..at {
+        out_lines.push(lines[i].clone())
+    }
+    for i in 0..payload_lines.len() {
+        out_lines.push(payload_lines[i].clone())
+    }
+    for i in at..total {
+        out_lines.push(lines[i].clone())
+    }
+    let new_lines: u64 = payload_lines.len()
+    let new_text: str = edit_join_lines(out_lines, had_nl)
+    Option.Some(EditResult {
+        path,
+        start_line: line,
+        end_line: line,
+        old_lines: 0u64,
+        new_lines,
+        new_text,
+    })
+}
+
+/// Insert `payload` lines immediately after the target definition's last line (span-anchored
+/// line when exact spans exist, preserving the file's CRLF/final-newline state).
+pub fn edit_insert_after(idx: Index, file_text: str, target_id: u64, payload: str) -> Option<EditResult> {
+    if target_id < idx.defs.len() {
+        let d: Def = idx.defs[target_id]
+        if ev_span_ok(d, file_text) {
+            let r: EditResult = ev_span_insert_after(d, file_text, payload)
+            return Option.Some(r)
+        }
+    }
+    let checked: Option<(u64, u64, str, Vec<str>, bool)> = edit_validate(idx, file_text, target_id)
+    if checked is Option.None {
+        return Option.None
+    }
+    let (line, end_line, path, lines, had_nl) = checked ?? (0u64, 0u64, "", Vec.new<str>(), false)
+    let total: u64 = lines.len()
+    let at: u64 = end_line
+    let payload_lines: Vec<str> = edit_payload_lines(payload)
+    let out_lines: Vec<str> = Vec.with_capacity(total + payload_lines.len())
+    for i in 0..at {
+        out_lines.push(lines[i].clone())
+    }
+    for i in 0..payload_lines.len() {
+        out_lines.push(payload_lines[i].clone())
+    }
+    for i in at..total {
+        out_lines.push(lines[i].clone())
+    }
+    let new_lines: u64 = payload_lines.len()
+    let new_text: str = edit_join_lines(out_lines, had_nl)
+    Option.Some(EditResult {
+        path,
+        start_line: end_line,
+        end_line,
+        old_lines: 0u64,
+        new_lines,
+        new_text,
+    })
+}
+
+/// Plan removal of the target definition's full line range. Pure planning only: the host must
+/// gate this on callers == 0 or an explicit force flag before writing `new_text`.
+pub fn edit_delete_symbol(idx: Index, file_text: str, target_id: u64) -> Option<EditResult> {
+    edit_replace_body(idx, file_text, target_id, "")
+}
+
+/// JSON result for a planned edit, including the full `new_text` escaped as JSON.
+pub fn edit_result_json(r: EditResult) -> str {
+    "{\"path\":${json_escape(r.path)},\"start_line\":${r.start_line},\"end_line\":${r.end_line},\"old_lines\":${r.old_lines},\"new_lines\":${r.new_lines},\"new_text\":${json_escape(r.new_text)}}\n"
+}
+
+/// XML result for a planned edit, with `new_text` XML-escaped in an attribute.
+pub fn edit_result_xml(r: EditResult) -> str {
+    "<edit path='${xml_escape(r.path)}' start_line='${r.start_line}' end_line='${r.end_line}' old_lines='${r.old_lines}' new_lines='${r.new_lines}' new_text='${xml_escape(r.new_text)}'/>\n"
+}
+
+/// Count parameters in a definition signature's first parenthesized list and report whether the
+/// list was found. Angle/brace/bracket nesting is respected for commas; this is a heuristic.
+priv fn edit_param_scan(sig: str) -> (u64, bool) {
+    let n: u64 = sig.len()
+    let open: u64 = 0u64
+    let found_open: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if sig.byte(i) == '(' {
+            open = i
+            found_open = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found_open {
+        return (0u64, false)
+    }
+    let start: u64 = open + 1u64
+    let depth: u64 = 0u64
+    let angle: u64 = 0u64
+    let commas: u64 = 0u64
+    let nonspace: bool = false
+    let j: u64 = start
+    while j < n {
+        let b: u8 = sig.byte(j)
+        if b == ')' && depth == 0u64 && angle == 0u64 {
+            if nonspace {
+                return (commas + 1u64, true)
+            }
+            return (0u64, true)
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth = depth + 1u64
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == '<' {
+            angle = angle + 1u64
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == '>' {
+            if angle > 0u64 {
+                angle = angle - 1u64
+            }
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == ',' && depth == 0u64 && angle == 0u64 {
+            commas = commas + 1u64
+            j = j + 1u64
+            continue
+        }
+        if !(b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            nonspace = true
+        }
+        j = j + 1u64
+    }
+    (0u64, false)
+}
+
+priv fn edit_is_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.ends_with("_test.blood")
+}
+
+/// Edit-check heuristic from the index only: target span and signature parameter count, plus
+/// direct callers to re-check (with call-site lines and whether each is in a test file). Argument
+/// counts are not stored in the index, so arity is honestly labelled unchecked (`arity_checked='0'`).
+pub fn edit_check_xml(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "<edit-check error='unknown-target' count='0'/>\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let sig: str = d.sig.clone()
+    let sig_missing: bool = sig.trim().len() == 0u64
+    let scan: (u64, bool) = edit_param_scan(sig)
+    let params: u64 = scan.0
+    let params_known: bool = scan.1
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let rows: Vec<CallerRow> = caller_rows(idx, targets)
+    let ids: Vec<u64> = Vec.new()
+    for r in rows {
+        ids.push(r.def_id)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    let pk: str = if params_known { "1" } else { "0" }
+    let sm: str = if sig_missing { "1" } else { "0" }
+    let out: str = ""
+    out.push("<edit-check of='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' params='${params}' params_known='${pk}' sig_missing='${sm}' count='${ordered.len()}' counts_floor='1'>\n")
+    out.push("<sinfo t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' sig='${xml_escape(sig)}' params='${params}' params_known='${pk}' missing='${sm}'/>\n")
+    out.push("<callers-to-recheck count='${ordered.len()}' arity_checked='0'>\n")
+    for id in ordered {
+        let cd: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in rows {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !edit_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        let in_test: str = if edit_is_test_file(cd.path) { "1" } else { "0" }
+        out.push("<caller t='${cd.kind}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}' line='${cd.line}' sites_at='${join_lines(lines)}' in_test_file='${in_test}'/>\n")
+    }
+    out.push("</callers-to-recheck>\n")
+    out.push("</edit-check>\n")
+    out
+}
+
+priv fn edit_has_u64(v: Vec<u64>, x: u64) -> bool {
+    for e in v {
+        if e == x {
+            return true
+        }
+    }
+    false
+}
+
+/// JSON mirror of `edit_check_xml`.
+pub fn edit_check_json(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "{\"error\":\"unknown-target\",\"count\":0}\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let sig: str = d.sig.clone()
+    let sig_missing: bool = sig.trim().len() == 0u64
+    let scan: (u64, bool) = edit_param_scan(sig)
+    let params: u64 = scan.0
+    let params_known: bool = scan.1
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let rows: Vec<CallerRow> = caller_rows(idx, targets)
+    let ids: Vec<u64> = Vec.new()
+    for r in rows {
+        ids.push(r.def_id)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    let pk: u64 = if params_known { 1u64 } else { 0u64 }
+    let sm: u64 = if sig_missing { 1u64 } else { 0u64 }
+    let out: str = "{\"of\":${json_escape(d.name)},\"t\":${json_escape(d.kind)},\"path\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"sig\":${json_escape(sig)},\"params\":${params},\"params_known\":${pk},\"sig_missing\":${sm},\"count\":${ordered.len()},\"arity_checked\":0,\"rows\":["
+    for oi in 0..ordered.len() {
+        if oi > 0u64 {
+            out.push(",")
+        }
+        let id: u64 = ordered[oi]
+        let cd: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in rows {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !edit_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        lines.sort()
+        let in_test: u64 = if edit_is_test_file(cd.path) { 1u64 } else { 0u64 }
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":[")
+        for k in 0..lines.len() {
+            if k > 0u64 {
+                out.push(",")
+            }
+            out.push("${lines[k]}")
+        }
+        out.push("],\"in_test_file\":${in_test}}")
+    }
+    out.push("]}\n")
+    out
+}

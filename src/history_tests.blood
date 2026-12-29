@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Quality snapshot/delta tests (pure) and git-backed history tests on a temporary repo.
+namespace bleedwire
+
+priv fn hist_test_quality_index() -> Index {
+    let a: str = "pub fn shared() -> u64 { 1u64 }\npub fn shared() -> u64 { 2u64 }\npub fn complex(x: u64) -> u64 {\n    if x > 0u64 && x < 10u64 {\n        for i in 0..x {\n            while false { }\n        }\n    }\n    x\n}\n"
+    let t: str = "test \"complex works\" { complex(1u64) }\n"
+    build([SourceFile { path: "src/a.blood", text: a }, SourceFile { path: "src/a_tests.blood", text: t }])
+}
+
+priv fn hist_test_base_index() -> Index {
+    let a: str = "pub fn target() -> u64 { 1u64 }\ntest \"t\" { target() }\n"
+    build([SourceFile { path: "src/a.blood", text: a }])
+}
+
+priv fn hist_test_cur_index() -> Index {
+    let a: str = "pub fn target(x: u64) -> u64 {\n    if x > 0u64 {\n        let y: u64 = x\n        if y > 0u64 && y < 10u64 {\n            return y\n        }\n    }\n    0u64\n}\npub fn newfn() -> u64 { 1u64 }\n"
+    build([SourceFile { path: "src/a.blood", text: a }])
+}
+
+test "history: quality snapshot has stable keys, collision suffix, and metrics" {
+    let idx: Index = hist_test_quality_index()
+    let snap: str = quality_snapshot_json(idx)
+    assert snap.contains("\"schema\":\"bleedwire.quality/v1\"")
+    assert snap.contains("\"version\":1")
+    assert snap.contains("\"count\":4")
+    assert snap.contains("\"key\":\"src/a.blood\\tfn\\tshared\"")
+    assert snap.contains("shared#1")
+    assert snap.contains("\"key\":\"src/a.blood\\tfn\\tcomplex\"")
+    assert snap.contains("\"name\":\"complex\",\"lines\":8,\"approx_cc\":4,\"fan_in\":1,\"fan_out\":0,\"has_test\":1")
+    assert snap.contains("\"name\":\"complex works\",\"lines\":1,\"approx_cc\":0,\"fan_in\":0,\"fan_out\":1,\"has_test\":1")
+    let ids: Vec<u64> = find_defs(idx, "shared")
+    assert ids.len() == 2u64
+    let again: str = quality_snapshot_json(idx)
+    assert snap == again
+}
+
+test "history: quality delta reports increased metrics and has_test regression, not new defs" {
+    let base_idx: Index = hist_test_base_index()
+    let cur_idx: Index = hist_test_cur_index()
+    let baseline: str = quality_snapshot_json(base_idx)
+    let x: str = quality_delta_xml(cur_idx, baseline)
+    assert x.contains("schema='bleedwire.quality-delta/v1'")
+    assert x.contains("baseline_count='2'")
+    assert x.contains("current_count='2'")
+    assert x.contains("new_count='1'")
+    assert x.contains("removed_count='1'")
+    assert x.contains("count='1'")
+    assert x.contains("<row p='src/a.blood' t='fn' n='target'")
+    assert x.contains("d_lines='8'")
+    assert x.contains("d_cc='3'")
+    assert x.contains("d_fan_in='-1'")
+    assert x.contains("d_fan_out='0'")
+    assert x.contains("d_has_test='-1'")
+    assert !x.contains("newfn")
+    let j: str = quality_delta_json(cur_idx, baseline)
+    assert j.contains("\"schema\":\"bleedwire.quality-delta/v1\"")
+    assert j.contains("\"new_count\":1")
+    assert j.contains("\"removed_count\":1")
+    assert j.contains("\"count\":1")
+    assert j.contains("\"n\":\"target\"")
+    assert j.contains("\"d_lines\":8")
+    assert j.contains("\"d_cc\":3")
+    assert j.contains("\"d_has_test\":-1")
+    assert !j.contains("newfn")
+}
+
+test "history: quality delta of identical snapshot has zero debt" {
+    let idx: Index = hist_test_cur_index()
+    let snap: str = quality_snapshot_json(idx)
+    let x: str = quality_delta_xml(idx, snap)
+    assert x.contains("count='0'")
+    assert x.contains("new_count='0'")
+    assert x.contains("removed_count='0'")
+    assert !x.contains("<row ")
+    let j: str = quality_delta_json(idx, snap)
+    assert j.contains("\"count\":0")
+    assert j.contains("\"rows\":[]")
+}
+
+test "history: bad baseline renders an error answer" {
+    let idx: Index = hist_test_base_index()
+    let x: str = quality_delta_xml(idx, "not json")
+    assert x.contains("error='bad-baseline'")
+    assert x.contains("count='0'")
+    let j: str = quality_delta_json(idx, "{}")
+    assert j.contains("\"error\":\"bad-baseline\"")
+    let bad: str = "{\"schema\":\"bleedwire.quality/v1\",\"version\":1,\"count\":5,\"defs\":[]}"
+    let x2: str = quality_delta_xml(idx, bad)
+    assert x2.contains("error='bad-baseline'")
+}
+
+test "history: git helpers and history answers on a temporary repository" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-hist")
+        let root: str = "/tmp/bleedwire-hist-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root) ?? ()
+        }
+        std.sys.write_text("$root/src/a.blood", "pub fn alpha() -> u64 { 1u64 }\n")?
+        std.sys.write_text("$root/src/b.blood", "pub fn beta() -> u64 { 2u64 }\n")?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_available(root)
+        assert git_root(root) is Option.Some(_)
+        assert git_root("$root/src/a.blood") is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+        let h1_raw: str = git_output(root, ["rev-parse", "HEAD"]) ?? ""
+        let h1: str = h1_raw.trim().clone()
+        assert h1.len() > 0u64
+        std.sys.write_text("$root/src/a.blood", "pub fn alpha() -> u64 { beta() }\n")?
+        std.sys.write_text("$root/src/b.blood", "pub fn beta() -> u64 { 3u64 }\n")?
+        std.sys.write_text("$root/notes.md", "doc\n")?
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-q", "-m", "two"]) is Option.Some(_)
+        assert git_output(root, ["no-such-subcommand"]) is Option.None
+
+        let a_text: str = "pub fn alpha() -> u64 { beta() }\n"
+        let b_text: str = "pub fn beta() -> u64 { 3u64 }\n"
+        let idx: Index = build([SourceFile { path: "src/a.blood", text: a_text }, SourceFile { path: "src/b.blood", text: b_text }])
+
+        let hj: str = hotspots_json(idx, root, 10u64)
+        assert hj.contains("\"p\":\"src/a.blood\",\"added\":2,\"deleted\":1,\"churn\":3,\"commits\":2,\"defs\":1,\"edges\":1,\"max_cc\":0")
+        assert hj.contains("\"commits_scanned\":2")
+        assert hj.contains("\"p\":\"notes.md\",\"added\":1,\"deleted\":0,\"churn\":1,\"commits\":1,\"defs\":0,\"edges\":0,\"max_cc\":0")
+        let hx: str = hotspots_xml(idx, root, 10u64)
+        assert hx.contains("commits_scanned='2'")
+        assert hx.contains("<hot p='src/a.blood' added='2' deleted='1' churn='3' commits='2' defs='1' edges='1' max_cc='0'/>")
+
+        let cj: str = cochange_json(idx, root, "src/a.blood", 10u64)
+        assert cj.contains("\"commits_scanned\":2")
+        assert cj.contains("{\"p\":\"src/b.blood\",\"count\":2,\"linked\":1}")
+        assert cj.contains("{\"p\":\"notes.md\",\"count\":1,\"linked\":0}")
+        let cx: str = cochange_xml(idx, root, "src/a.blood", 10u64)
+        assert cx.contains("<co p='src/b.blood' count='2' linked='1'/>")
+        assert cochange_xml(idx, root, "missing.blood", 10u64).contains("found='0'")
+        assert cochange_json(idx, root, "missing.blood", 10u64).contains("\"found\":0")
+
+        let oj: str = owners_json(idx, root, "src/a.blood")
+        assert oj.contains("\"commits\":2")
+        assert oj.contains("\"authors\":2")
+        assert oj.contains("\"defs\":1")
+        assert oj.contains("\"top\":\"Alice\"")
+        assert oj.contains("\"top_count\":1")
+        assert oj.contains("\"top_pct\":50")
+        assert oj.contains("{\"name\":\"Alice\",\"commits\":1,\"pct\":50}")
+        assert oj.contains("{\"name\":\"Bob\",\"commits\":1,\"pct\":50}")
+        let ox: str = owners_xml(idx, root, "src/a.blood")
+        assert ox.contains("top_pct='50'")
+        assert ox.contains("<owner name='Alice' commits='1' pct='50'/>")
+        assert owners_xml(idx, root, "missing.blood").contains("found='0'")
+
+        let pj: str = pr_context_json(idx, root, h1)
+        assert pj.contains("\"changed_file_count\":3")
+        assert pj.contains("\"changed_defs\":2")
+        assert pj.contains("\"callers\":0")
+        assert pj.contains("\"tests\":0")
+        assert pj.contains("{\"p\":\"src/a.blood\",\"defs\":1,\"churn\":3,\"commits\":2,\"callers\":0,\"risk\":0}")
+        assert pj.contains("\"t\":\"fn\",\"n\":\"alpha\",\"p\":\"src/a.blood\"")
+        let px: str = pr_context_xml(idx, root, h1)
+        assert px.contains("changed_file_count='3'")
+        assert px.contains("changed_defs='2'")
+        assert px.contains("<file p='src/a.blood' defs='1' churn='3' commits='2' callers='0' risk='0'/>")
+        assert px.contains("<def t='fn' n='alpha' p='src/a.blood' line='1' end_line='1' callers='0'/>")
+        assert pr_context_xml(idx, root, "no-such-base").contains("error='diff-failed'")
+
+        let missing_root: str = "$root/nope"
+        assert hotspots_xml(idx, missing_root, 5u64).contains("error='git-unavailable'")
+        assert hotspots_json(idx, missing_root, 5u64).contains("\"error\":\"git-unavailable\"")
+        assert owners_json(idx, missing_root, "src/a.blood").contains("\"error\":\"git-unavailable\"")
+        assert cochange_json(idx, root, "src/a.blood", 10u64).contains("\"linked\":1")
+    }
+}

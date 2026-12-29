@@ -1,0 +1,615 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Deterministic text/XML renderers for bleedwire answers.
+namespace bleedwire
+
+pub fn xml_escape(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = s.len()
+    let first: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '&' || b == '<' || b == '>' || b == '\'' {
+            first = i
+            break
+        }
+        i += 1u64
+    }
+    if first == n { return s.clone() }
+    let out: str = ""
+    if first > 0u64 { out.push(s[0u64..first]) }
+    let mut_start: u64 = first
+    let mut_i: u64 = first
+    while mut_i < n {
+        let b: u8 = bs[mut_i]
+        if b == '&' || b == '<' || b == '>' || b == '\'' {
+            if mut_i > mut_start { out.push(s[mut_start..mut_i]) }
+            if b == '&' { out.push("&amp;") }
+            else if b == '<' { out.push("&lt;") }
+            else if b == '>' { out.push("&gt;") }
+            else { out.push("&apos;") }
+            mut_start = mut_i + 1u64
+        }
+        mut_i += 1u64
+    }
+    if mut_start < n { out.push(s[mut_start..n]) }
+    out
+}
+
+@derive(Copy)
+pub struct RankItem { pub key: u64, pub id: u64 }
+
+impl std.Eq for RankItem {
+    @inline fn eq(a: Self, b: Self) -> bool { a.key == b.key && a.id == b.id }
+}
+impl std.Ord for RankItem {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.key < b.key { Ordering.Less }
+        else if a.key > b.key { Ordering.Greater }
+        else if a.id < b.id { Ordering.Less }
+        else if a.id > b.id { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+@derive(Copy)
+pub struct PathItem { pub line: u64, pub def_id: u64 }
+
+impl std.Eq for PathItem {
+    @inline fn eq(a: Self, b: Self) -> bool { a.def_id == b.def_id }
+}
+impl std.Ord for PathItem {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.line < b.line { Ordering.Less }
+        else if a.line > b.line { Ordering.Greater }
+        else if a.def_id < b.def_id { Ordering.Less }
+        else if a.def_id > b.def_id { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+pub fn score_key(x: f64) -> u64 {
+    if x <= 0.0f64 { return 0u64 }
+    let v: f64 = x * 1000000000000.0f64
+    if v >= 1.0e18f64 { 1000000000000000000u64 } else { v.to_u64() }
+}
+
+pub fn fmt4(x: f64) -> str {
+    let s: u64 = score_key(x)
+    let whole: u64 = s / 1000000000000u64
+    let frac: u64 = (s % 1000000000000u64) / 100000000u64
+    let pad: str = if frac < 10u64 { "000" } else if frac < 100u64 { "00" } else if frac < 1000u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+/// Top `k` printable def ids by `scores`, descending; ties broken by id ascending.
+pub fn ranked_ids(idx: Index, scores: Vec<f64>, k: u64, printable: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if k == 0u64 { return out }
+    let n: u64 = idx.defs.len()
+    if k >= n {
+        let items: Vec<RankItem> = Vec.with_capacity<RankItem>(n)
+        for i in 0..n {
+            if printable && !is_printable_kind(idx.defs[i].kind) { continue }
+            let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+            items.push(RankItem { key, id: i })
+        }
+        items.sort()
+        for i in 0..items.len() { out.push(items[i].id) }
+        return out
+    }
+    // Keep the `k` best items in a max-heap ordered by `RankItem` (largest/worst at root).
+    let heap: Vec<RankItem> = Vec.with_capacity<RankItem>(k)
+    for i in 0..n {
+        if printable && !is_printable_kind(idx.defs[i].kind) { continue }
+        let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+        let item: RankItem = RankItem { key, id: i }
+        if heap.len() < k {
+            heap.push(item)
+            let mut_j: u64 = heap.len() - 1u64
+            while mut_j > 0u64 {
+                let parent: u64 = (mut_j - 1u64) / 2u64
+                if std.Ord.cmp(heap[mut_j], heap[parent]) is Ordering.Greater {
+                    let tmp: RankItem = heap[parent]
+                    heap[parent] = heap[mut_j]
+                    heap[mut_j] = tmp
+                    mut_j = parent
+                } else { break }
+            }
+        } else if std.Ord.cmp(item, heap[0]) is Ordering.Less {
+            heap[0] = item
+            let mut_j: u64 = 0u64
+            loop {
+                let l: u64 = mut_j * 2u64 + 1u64
+                if l >= heap.len() { break }
+                let r: u64 = l + 1u64
+                let mut_worst: u64 = l
+                if r < heap.len() && std.Ord.cmp(heap[r], heap[l]) is Ordering.Greater { mut_worst = r }
+                if std.Ord.cmp(heap[mut_worst], heap[mut_j]) is Ordering.Greater {
+                    let tmp: RankItem = heap[mut_j]
+                    heap[mut_j] = heap[mut_worst]
+                    heap[mut_worst] = tmp
+                    mut_j = mut_worst
+                } else { break }
+            }
+        }
+    }
+    heap.sort()
+    for i in 0..heap.len() { out.push(heap[i].id) }
+    out
+}
+
+priv fn def_order_cmp(idx: Index, a: u64, b: u64) -> Ordering {
+    let da: Def = idx.defs[a]
+    let db: Def = idx.defs[b]
+    if da.path != db.path { return std.Ord.cmp(da.path, db.path) }
+    if da.line != db.line { return if da.line < db.line { Ordering.Less } else { Ordering.Greater } }
+    if da.name != db.name { return std.Ord.cmp(da.name, db.name) }
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn sift_down_defs(idx: Index, mut xs: Vec<u64>, start: u64, end: u64) {
+    let mut_root: u64 = start
+    loop {
+        let child: u64 = mut_root * 2u64 + 1u64
+        if child >= end { break }
+        let mut_swap: u64 = mut_root
+        if def_order_cmp(idx, xs[mut_swap], xs[child]) is Ordering.Less { mut_swap = child }
+        if child + 1u64 < end && def_order_cmp(idx, xs[mut_swap], xs[child + 1u64]) is Ordering.Less {
+            mut_swap = child + 1u64
+        }
+        if mut_swap == mut_root { break }
+        let tmp: u64 = xs[mut_root]
+        xs[mut_root] = xs[mut_swap]
+        xs[mut_swap] = tmp
+        mut_root = mut_swap
+    }
+}
+
+priv fn sort_def_ids(idx: Index, mut ids: Vec<u64>) {
+    let n: u64 = ids.len()
+    if n < 2u64 { return }
+    if n <= 16u64 {
+        let mut_i: u64 = 1u64
+        while mut_i < n {
+            let cur: u64 = ids[mut_i]
+            let mut_j: u64 = mut_i
+            while mut_j > 0u64 && def_order_cmp(idx, cur, ids[mut_j - 1u64]) is Ordering.Less {
+                ids[mut_j] = ids[mut_j - 1u64]
+                mut_j -= 1u64
+            }
+            ids[mut_j] = cur
+            mut_i += 1u64
+        }
+        return
+    }
+    let mut_start: u64 = n / 2u64
+    while mut_start > 0u64 {
+        mut_start -= 1u64
+        sift_down_defs(idx, mut ids, mut_start, n)
+    }
+    let mut_end: u64 = n
+    while mut_end > 1u64 {
+        mut_end -= 1u64
+        let tmp: u64 = ids[0]
+        ids[0] = ids[mut_end]
+        ids[mut_end] = tmp
+        sift_down_defs(idx, mut ids, 0u64, mut_end)
+    }
+}
+
+/// Def ids ordered by (path, line, id): deterministic source order.
+pub fn source_order(idx: Index, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = ids.clone()
+    sort_def_ids(idx, mut out)
+    out
+}
+
+pub struct StrOrder { pub a: str, pub b: str, pub line: u64, pub id: u64 }
+
+impl std.Eq for StrOrder {
+    @inline fn eq(x: Self, y: Self) -> bool { x.id == y.id }
+}
+impl std.Ord for StrOrder {
+    @inline fn cmp(x: Self, y: Self) -> Ordering {
+        if x.a != y.a { return std.Ord.cmp(x.a, y.a) }
+        if x.line != y.line { return if x.line < y.line { Ordering.Less } else { Ordering.Greater } }
+        if x.b != y.b { return std.Ord.cmp(x.b, y.b) }
+        if x.id < y.id { Ordering.Less } else if x.id > y.id { Ordering.Greater } else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+pub fn printable_symbols(idx: Index) -> u64 {
+    let n: u64 = 0u64
+    for d in idx.defs {
+        if is_printable_kind(d.kind) { n += 1u64 }
+    }
+    n
+}
+
+pub fn edge_count(idx: Index) -> u64 {
+    let n: u64 = 0u64
+    for a in idx.out_adj { n += a.len() }
+    n
+}
+
+priv fn join_sorted_lines(mut lines: Vec<u64>) -> str {
+    lines.sort()
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push("${lines[i]}")
+    }
+    out
+}
+
+pub fn join_lines(lines: Vec<u64>) -> str {
+    let sorted: Vec<u64> = lines.clone()
+    join_sorted_lines(mut sorted)
+}
+
+priv fn is_entry_def(entries: [str], d: Def) -> bool {
+    for e in entries {
+        if d.name == e { return true }
+        if d.ns.len() > 0u64 && "${d.ns}.${d.name}" == e { return true }
+    }
+    false
+}
+
+pub fn render_map(idx: Index, scores: Vec<f64>, top_k: u64, legend: bool) -> str {
+    let out: str = ""
+    if legend {
+        out.push("<!-- bleedwire map schema=bleedwire.map/v1 (Blood-only): <s t=kind n=name sc=namespace p=path:line k=rank> rows, est_tokens omitted. Counts are call-graph floors: a zero means none found, never none exists. -->\n")
+    }
+    out.push("<r schema='bleedwire.map/v1' files='${idx.files.len()}' symbols='${printable_symbols(idx)}' edges='${edge_count(idx)}' unresolved='${idx.unresolved}' external='${idx.external}' ambiguous='${idx.ambiguous}' capped='${idx.capped}'>\n")
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let ac: Vec<u64> = amb_counts(idx)
+    let entries: Vec<str> = entry_names(idx)
+    for id in ids {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' k='${fmt4(scores[id])}'")
+        if d.vis.len() > 0u64 { out.push(" vis='${d.vis}'") }
+        if is_entry_def(entries.view_of(), d) { out.push(" entry='1'") }
+        if ac.len() > id && ac[id] > 0u64 { out.push(" amb='${ac[id]}'") }
+        out.push("/>\n")
+    }
+    out.push("</r>\n")
+    out
+}
+
+pub fn render_defs(idx: Index, name: str, ids: Vec<u64>) -> str {
+    let out: str = ""
+    out.push("<defs name='${xml_escape(name)}' count='${ids.len()}'>\n")
+    for id in source_order(idx, ids) {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}' sig='${xml_escape(d.sig)}'")
+        if d.vis.len() > 0u64 { out.push(" vis='${d.vis}'") }
+        out.push("/>\n")
+    }
+    out.push("</defs>\n")
+    out
+}
+
+pub fn render_callers(idx: Index, name: str, targets: Vec<u64>, rows: Vec<CallerRow>) -> str {
+    let out: str = ""
+    out.push("<callers of='${xml_escape(name)}' defs='${targets.len()}' count='${rows.len()}' counts_floor='1'>\n")
+    let ids: Vec<u64> = Vec.with_capacity<u64>(rows.len())
+    let pos: Map<u64, u64> = Map.with_capacity<u64, u64>(rows.len())
+    for i in 0..rows.len() {
+        ids.push(rows[i].def_id)
+        pos.insert(rows[i].def_id, i)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    for id in ordered {
+        let mut_lines: Vec<u64> = Vec.new()
+        if pos.lookup(id) is Option.Some(ri) { mut_lines = rows[ri].lines.clone() }
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}' sites_at='${join_sorted_lines(mut mut_lines)}'/>\n")
+    }
+    out.push("</callers>\n")
+    out
+}
+
+pub fn render_callees(idx: Index, name: str, targets: Vec<u64>) -> str {
+    let ids: Vec<u64> = Vec.new()
+    for t in targets {
+        for c in idx.out_adj[t] {
+            if !contains_id(ids, c) { ids.push(c) }
+        }
+    }
+    let out: str = ""
+    out.push("<callees of='${xml_escape(name)}' defs='${targets.len()}' count='${ids.len()}' counts_floor='1'>\n")
+    for id in source_order(idx, ids) {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'/>\n")
+    }
+    out.push("</callees>\n")
+    out
+}
+
+@derive(Copy)
+pub struct DepthItem { pub depth: u64, pub key: u64, pub id: u64 }
+
+impl std.Eq for DepthItem {
+    @inline fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+impl std.Ord for DepthItem {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.depth != b.depth { return if a.depth < b.depth { Ordering.Less } else { Ordering.Greater } }
+        if a.key != b.key { return if a.key < b.key { Ordering.Less } else { Ordering.Greater } }
+        if a.id < b.id { Ordering.Less } else if a.id > b.id { Ordering.Greater } else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+pub fn render_impact(idx: Index, name: str, targets: Vec<u64>, rows: Vec<ImpactRow>) -> str {
+    let out: str = ""
+    out.push("<impact of='${xml_escape(name)}' defs='${targets.len()}' count='${rows.len()}' counts_floor='1'>\n")
+    let items: Vec<DepthItem> = Vec.new()
+    for r in rows {
+        let key: u64 = if idx.rank[r.def_id] > 0.0f64 { u64.MAX - score_key(idx.rank[r.def_id]) } else { u64.MAX }
+        items.push(DepthItem { depth: r.depth, key, id: r.def_id })
+    }
+    items.sort()
+    for it in items {
+        let d: Def = idx.defs[it.id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}' depth='${it.depth}'/>\n")
+    }
+    out.push("</impact>\n")
+    out
+}
+
+pub fn render_for(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> str {
+    let out: str = ""
+    out.push("<for task='${xml_escape(task)}' top_k='${top_k}'>\n")
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    for id in ids {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' k='${fmt4(scores[id])}' sig='${xml_escape(d.sig)}'/>\n")
+    }
+    out.push("</for>\n")
+    out
+}
+
+pub fn render_tests(idx: Index, name: str, tests: Vec<u64>, gate: bool) -> str {
+    let out: str = ""
+    let tag: str = if gate { "test-gate" } else { "tests" }
+    out.push("<${tag} of='${xml_escape(name)}' count='${tests.len()}' rules='${xml_escape(blood_test_plan_note(true))}' counts_floor='1'>\n")
+    for id in source_order(idx, tests) {
+        let d: Def = idx.defs[id]
+        out.push("<s t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'/>\n")
+    }
+    out.push("</${tag}>\n")
+    out
+}
+
+pub fn render_dead(idx: Index, ids: Vec<u64>) -> str {
+    let out: str = ""
+    out.push("<dead count='${ids.len()}' counts_floor='1'>\n")
+    for id in source_order(idx, ids) {
+        let d: Def = idx.defs[id]
+        out.push("<s t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}' vis='${d.vis}'/>\n")
+    }
+    out.push("</dead>\n")
+    out
+}
+
+pub fn render_grep(idx: Index, needle: str, hits: Vec<GrepHit>) -> str {
+    let out: str = ""
+    out.push("<grep pattern='${xml_escape(needle)}' count='${hits.len()}'>\n")
+    for h in hits {
+        let en: str = match h.def_id { Option.Some(id) => xml_escape(idx.defs[id].name), Option.None => "" }
+        out.push("<hit p='${xml_escape(h.path)}:${h.line}' in='${en}' text='${xml_escape(h.text.trim())}'/>\n")
+    }
+    out.push("</grep>\n")
+    out
+}
+
+pub fn render_expand(idx: Index, id: u64) -> str {
+    let d: Def = idx.defs[id]
+    let out: str = ""
+    out.push("// ${d.kind} ${d.name} @ ${d.path}:${d.line}\n")
+    if d.doc.len() > 0u64 { out.push("/// ${d.doc}\n") }
+    out.push(expand_text(idx, id))
+    if idx.out_adj[id].len() > 0u64 {
+        out.push("// callees (${idx.out_adj[id].len()}):\n")
+        for c in idx.out_adj[id] {
+            let cd: Def = idx.defs[c]
+            out.push("//   ${cd.kind} ${cd.name} @ ${cd.path}:${cd.line}\n")
+            out.push("//     ${cd.sig}\n")
+        }
+    }
+    out
+}
+
+fn contains_id(v: Vec<u64>, x: u64) -> bool {
+    for e in v { if e == x { return true } }
+    false
+}
+
+pub fn usage() -> str {
+    "bleedwire — a ripwire-style call map for Blood source trees (Blood only)\n\nUsage:\n  bleedwire [PATH] [--top-k=N] [--json] [--exclude=SUBSTR]...\n\n  # orient / map\n  bleedwire [PATH] --for='TASK IN WORDS' [--top-k=N] [--max-tokens=N]\n  bleedwire [PATH] --exemplar='TASK' [--top-k=N]\n  bleedwire [PATH] --pack-task='TASK' [--max-bytes=N]\n  bleedwire [PATH] --outline | --tree | --skeleton\n  bleedwire [PATH] --pack-signatures[=N] | --detail=NAME [--depth=LEVEL]\n  bleedwire [PATH] --explain-rank[=TASK] [--top-k=N]\n  bleedwire [PATH] --around=NAME | --uses=NAME\n  bleedwire [PATH] --path='SRC->DST' | --connect='A,B,C'\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --lego=NAME [--top-k=N]\n\n  # navigate\n  bleedwire [PATH] --defs=NAME\n  bleedwire [PATH] --callers=NAME\n  bleedwire [PATH] --callees=NAME\n  bleedwire [PATH] --uses=NAME\n  bleedwire [PATH] --impact=NAME [--depth=N]\n  bleedwire [PATH] --grep=TEXT\n  bleedwire [PATH] --expand=NAME\n  bleedwire [PATH] --from-trace=FILE\n  bleedwire [PATH] --affected=PATH\n  bleedwire [PATH] --graph-query='callers(NAME)'\n\n  # tests / quality / analysis\n  bleedwire [PATH] --test-gate=NAME\n  bleedwire [PATH] --dead-code\n  bleedwire [PATH] --metrics\n  bleedwire [PATH] --quality-panel\n  bleedwire [PATH] --deps | --external-surface\n  bleedwire [PATH] --clones[=N] | --slice='FUNC VAR'\n  bleedwire [PATH] --arch=FILE\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --doc-drift[=FILTER]\n  bleedwire [PATH] --doctor | --skipped\n\n  # history / change safety (git)\n  bleedwire [PATH] --hotspots[=N] | --cochange=PATH | --owners=PATH\n  bleedwire [PATH] --pr-context=BASE\n  bleedwire [PATH] --quality-snapshot=FILE | --quality-delta=FILE\n  bleedwire [PATH] --edit-check=NAME | --edit-check-strong=NAME | --edit-safety=NAME\n  bleedwire [PATH] --replace-symbol-body=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --insert-before-symbol=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --insert-after-symbol=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --safe-delete=NAME [--force] [--apply]\n\n  # agent / batch / output knobs\n  bleedwire [PATH] --mcp\n  bleedwire [PATH] --batch=FILE\n  bleedwire [PATH] --max-tokens=N\n  bleedwire --help | --version\n\nExit codes: 0 answer, 1 refusal/no match/git error, 2 bad usage/quality-delta debt/arch violation, 3 output trimmed by --max-tokens, 4 test-gate found tests to run.\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON views (same data as the XML answers, keys mirror the attributes)
+
+pub fn json_escape(s: str) -> str {
+    let out: str = "\""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+            if i > start { out.push(s[start..i]) }
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b == '\n' { out.push("\\n") }
+            else if b == '\r' { out.push("\\r") }
+            else { out.push("\\t") }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() { out.push(s[start..s.len()]) }
+    out.push("\"")
+    out
+}
+
+priv fn json_def(idx: Index, id: u64, with_sig: bool) -> str {
+    let d: Def = idx.defs[id]
+    let out: str = "{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"vis\":${json_escape(d.vis)}"
+    if with_sig { out.push(",\"sig\":${json_escape(d.sig)}") }
+    out.push("}")
+    out
+}
+
+pub fn render_map_json(idx: Index, scores: Vec<f64>, top_k: u64) -> str {
+    let out: str = "{\"schema\":\"bleedwire.map/v1\",\"files\":${idx.files.len()},\"symbols\":${printable_symbols(idx)},\"edges\":${edge_count(idx)},\"unresolved\":${idx.unresolved},\"external\":${idx.external},\"ambiguous\":${idx.ambiguous},\"capped\":${idx.capped},\"rows\":["
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let ac: Vec<u64> = amb_counts(idx)
+    let entries: Vec<str> = entry_names(idx)
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(",") }
+        let id: u64 = ids[i]
+        let d: Def = idx.defs[id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"sig\":${json_escape(d.sig)}")
+        if is_entry_def(entries.view_of(), d) { out.push(",\"entry\":true") }
+        if ac.len() > id && ac[id] > 0u64 { out.push(",\"amb\":${ac[id]}") }
+        out.push("}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_defs_json(idx: Index, name: str, ids: Vec<u64>) -> str {
+    let out: str = "{\"name\":${json_escape(name)},\"count\":${ids.len()},\"defs\":["
+    let ordered: Vec<u64> = source_order(idx, ids)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_def(idx, ordered[i], true))
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_callers_json(idx: Index, name: str, targets: Vec<u64>, rows: Vec<CallerRow>) -> str {
+    let out: str = "{\"of\":${json_escape(name)},\"defs\":${targets.len()},\"count\":${rows.len()},\"rows\":["
+    let ids: Vec<u64> = Vec.with_capacity<u64>(rows.len())
+    let pos: Map<u64, u64> = Map.with_capacity<u64, u64>(rows.len())
+    for i in 0..rows.len() {
+        ids.push(rows[i].def_id)
+        pos.insert(rows[i].def_id, i)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        let id: u64 = ordered[i]
+        let mut_sites: Vec<u64> = Vec.new()
+        if pos.lookup(id) is Option.Some(ri) { mut_sites = rows[ri].lines.clone() }
+        mut_sites.sort()
+        let d: Def = idx.defs[id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sites_at\":[")
+        for k in 0..mut_sites.len() {
+            if k > 0u64 { out.push(",") }
+            out.push("${mut_sites[k]}")
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_callees_json(idx: Index, name: str, targets: Vec<u64>) -> str {
+    let ids: Vec<u64> = Vec.new()
+    for t in targets {
+        for c in idx.out_adj[t] { if !contains_id(ids, c) { ids.push(c) } }
+    }
+    let out: str = "{\"of\":${json_escape(name)},\"defs\":${targets.len()},\"count\":${ids.len()},\"rows\":["
+    let ordered: Vec<u64> = source_order(idx, ids)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_def(idx, ordered[i], true))
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_impact_json(idx: Index, name: str, targets: Vec<u64>, rows: Vec<ImpactRow>) -> str {
+    let out: str = "{\"of\":${json_escape(name)},\"defs\":${targets.len()},\"count\":${rows.len()},\"rows\":["
+    let items: Vec<DepthItem> = Vec.new()
+    for r in rows {
+        let key: u64 = if idx.rank[r.def_id] > 0.0f64 { u64.MAX - score_key(idx.rank[r.def_id]) } else { u64.MAX }
+        items.push(DepthItem { depth: r.depth, key, id: r.def_id })
+    }
+    items.sort()
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        let d: Def = idx.defs[items[i].id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"depth\":${items[i].depth}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_for_json(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> str {
+    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"rows\":["
+    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let ac: Vec<u64> = amb_counts(idx)
+    let entries: Vec<str> = entry_names(idx)
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(",") }
+        let id: u64 = ids[i]
+        let d: Def = idx.defs[id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"sig\":${json_escape(d.sig)}")
+        if is_entry_def(entries.view_of(), d) { out.push(",\"entry\":true") }
+        if ac.len() > id && ac[id] > 0u64 { out.push(",\"amb\":${ac[id]}") }
+        out.push("}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_tests_json(idx: Index, name: str, tests: Vec<u64>) -> str {
+    let out: str = "{\"of\":${json_escape(name)},\"count\":${tests.len()},\"tests\":["
+    let ordered: Vec<u64> = source_order(idx, tests)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        let d: Def = idx.defs[ordered[i]]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_dead_json(idx: Index, ids: Vec<u64>) -> str {
+    let out: str = "{\"count\":${ids.len()},\"dead\":["
+    let ordered: Vec<u64> = source_order(idx, ids)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_def(idx, ordered[i], false))
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_grep_json(idx: Index, needle: str, hits: Vec<GrepHit>) -> str {
+    let out: str = "{\"pattern\":${json_escape(needle)},\"count\":${hits.len()},\"hits\":["
+    for i in 0..hits.len() {
+        if i > 0u64 { out.push(",") }
+        let h: GrepHit = hits[i]
+        let en: str = match h.def_id { Option.Some(id) => idx.defs[id].name.clone(), Option.None => "" }
+        out.push("{\"p\":${json_escape(h.path)},\"line\":${h.line},\"in\":${json_escape(en)},\"text\":${json_escape(h.text.trim())}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_expand_json(idx: Index, id: u64) -> str {
+    let d: Def = idx.defs[id]
+    "{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sig\":${json_escape(d.sig)},\"source\":${json_escape(expand_text(idx, id))}}\n"
+}

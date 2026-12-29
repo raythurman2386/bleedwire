@@ -1,0 +1,1170 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Minimal Model Context Protocol stdio server over newline-delimited JSON-RPC 2.0.
+///
+/// The pure entry point is [[handle_request]], which parses one JSON-RPC line, dispatches it
+/// against an already-built [[Index]], and returns one response line (without a trailing newline)
+/// or `None` for notifications and blank lines. [[serve]] is the thin host loop: it reads
+/// standard input incrementally with a bounded line size, calls [[handle_request]], and writes
+/// newline-delimited responses to standard output. No diagnostics go to stdout.
+namespace bleedwire
+
+/// Default maximum inbound line length accepted by [[serve]] (4 MiB, excluding the newline).
+pub const MCP_MAX_LINE: u64 = 4194304u64
+
+priv struct McpReply {
+    line: Option<str>,
+    stop: bool,
+}
+
+@derive(Copy)
+priv struct McpServeOutcome {
+    stop: bool,
+    io_ok: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small JSON helpers over std.json.Value
+
+priv fn mcp_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(obj.get(key)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+}
+
+priv fn mcp_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        std.json.Value.Number { value } => try {
+            Option.Some(std.num.parse_u64(value.text)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_id_literal(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Number { value } => Option.Some(value.text.clone()),
+        std.json.Value.Str { value } => Option.Some(json_escape(value)),
+        _ => Option.None,
+    }
+}
+
+priv fn mcp_id_or_null(root: std.json.Value) -> str {
+    let id_opt: Option<std.json.Value> = mcp_field(root, "id")
+    if id_opt is .Some(v) {
+        match mcp_id_literal(v) {
+            Option.Some(lit) => return lit,
+            Option.None => return "null",
+        }
+    }
+    "null"
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON-RPC envelopes
+
+priv fn mcp_result_response(id_lit: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_lit},\"result\":${result_json}}"
+}
+
+priv fn mcp_error_response(id_lit: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_lit},\"error\":{\"code\":${code},\"message\":${json_escape(message)}}}"
+}
+
+priv fn mcp_parse_error() -> str {
+    mcp_error_response("null", -32700, "parse error")
+}
+
+priv fn mcp_tool_ok(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(text)}}],\"isError\":false}"
+}
+
+priv fn mcp_tool_error(message: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(message)}}],\"isError\":true}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool schemas
+
+priv fn mcp_tools_list() -> str {
+    let out: str = "{\"tools\":["
+    out.push(r#"{"name":"bleedwire_map","description":"Ranked call map of the indexed Blood tree (XML by default, JSON when json is true).","inputSchema":{"type":"object","properties":{"top_k":{"type":"number","description":"Maximum rows (default 200)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_defs","description":"Where a definition with this name is declared.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_callers","description":"Direct callers of a definition with call-site lines.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_callees","description":"Resolved callees of a definition.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_impact","description":"Transitive callers of a definition, depth-ordered.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"depth":{"type":"number","description":"Maximum traversal depth (default 64)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_for","description":"Rank definitions for a task with lexical seeds and personalized PageRank.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows (default 25)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_grep","description":"Literal case-insensitive text search with enclosing definition.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Literal text to search for."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["text"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_dead_code","description":"Unreferenced private or top-level functions.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_test_gate","description":"Tests that transitively reach a definition.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_expand","description":"Definition source plus callee signatures.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_outline","description":"All printable definitions grouped by file path then line.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_tree","description":"Per-directory file, definition, and call-edge summary.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_path","description":"Shortest directed call path between two definitions.","inputSchema":{"type":"object","properties":{"src":{"type":"string","description":"Source definition name or qualified name."},"dst":{"type":"string","description":"Destination definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["src","dst"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_connect","description":"Connecting subgraph joining symbols over the undirected call graph.","inputSchema":{"type":"object","properties":{"names":{"type":["string","array"],"items":{"type":"string"},"description":"Comma-separated symbol names, or an array of symbol names."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["names"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_around","description":"Target summary with callers, callees, reaching tests, and namespace neighbors.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_uses","description":"Call sites plus whole-word textual mentions of a symbol.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_exemplar","description":"Non-test definitions ranked for a task with signatures, callees, and caller counts.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows (default 10; 0 also means 10)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_task","description":"Budgeted task bundle of ranked symbols, bodies, callers, and reaching tests.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"max_bytes":{"type":"number","description":"Byte budget (default 12000; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_metrics","description":"Per-definition line count, approximate complexity, params, and fan-in/out.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_quality_panel","description":"Risky definitions ranked by count of agreeing quality signals.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_affected","description":"Definitions in files matching a path suffix plus their reaching tests.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path or path suffix to match."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["path"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_from_trace","description":"Stack-trace frames mapped to definitions in input order.","inputSchema":{"type":"object","properties":{"trace":{"type":"string","description":"Inline stack trace text containing file:line frames."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["trace"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_deps","description":"Module/package dependency graph with cycles.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_external_surface","description":"Unresolved external names referenced by call and dot refs.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_graph_query","description":"Tiny call-graph query language answer.","inputSchema":{"type":"object","properties":{"expr":{"type":"string","description":"Query expression such as callers(name)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["expr"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_clones","description":"Normalized function-body clone groups.","inputSchema":{"type":"object","properties":{"min_lines":{"type":"number","description":"Minimum body lines (default 4; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_signatures","description":"Body-elided ranked signature pack.","inputSchema":{"type":"object","properties":{"top_k":{"type":"number","description":"Maximum rows (default 50; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_skeleton","description":"All printable definitions grouped by file, signature-only.","inputSchema":{"type":"object","properties":{"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_slice","description":"Approximate variable slice lines inside a function.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"FUNC VAR or FUNC:VAR slice spec."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["spec"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_arch","description":"Architecture layering rules over call edges with rules text passed inline.","inputSchema":{"type":"object","properties":{"rules":{"type":"string","description":"Layering rule text (deny/allow FROM -> TO lines)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["rules"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_pack_task_budget","description":"Quota-governed task bundle within a byte budget.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"max_bytes":{"type":"number","description":"Byte budget (default 16000; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_recall","description":"Lexical recall over indexed Blood source lines and definitions.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Query terms."},"top_k":{"type":"number","description":"Maximum rows (default 10; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["query"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_lego","description":"Trait/service implementation checklist for a type.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Trait or service name."},"top_k":{"type":"number","description":"Maximum implementors shown (default 10; 0 also means default)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_doc_drift","description":"Heuristic documented-symbol claims missing from indexed definitions.","inputSchema":{"type":"object","properties":{"filter":{"type":"string","description":"Optional path, definition name, or symbol filter."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":[]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_detail","description":"Detail view for a symbol at level 0 (signature), 1 (graph and doc), or 2 (body).","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"level":{"type":"number","description":"Detail level 0, 1, or 2 (default 1)."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_explain_rank","description":"Why-ranked score components for top task-ranked symbols.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Task words to rank against."},"top_k":{"type":"number","description":"Maximum rows."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["task"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_edit_check_strong","description":"Stronger edit-check facts for the first definition matching a name.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push(",")
+    out.push(r#"{"name":"bleedwire_edit_safety","description":"Pre-edit safety warnings for the first definition matching a name.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Definition name or qualified name."},"json":{"type":"boolean","description":"Return JSON instead of XML."}},"required":["name"]}}"#)
+    out.push("]}")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool argument helpers
+
+priv fn mcp_args_field(args: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    if args is .Some(a) {
+        if a.is_object() {
+            return mcp_field(a, key)
+        }
+    }
+    Option.None
+}
+
+priv fn mcp_arg_str(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.None }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_str(v)
+}
+
+priv fn mcp_arg_bool(args: Option<std.json.Value>, key: str, fallback: bool) -> Option<bool> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<bool>.Some(fallback) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_bool(v)
+}
+
+priv fn mcp_arg_u64(args: Option<std.json.Value>, key: str, fallback: u64) -> Option<u64> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<u64>.Some(fallback) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_u64(v)
+}
+
+priv fn mcp_arg_nonempty_str(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<str> = mcp_arg_str(args, key)
+    if v_opt is .Some(s) {
+        if s.len() > 0u64 { return Option.Some(s) }
+    }
+    Option<str>.None
+}
+
+priv fn mcp_arg_str_default(args: Option<std.json.Value>, key: str, fallback: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.Some(fallback.clone()) }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    mcp_as_str(v)
+}
+
+priv fn mcp_arg_names(args: Option<std.json.Value>, key: str) -> Option<str> {
+    let v_opt: Option<std.json.Value> = mcp_args_field(args, key)
+    if v_opt is .None { return Option<str>.None }
+    let v: std.json.Value = v_opt ?? std.json.Value.Null
+    if v.is_str() {
+        let s_opt: Option<str> = mcp_as_str(v)
+        if s_opt is .Some(s) {
+            if s.len() > 0u64 { return Option.Some(s) }
+        }
+        return Option<str>.None
+    }
+    if v.is_array() {
+        let n: u64 = v.len()
+        if n == 0u64 { return Option<str>.None }
+        let joined: str = ""
+        for i in 0..n {
+            let item_opt: Option<std.json.Value> = try {
+                Option.Some(v.at(i)?)
+            } catch {
+                NotFound { .. } => Option<std.json.Value>.None
+            }
+            if item_opt is .None { return Option<str>.None }
+            let item: std.json.Value = item_opt ?? std.json.Value.Null
+            let part_opt: Option<str> = mcp_as_str(item)
+            if part_opt is .None { return Option<str>.None }
+            let part: str = part_opt ?? ""
+            if part.len() == 0u64 { return Option<str>.None }
+            if i > 0u64 { joined.push(",") }
+            joined.push(part)
+        }
+        return Option.Some(joined)
+    }
+    Option<str>.None
+}
+
+priv fn mcp_require_json(args: Option<std.json.Value>) -> Option<bool> {
+    mcp_arg_bool(args, "json", false)
+}
+
+priv fn mcp_missing(name: str) -> str {
+    "no definition matches '${name}'"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool dispatch
+
+priv fn mcp_tool_map(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 200u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 200u64
+    let out: str = if js {
+        render_map_json(idx, idx.rank.clone(), k)
+    } else {
+        render_map(idx, idx.rank.clone(), k, true)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_defs(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let out: str = if js {
+        render_defs_json(idx, q, targets)
+    } else {
+        render_defs(idx, q, targets)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_callers(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let rows: Vec<CallerRow> = caller_rows(idx, targets.clone())
+    let out: str = if js {
+        render_callers_json(idx, q, targets, rows)
+    } else {
+        render_callers(idx, q, targets, rows)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_callees(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let out: str = if js {
+        render_callees_json(idx, q, targets)
+    } else {
+        render_callees(idx, q, targets)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_impact(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let depth_opt: Option<u64> = mcp_arg_u64(args, "depth", 64u64)
+    if depth_opt is .None { return mcp_tool_error("argument 'depth' must be a non-negative integer") }
+    let depth: u64 = depth_opt ?? 64u64
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let rows: Vec<ImpactRow> = impact_rows(idx, targets.clone(), depth)
+    let out: str = if js {
+        render_impact_json(idx, q, targets, rows)
+    } else {
+        render_impact(idx, q, targets, rows)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_for(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let task_opt: Option<str> = mcp_arg_str(args, "task")
+    if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected string)") }
+    let task: str = task_opt ?? ""
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 25u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 25u64
+    let scores: Vec<f64> = rank_for(idx, task)
+    let out: str = if js {
+        render_for_json(idx, task, scores, k)
+    } else {
+        render_for(idx, task, scores, k)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_grep(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let text_opt: Option<str> = mcp_arg_str(args, "text")
+    if text_opt is .None { return mcp_tool_error("missing or invalid argument 'text' (expected string)") }
+    let needle: str = text_opt ?? ""
+    let hits: Vec<GrepHit> = grep(idx, needle)
+    let out: str = if js {
+        render_grep_json(idx, needle, hits)
+    } else {
+        render_grep(idx, needle, hits)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_dead_code(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let ids: Vec<u64> = dead_defs(idx)
+    let out: str = if js {
+        render_dead_json(idx, ids)
+    } else {
+        render_dead(idx, ids)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_test_gate(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let out: str = if js {
+        render_tests_json(idx, q, tests.clone())
+    } else {
+        render_tests(idx, q, tests.clone(), true)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_render_expand(idx: Index, targets: Vec<u64>, json: bool) -> str {
+    let out: str = ""
+    if json {
+        out.push("{\"matches\":[")
+        for i in 0..targets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(render_expand_json(idx, targets[i]).trim_end().clone())
+        }
+        out.push("]}\n")
+    } else {
+        for id in targets {
+            out.push(render_expand(idx, id))
+        }
+    }
+    out
+}
+
+priv fn mcp_tool_expand(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let out: str = mcp_render_expand(idx, targets, js)
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_outline(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { outline_json(idx) } else { outline_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_tree(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { tree_json(idx) } else { tree_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_path(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let src_opt: Option<str> = mcp_arg_nonempty_str(args, "src")
+    if src_opt is .None { return mcp_tool_error("missing or invalid argument 'src' (expected non-empty string)") }
+    let dst_opt: Option<str> = mcp_arg_nonempty_str(args, "dst")
+    if dst_opt is .None { return mcp_tool_error("missing or invalid argument 'dst' (expected non-empty string)") }
+    let src: str = src_opt ?? ""
+    let dst: str = dst_opt ?? ""
+    let spec: str = "${src}->${dst}"
+    let out: str = if js { path_json(idx, spec) } else { path_xml(idx, spec) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_connect(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let names_opt: Option<str> = mcp_arg_names(args, "names")
+    if names_opt is .None { return mcp_tool_error("missing or invalid argument 'names' (expected string or array of strings)") }
+    let spec: str = names_opt ?? ""
+    let out: str = if js { connect_json(idx, spec) } else { connect_xml(idx, spec) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_around(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let q: str = name_opt ?? ""
+    let out: str = if js { around_json(idx, q) } else { around_xml(idx, q) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_uses(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let q: str = name_opt ?? ""
+    let out: str = if js { uses_json(idx, q) } else { uses_xml(idx, q) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_exemplar(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let task_opt: Option<str> = mcp_arg_nonempty_str(args, "task")
+    if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected non-empty string)") }
+    let task: str = task_opt ?? ""
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 10u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 10u64
+    let out: str = if js { exemplar_json(idx, task, k) } else { exemplar_xml(idx, task, k) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_pack_task(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let task_opt: Option<str> = mcp_arg_nonempty_str(args, "task")
+    if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected non-empty string)") }
+    let task: str = task_opt ?? ""
+    let mb_opt: Option<u64> = mcp_arg_u64(args, "max_bytes", 0u64)
+    if mb_opt is .None { return mcp_tool_error("argument 'max_bytes' must be a non-negative integer") }
+    let max_bytes: u64 = mb_opt ?? 0u64
+    let out: str = if js { pack_task_json(idx, task, max_bytes) } else { pack_task_xml(idx, task, max_bytes) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_metrics(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { metrics_json(idx) } else { metrics_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_quality_panel(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_affected(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let path_opt: Option<str> = mcp_arg_nonempty_str(args, "path")
+    if path_opt is .None { return mcp_tool_error("missing or invalid argument 'path' (expected non-empty string)") }
+    let p: str = path_opt ?? ""
+    let out: str = if js { affected_json(idx, p) } else { affected_xml(idx, p) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_from_trace(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let trace_opt: Option<str> = mcp_arg_nonempty_str(args, "trace")
+    if trace_opt is .None { return mcp_tool_error("missing or invalid argument 'trace' (expected non-empty string)") }
+    let trace: str = trace_opt ?? ""
+    let out: str = if js { from_trace_json(idx, trace) } else { from_trace_xml(idx, trace) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_deps(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { deps_json(idx) } else { deps_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_external_surface(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { external_surface_json(idx) } else { external_surface_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_graph_query(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let expr_opt: Option<str> = mcp_arg_nonempty_str(args, "expr")
+    if expr_opt is .None { return mcp_tool_error("missing or invalid argument 'expr' (expected non-empty string)") }
+    let expr: str = expr_opt ?? ""
+    let out: str = if js { graph_query_json(idx, expr) } else { graph_query_xml(idx, expr) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_clones(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let ml_opt: Option<u64> = mcp_arg_u64(args, "min_lines", 0u64)
+    if ml_opt is .None { return mcp_tool_error("argument 'min_lines' must be a non-negative integer") }
+    let ml: u64 = ml_opt ?? 0u64
+    let out: str = if js { clones_json(idx, ml) } else { clones_xml(idx, ml) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_pack_signatures(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 0u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 0u64
+    let out: str = if js { pack_signatures_json(idx, k) } else { pack_signatures_xml(idx, k) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_skeleton(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { skeleton_json(idx) } else { skeleton_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_slice(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let spec_opt: Option<str> = mcp_arg_nonempty_str(args, "spec")
+    if spec_opt is .None { return mcp_tool_error("missing or invalid argument 'spec' (expected non-empty string)") }
+    let spec: str = spec_opt ?? ""
+    let out: str = if js { slice_json(idx, spec) } else { slice_xml(idx, spec) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_arch(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let rules_opt: Option<str> = mcp_arg_str(args, "rules")
+    if rules_opt is .None { return mcp_tool_error("missing or invalid argument 'rules' (expected string)") }
+    let rules: str = rules_opt ?? ""
+    let out: str = if js { arch_json(idx, rules) } else { arch_xml(idx, rules) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_pack_task_budget(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let task_opt: Option<str> = mcp_arg_nonempty_str(args, "task")
+    if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected non-empty string)") }
+    let task: str = task_opt ?? ""
+    let mb_opt: Option<u64> = mcp_arg_u64(args, "max_bytes", 0u64)
+    if mb_opt is .None { return mcp_tool_error("argument 'max_bytes' must be a non-negative integer") }
+    let max_bytes: u64 = mb_opt ?? 0u64
+    let out: str = if js {
+        pack_task_budget_json(idx, task, max_bytes)
+    } else {
+        pack_task_budget_xml(idx, task, max_bytes)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_recall(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let q_opt: Option<str> = mcp_arg_nonempty_str(args, "query")
+    if q_opt is .None { return mcp_tool_error("missing or invalid argument 'query' (expected non-empty string)") }
+    let query: str = q_opt ?? ""
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 0u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 0u64
+    let out: str = if js { recall_json(idx, query, k) } else { recall_xml(idx, query, k) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_lego(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let name: str = name_opt ?? ""
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 0u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 0u64
+    let out: str = if js { lego_json(idx, name, k) } else { lego_xml(idx, name, k) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_doc_drift(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let f_opt: Option<str> = mcp_arg_str_default(args, "filter", "")
+    if f_opt is .None { return mcp_tool_error("argument 'filter' must be a string") }
+    let filter: str = f_opt ?? ""
+    let out: str = if js { docdrift_json(idx, filter) } else { docdrift_xml(idx, filter) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_detail(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let name: str = name_opt ?? ""
+    let lvl_opt: Option<u64> = mcp_arg_u64(args, "level", 1u64)
+    if lvl_opt is .None { return mcp_tool_error("argument 'level' must be a non-negative integer") }
+    let level: u64 = lvl_opt ?? 1u64
+    let out: str = if js { detail_json(idx, name, level) } else { detail_xml(idx, name, level) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_explain_rank(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let task_opt: Option<str> = mcp_arg_nonempty_str(args, "task")
+    if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected non-empty string)") }
+    let task: str = task_opt ?? ""
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 0u64)
+    if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
+    let k: u64 = k_opt ?? 0u64
+    let out: str = if js { explain_rank_json(idx, task, k) } else { explain_rank_xml(idx, task, k) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_edit_check_strong(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let id: u64 = targets[0]
+    let out: str = if js {
+        edit_check_strong_json(idx, id)
+    } else {
+        edit_check_strong_xml(idx, id)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_edit_safety(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let name_opt: Option<str> = mcp_arg_nonempty_str(args, "name")
+    if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected non-empty string)") }
+    let q: str = name_opt ?? ""
+    let targets: Vec<u64> = find_defs(idx, q)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
+    let id: u64 = targets[0]
+    let out: str = if js { edit_safety_json(idx, id) } else { edit_safety_xml(idx, id) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_group_map_report(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_map" => Option<str>.Some(mcp_tool_map(idx, args)),
+        "bleedwire_dead_code" => Option<str>.Some(mcp_tool_dead_code(idx, args)),
+        "bleedwire_metrics" => Option<str>.Some(mcp_tool_metrics(idx, args)),
+        "bleedwire_quality_panel" => Option<str>.Some(mcp_tool_quality_panel(idx, args)),
+        "bleedwire_outline" => Option<str>.Some(mcp_tool_outline(idx, args)),
+        "bleedwire_tree" => Option<str>.Some(mcp_tool_tree(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_nav(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_defs" => Option<str>.Some(mcp_tool_defs(idx, args)),
+        "bleedwire_callers" => Option<str>.Some(mcp_tool_callers(idx, args)),
+        "bleedwire_callees" => Option<str>.Some(mcp_tool_callees(idx, args)),
+        "bleedwire_impact" => Option<str>.Some(mcp_tool_impact(idx, args)),
+        "bleedwire_test_gate" => Option<str>.Some(mcp_tool_test_gate(idx, args)),
+        "bleedwire_expand" => Option<str>.Some(mcp_tool_expand(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_task(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_for" => Option<str>.Some(mcp_tool_for(idx, args)),
+        "bleedwire_grep" => Option<str>.Some(mcp_tool_grep(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_query1(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_path" => Option<str>.Some(mcp_tool_path(idx, args)),
+        "bleedwire_connect" => Option<str>.Some(mcp_tool_connect(idx, args)),
+        "bleedwire_around" => Option<str>.Some(mcp_tool_around(idx, args)),
+        "bleedwire_uses" => Option<str>.Some(mcp_tool_uses(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_query2(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_exemplar" => Option<str>.Some(mcp_tool_exemplar(idx, args)),
+        "bleedwire_pack_task" => Option<str>.Some(mcp_tool_pack_task(idx, args)),
+        "bleedwire_affected" => Option<str>.Some(mcp_tool_affected(idx, args)),
+        "bleedwire_from_trace" => Option<str>.Some(mcp_tool_from_trace(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_insights(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_deps" => Option<str>.Some(mcp_tool_deps(idx, args)),
+        "bleedwire_external_surface" => Option<str>.Some(mcp_tool_external_surface(idx, args)),
+        "bleedwire_graph_query" => Option<str>.Some(mcp_tool_graph_query(idx, args)),
+        "bleedwire_clones" => Option<str>.Some(mcp_tool_clones(idx, args)),
+        "bleedwire_pack_signatures" => Option<str>.Some(mcp_tool_pack_signatures(idx, args)),
+        "bleedwire_skeleton" => Option<str>.Some(mcp_tool_skeleton(idx, args)),
+        "bleedwire_slice" => Option<str>.Some(mcp_tool_slice(idx, args)),
+        "bleedwire_arch" => Option<str>.Some(mcp_tool_arch(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_knowledge(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_pack_task_budget" => Option<str>.Some(mcp_tool_pack_task_budget(idx, args)),
+        "bleedwire_recall" => Option<str>.Some(mcp_tool_recall(idx, args)),
+        "bleedwire_lego" => Option<str>.Some(mcp_tool_lego(idx, args)),
+        "bleedwire_doc_drift" => Option<str>.Some(mcp_tool_doc_drift(idx, args)),
+        "bleedwire_detail" => Option<str>.Some(mcp_tool_detail(idx, args)),
+        "bleedwire_explain_rank" => Option<str>.Some(mcp_tool_explain_rank(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_group_edit_ext(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
+    match name {
+        "bleedwire_edit_check_strong" => Option<str>.Some(mcp_tool_edit_check_strong(idx, args)),
+        "bleedwire_edit_safety" => Option<str>.Some(mcp_tool_edit_safety(idx, args)),
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mcp_run_tool(idx: Index, name: str, args: Option<std.json.Value>) -> str {
+    let map_report: Option<str> = mcp_group_map_report(idx, name, args)
+    if map_report is .Some(out) { return out }
+    let nav: Option<str> = mcp_group_nav(idx, name, args)
+    if nav is .Some(out) { return out }
+    let task: Option<str> = mcp_group_task(idx, name, args)
+    if task is .Some(out) { return out }
+    let query1: Option<str> = mcp_group_query1(idx, name, args)
+    if query1 is .Some(out) { return out }
+    let query2: Option<str> = mcp_group_query2(idx, name, args)
+    if query2 is .Some(out) { return out }
+    let insights: Option<str> = mcp_group_insights(idx, name, args)
+    if insights is .Some(out) { return out }
+    let knowledge: Option<str> = mcp_group_knowledge(idx, name, args)
+    if knowledge is .Some(out) { return out }
+    let edit_ext: Option<str> = mcp_group_edit_ext(idx, name, args)
+    if edit_ext is .Some(out) { return out }
+    mcp_tool_error("unknown tool '${name}'")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request dispatch
+
+priv fn mcp_protocol_version(root: std.json.Value) -> str {
+    let params_opt: Option<std.json.Value> = mcp_field(root, "params")
+    if params_opt is .Some(p) {
+        if p.is_object() {
+            let pv_opt: Option<std.json.Value> = mcp_field(p, "protocolVersion")
+            if pv_opt is .Some(pv) {
+                let s_opt: Option<str> = mcp_as_str(pv)
+                if s_opt is .Some(s) { return s }
+            }
+        }
+    }
+    "2025-03-26"
+}
+
+priv fn mcp_dispatch_call(idx: Index, root: std.json.Value) -> str {
+    let params_opt: Option<std.json.Value> = mcp_field(root, "params")
+    if params_opt is .None { return mcp_tool_error("tools/call requires a params object") }
+    let params: std.json.Value = params_opt ?? std.json.Value.Null
+    if !params.is_object() { return mcp_tool_error("tools/call params must be a JSON object") }
+    let name_opt: Option<std.json.Value> = mcp_field(params, "name")
+    if name_opt is .None { return mcp_tool_error("tools/call requires a string tool name") }
+    let name_val: std.json.Value = name_opt ?? std.json.Value.Null
+    let name_s_opt: Option<str> = mcp_as_str(name_val)
+    if name_s_opt is .None { return mcp_tool_error("tools/call 'name' must be a string") }
+    let name: str = name_s_opt ?? ""
+    let args_opt: Option<std.json.Value> = Option<std.json.Value>.None
+    let raw_args: Option<std.json.Value> = mcp_field(params, "arguments")
+    if raw_args is .Some(a) {
+        if a.is_null() {
+            // omitted/null arguments are treated as an empty object
+        } else if a.is_object() {
+            args_opt = Option<std.json.Value>.Some(a)
+        } else {
+            return mcp_tool_error("tools/call 'arguments' must be a JSON object")
+        }
+    }
+    mcp_run_tool(idx, name, args_opt)
+}
+
+priv fn mcp_handle(idx: Index, line: str) -> McpReply {
+    if line.trim().len() == 0u64 {
+        return McpReply { line: Option<str>.None, stop: false }
+    }
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return McpReply { line: Option<str>.Some(mcp_parse_error()), stop: false }
+    }
+    if !root.is_object() {
+        return McpReply {
+            line: Option<str>.Some(mcp_error_response("null", -32600, "invalid request")),
+            stop: false,
+        }
+    }
+    let jsonrpc_ok: bool = match mcp_field(root, "jsonrpc") {
+        Option.Some(v) => match mcp_as_str(v) {
+            Option.Some(s) => s == "2.0",
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+    if !jsonrpc_ok {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: jsonrpc must be \"2.0\"")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method_opt: Option<std.json.Value> = mcp_field(root, "method")
+    if method_opt is .None {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: method must be a string")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method_val: std.json.Value = method_opt ?? std.json.Value.Null
+    let method_s_opt: Option<str> = mcp_as_str(method_val)
+    if method_s_opt is .None {
+        let resp: str = mcp_error_response(mcp_id_or_null(root), -32600, "invalid request: method must be a string")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let method: str = method_s_opt ?? ""
+    let id_opt: Option<std.json.Value> = mcp_field(root, "id")
+    if id_opt is .None {
+        // Any notification (including notifications/initialized, notifications/cancelled, and
+        // notifications/exit) gets no response; exit also stops the serve loop.
+        return McpReply { line: Option<str>.None, stop: method == "exit" }
+    }
+    let id_val: std.json.Value = id_opt ?? std.json.Value.Null
+    let id_lit_opt: Option<str> = mcp_id_literal(id_val)
+    if id_lit_opt is .None {
+        let resp: str = mcp_error_response("null", -32600, "invalid request: id must be a string or number")
+        return McpReply { line: Option<str>.Some(resp), stop: false }
+    }
+    let id_lit: str = id_lit_opt ?? "null"
+    if method == "initialize" {
+        let ver: str = mcp_protocol_version(root)
+        let result: str = "{\"protocolVersion\":${json_escape(ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bleedwire\",\"version\":\"0.1.0\"}}"
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
+    }
+    if method == "ping" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: false }
+    }
+    if method == "tools/list" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, mcp_tools_list())), stop: false }
+    }
+    if method == "tools/call" {
+        let result: str = mcp_dispatch_call(idx, root)
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
+    }
+    if method == "shutdown" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: false }
+    }
+    if method == "exit" {
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: true }
+    }
+    let resp: str = mcp_error_response(id_lit, -32601, "method not found")
+    McpReply { line: Option<str>.Some(resp), stop: false }
+}
+
+/// Handle one JSON-RPC line against `idx`: returns one response JSON line (without a trailing
+/// newline), or `None` for notifications and blank lines. Malformed JSON returns a JSON-RPC
+/// parse error (`-32700`, id `null`); invalid requests return `-32600`; unknown methods return
+/// `-32601`. Tool failures (unknown tool, bad arguments, missing definition) are returned as
+/// `tools/call` results with `isError: true` rather than protocol errors.
+pub fn handle_request(idx: Index, line: str) -> Option<str> {
+    let reply: McpReply = mcp_handle(idx, line)
+    reply.line
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stdio host loop
+
+priv fn mcp_write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out: str = s.clone()
+    out.push("\n")
+    try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn mcp_line_text(buf: std.bytes.Bytes) -> Option<str> {
+    try {
+        Option<str>.Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+}
+
+/// True when a valid request/notification line names the `exit` method.
+priv fn mcp_line_is_exit(text: str) -> bool {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(text)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if !root.is_object() { return false }
+    let m_opt: Option<std.json.Value> = mcp_field(root, "method")
+    match m_opt {
+        Option.Some(v) => match mcp_as_str(v) {
+            Option.Some(s) => s == "exit",
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+}
+
+priv fn mcp_serve_line(idx: Index, mut line_buf: std.bytes.Bytes) -> McpServeOutcome needs { std.sys.Stdio } {
+    let len: u64 = line_buf.len()
+    if len > 0u64 && line_buf.byte(len - 1u64) == '\r' {
+        line_buf.truncate(len - 1u64)
+    }
+    let text_opt: Option<str> = mcp_line_text(line_buf)
+    let reply: McpReply = if text_opt is .Some(text) {
+        McpReply { line: handle_request(idx, text), stop: mcp_line_is_exit(text) }
+    } else {
+        McpReply {
+            line: Option<str>.Some(mcp_error_response("null", -32700, "parse error: invalid UTF-8")),
+            stop: false,
+        }
+    }
+    if reply.line is .Some(resp) {
+        if !mcp_write_line(resp) {
+            return McpServeOutcome { stop: false, io_ok: false }
+        }
+    }
+    McpServeOutcome { stop: reply.stop, io_ok: true }
+}
+
+/// Serve newline-delimited JSON-RPC on stdin/stdout until EOF, a write/read failure, or an
+/// `exit` request/notification. Lines longer than [[MCP_MAX_LINE]] bytes are discarded through
+/// the next newline and answered with a `-32600` error (id `null`). Returns `0` on clean EOF or
+/// `exit`, `1` on an I/O error.
+pub fn serve(idx: Index) -> u8 needs { std.sys.Stdio } {
+    serve_with_max_line(idx, MCP_MAX_LINE)
+}
+
+/// Like [[serve]], with an explicit inbound line size bound (used by tests).
+pub fn serve_with_max_line(idx: Index, max_line: u64) -> u8 needs { std.sys.Stdio } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let oversize: bool = false
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            if oversize {
+                let emsg: str = "request line exceeds ${max_line} bytes"
+                if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                oversize = false
+            } else if line_buf.len() > 0u64 {
+                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                line_buf.clear()
+                if !outcome.io_ok { return 1u8 }
+                if outcome.stop { return 0u8 }
+            }
+            break
+        }
+        let data: [u8] = chunk.view_of()
+        let pos: u64 = 0u64
+        while pos < data.len() {
+            let nl: u64 = std.bytes.find_byte(data, pos, data.len(), '\n')
+            let has_nl: bool = nl < data.len()
+            let seg_len: u64 = nl - pos
+            if oversize {
+                if has_nl {
+                    oversize = false
+                    let emsg: str = "request line exceeds ${max_line} bytes"
+                    if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                    pos = nl + 1u64
+                } else {
+                    pos = data.len()
+                }
+                continue
+            }
+            let too_long: bool = if seg_len > max_line {
+                true
+            } else {
+                line_buf.len() > max_line - seg_len
+            }
+            if too_long {
+                line_buf.clear()
+                if has_nl {
+                    let emsg: str = "request line exceeds ${max_line} bytes"
+                    if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
+                    pos = nl + 1u64
+                } else {
+                    oversize = true
+                    pos = data.len()
+                }
+                continue
+            }
+            if seg_len > 0u64 {
+                line_buf.push_bytes(data[pos..nl])
+            }
+            if has_nl {
+                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                line_buf.clear()
+                if !outcome.io_ok { return 1u8 }
+                if outcome.stop { return 0u8 }
+                pos = nl + 1u64
+            } else {
+                pos = data.len()
+            }
+        }
+    }
+    0u8
+}

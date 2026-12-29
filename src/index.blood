@@ -1,0 +1,1191 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Resolution, call graph, ranking and query answers over Blood definitions.
+namespace bleedwire
+
+pub struct SourceFile {
+    pub path: str,
+    pub text: str,
+}
+
+pub struct FileRec {
+    pub path: str,
+    pub ns: str,
+    pub text: str,
+    pub lines: u64,
+}
+
+pub struct Site {
+    pub from: u64,
+    pub to: u64,
+    pub line: u64,
+    pub kind: str,
+    /// Edge provenance: "call", "dot", "final-segment", "impl", or "split" (multi-candidate).
+    pub prov: str = "",
+    /// Fraction of this ref's caller weight carried by this site (1/fanout of the ref).
+    pub weight: f64 = 1.0f64,
+}
+
+pub struct Index {
+    pub files: Vec<FileRec>,
+    pub defs: Vec<Def>,
+    pub sites: Vec<Site>,
+    pub out_adj: Vec<Vec<u64>>,
+    pub in_adj: Vec<Vec<u64>>,
+    pub unresolved: u64,
+    pub ambiguous: u64,
+    pub type_refs: u64,
+    pub rank: Vec<f64>,
+    /// Number of refs whose candidate fan-out exceeded `MAX_FANOUT` and was truncated.
+    pub capped: u64 = 0u64,
+    /// Call refs with no in-tree candidate that resolve to std/pkg/dependency/builtin surfaces.
+    pub external: u64 = 0u64,
+    /// Per-def normalized outgoing edge weights, same shape/order as `out_adj`.
+    pub out_w: Vec<Vec<f64>> = [],
+    /// Number of ambiguous (multi-candidate) call refs that emitted an edge to each def.
+    pub def_amb: Vec<u64> = [],
+}
+
+/// Maximum resolved edges per ref; larger candidate sets are truncated deterministically
+/// (candidate ids ascending) and counted in `Index.capped`.
+pub const MAX_FANOUT: u64 = 16u64
+
+pub struct CallerRow {
+    pub def_id: u64,
+    pub lines: Vec<u64>,
+}
+
+@derive(Copy)
+pub struct ImpactRow {
+    pub def_id: u64,
+    pub depth: u64,
+}
+
+pub struct GrepHit {
+    pub path: str,
+    pub line: u64,
+    pub text: str,
+    pub def_id: Option<u64>,
+}
+
+@derive(Copy)
+pub struct ForRow {
+    pub def_id: u64,
+    pub score: f64,
+}
+
+pub fn count_lines(text: str) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    let n: u64 = std.bytes.count_byte(text, 10u8) + 1u64
+    if text.byte(text.len() - 1u64) == '\n' { n - 1u64 } else { n }
+}
+
+pub fn is_printable_kind(kind: str) -> bool {
+    !(kind == "field" || kind == "variant" || kind == "impl" || kind == "bundle")
+}
+
+@inline
+pub fn is_type_kind(kind: str) -> bool {
+    kind == "struct" || kind == "enum" || kind == "trait" || kind == "service"
+        || kind == "type" || kind == "alias"
+}
+
+
+priv fn map_push(mut m: Map<str, Vec<u64>>, key: str, id: u64) {
+    let idx: u64 = try { m.index_of_str(key)? } catch { std.NotFound { .. } => u64.MAX }
+    if idx != u64.MAX {
+        m.push_at(idx, id)
+        return
+    }
+    let list: Vec<u64> = Vec.with_capacity(1u64)
+    list.push(id)
+    m.insert_str_view(key, move list)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Build
+
+pub fn build(files: Vec<SourceFile>) -> Index {
+    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
+    for i in 0..files.len() {
+        if is_manifest_path(files[i].path) {
+            parsed.push(empty_parsed())
+        } else {
+            parsed.push(parse_source(files[i].path, files[i].text))
+        }
+    }
+    build_from_parsed(files, parsed)
+}
+
+priv fn empty_parsed() -> Parsed {
+    Parsed { defs: Vec.new<Def>(), refs: Vec.new<Ref>(), ns: "", exact: false }
+}
+
+/// Build an index from pre-parsed per-file results (same length/order as `files`; manifest
+/// entries are ignored). Cached parses flow through here without changing index semantics.
+pub fn build_from_parsed(files: Vec<SourceFile>, parsed: Vec<Parsed>) -> Index {
+    let recs: Vec<FileRec> = Vec.with_capacity<FileRec>(files.len())
+    let defs: Vec<Def> = Vec.new()
+    let refs: Vec<Ref> = Vec.new()
+    for i in 0..files.len() {
+        let path: str = files[i].path.clone()
+        let text: str = files[i].text.clone()
+        if is_manifest_path(path) {
+            let nlines: u64 = count_lines(text)
+            recs.push(FileRec { path, ns: "", text, lines: nlines })
+            continue
+        }
+        let parsed_one: Parsed = if i < parsed.len() {
+            parsed[i].clone()
+        } else {
+            parse_source(path.clone(), text.clone())
+        }
+        let Parsed { defs: pdefs, refs: prefs, ns } = move parsed_one
+        let base: u64 = defs.len()
+        for d in move pdefs {
+            defs.push(move d)
+        }
+        for r in move prefs {
+            let Ref { from, name, kind, line, recv, qual, span_lo, span_hi } = move r
+            refs.push(Ref { from: from + base, name, kind, line, recv, qual, span_lo, span_hi })
+        }
+        let nlines: u64 = count_lines(text)
+        recs.push(FileRec { path, ns, text, lines: nlines })
+    }
+    finish(move recs, move defs, move refs)
+}
+
+/// Cached build entry for the host: manifests are never parsed, other files go through
+/// `parse_source_cached` (cache root `None` = cache disabled), then `build_from_parsed`.
+pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: CacheStats) -> (Index, CacheStats) needs { std.sys.Fs } {
+    if cache_root is Option.None { return (build(files), stats) }
+    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
+    let st: CacheStats = stats
+    for i in 0..files.len() {
+        if is_manifest_path(files[i].path) {
+            parsed.push(empty_parsed())
+        } else {
+            let (p, st2) = parse_source_cached(files[i].path, files[i].text, cache_root, st)
+            st = st2
+            parsed.push(p)
+        }
+    }
+    (build_from_parsed(files, parsed), st)
+}
+
+@derive(Copy)
+priv struct EdgeKey {
+    from: u64,
+    to: u64,
+}
+
+impl std.Eq for EdgeKey {
+    @inline fn eq(a: Self, b: Self) -> bool { a.from == b.from && a.to == b.to }
+}
+
+impl std.Ord for EdgeKey {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.from < b.from { Ordering.Less }
+        else if a.from > b.from { Ordering.Greater }
+        else if a.to < b.to { Ordering.Less }
+        else if a.to > b.to { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn edge_same(a: EdgeKey, b: EdgeKey) -> bool {
+    a.from == b.from && a.to == b.to
+}
+
+priv fn dir_prefix(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i; found = true }
+        i += 1u64
+    }
+    if !found { return "" }
+    path[0u64..last + 1u64].clone()
+}
+
+priv fn base_name(path: str) -> str {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i + 1u64 }
+        i += 1u64
+    }
+    path[last..path.len()].clone()
+}
+
+priv fn common_dir_prefix(recs: [FileRec]) -> str {
+    if recs.len() == 0u64 { return "" }
+    let first: str = recs[0].path.clone()
+    let prefix_len: u64 = first.len()
+    for r in recs {
+        let s: str = r.path
+        let m: u64 = if s.len() < prefix_len { s.len() } else { prefix_len }
+        let k: u64 = 0u64
+        while k < m && first.byte(k) == s.byte(k) { k += 1u64 }
+        prefix_len = k
+        if prefix_len == 0u64 { break }
+    }
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < prefix_len {
+        if first.byte(i) == '/' { last = i; found = true }
+        i += 1u64
+    }
+    if !found { return "" }
+    first[0u64..last + 1u64].clone()
+}
+
+priv fn intern_id(mut m: Map<str, u64>, key: str) -> u64 {
+    if m.lookup_str(key) is Option.Some(v) { return v }
+    let id: u64 = m.len()
+    m.insert_str_view(key, id)
+    id
+}
+
+priv fn pkg_key_for(path: str, roots: [str], common: str) -> str {
+    let best: str = ""
+    let best_len: u64 = 0u64
+    let found: bool = false
+    for root in roots {
+        if root.len() <= path.len() && path[0u64..root.len()] == root {
+            if !found || root.len() > best_len {
+                best = root.clone()
+                best_len = root.len()
+                found = true
+            }
+        }
+    }
+    if found { return best }
+    if common.len() > 0u64 && path.len() >= common.len()
+        && path[0u64..common.len()] == common {
+        let rest: str = path[common.len()..path.len()]
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest.byte(i) == '/' {
+                return "${common}${rest[0u64..i]}"
+            }
+            i += 1u64
+        }
+        return common.clone()
+    }
+    dir_prefix(path)
+}
+
+/// True when `path` is at or under the directory prefix `dir` ("" matches everything).
+priv fn path_has_prefix(path: str, dir: str) -> bool {
+    if dir.len() == 0u64 { return true }
+    if path.len() < dir.len() { return false }
+    let k: u64 = 0u64
+    while k < dir.len() {
+        if path.byte(k) != dir.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+priv struct PathOwn {
+    pkg_key: str,
+    ws_key: str,
+    pkg_name: str,
+}
+
+/// Directory ownership from manifests: nearest `Package` manifest directory (keyed by its
+/// declared name), else nearest `Workspace` manifest directory, else the old common-root /
+/// first-directory fallback. Workspace ownership is a separate tier for files under a workspace.
+priv fn file_ownership(path: str, pkgs: [ManifestPackage], ws_dirs: [str], common: str) -> PathOwn {
+    let pkg_found: bool = false
+    let pkg_len: u64 = 0u64
+    let pkg_key: str = ""
+    let pkg_name: str = ""
+    for p in pkgs {
+        if path_has_prefix(path, p.dir) {
+            if !pkg_found || p.dir.len() > pkg_len {
+                pkg_found = true
+                pkg_len = p.dir.len()
+                pkg_name = p.name.clone()
+                if p.name.len() > 0u64 {
+                    pkg_key = "pkg:${p.name}"
+                } else {
+                    pkg_key = "pkgdir:${p.dir}"
+                }
+            }
+        }
+    }
+    let ws_found: bool = false
+    let ws_len: u64 = 0u64
+    let ws_key: str = ""
+    for d in ws_dirs {
+        if path_has_prefix(path, d) {
+            if !ws_found || d.len() > ws_len {
+                ws_found = true
+                ws_len = d.len()
+                ws_key = "ws:${d}"
+            }
+        }
+    }
+    if !pkg_found {
+        if ws_found {
+            pkg_key = ws_key.clone()
+        } else {
+            let no_roots: Vec<str> = Vec.new()
+            pkg_key = pkg_key_for(path, no_roots.view_of(), common)
+        }
+    }
+    if !ws_found { ws_key = pkg_key.clone() }
+    PathOwn { pkg_key, ws_key, pkg_name }
+}
+
+/// First dot-separated segment of a qualified call path.
+priv fn qual_root(qual: str) -> str {
+    let i: u64 = 0u64
+    while i < qual.len() {
+        if qual.byte(i) == '.' { return qual[0u64..i].clone() }
+        i += 1u64
+    }
+    qual.clone()
+}
+
+/// True when `qual` equals `name` or is a dot-prefixed path under `name`.
+priv fn qual_under(qual: str, name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    if qual == name { return true }
+    if qual.len() > name.len() && qual.starts_with(name) && qual.byte(name.len()) == '.' { return true }
+    false
+}
+
+/// Known Blood scalar / prelude / std container type names (final segment).
+priv fn is_builtin_type_name(s: str) -> bool {
+    match s {
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+        | "bool" | "str" | "Vec" | "Map" | "Set" | "OrderedMap" | "Option" | "Result"
+        | "Box" | "buf" | "Bytes" => true
+        _ => false
+    }
+}
+
+/// External vs unresolved heuristic for a call ref with no in-tree candidate edge.
+/// External when (explicit rules, documented in README/render header):
+///   1. the call qualifier root is `std` or `pkg`, or lies under a manifest dependency name,
+///      or lies under another declared package name (never the caller's own package);
+///   2. the qualifier root is a known builtin/prelude/std type (`u64`, `Vec`, `Option`, ...);
+///   3. the inferred receiver is a builtin/prelude/std type or `std.*`.
+/// Otherwise the ref stays `unresolved`; same-package unknown calls are never external.
+priv fn is_external_ref(r: Ref, own_pkg: str, deps: [str], pkg_names: [str]) -> bool {
+    let q: str = r.qual
+    if q.len() > 0u64 {
+        let root: str = qual_root(q)
+        if root == "std" || root == "pkg" { return true }
+        for d in deps {
+            if qual_under(q, d) { return true }
+        }
+        if root != own_pkg {
+            for p in pkg_names {
+                if qual_under(q, p) { return true }
+            }
+        }
+        if is_builtin_type_name(root) { return true }
+    }
+    let rv: str = r.recv
+    if rv.len() > 0u64 {
+        if is_builtin_type_name(rv) || rv == "std" || rv.starts_with("std.") { return true }
+    }
+    false
+}
+
+priv fn last_dot_index(s: str) -> (u64, bool) {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '.' { last = i; found = true }
+        i += 1u64
+    }
+    (last, found)
+}
+
+priv fn final_seg_eq(s: str, other: str) -> bool {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '.' { last = i + 1u64 }
+        i += 1u64
+    }
+    let n: u64 = s.len() - last
+    if n != other.len() { return false }
+    let k: u64 = 0u64
+    while k < n {
+        if s.byte(last + k) != other.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+priv fn final_segs_eq(a: str, b: str) -> bool {
+    let (la, fa) = last_dot_index(a)
+    let (lb, fb) = last_dot_index(b)
+    let sa: u64 = if fa { la + 1u64 } else { 0u64 }
+    let sb: u64 = if fb { lb + 1u64 } else { 0u64 }
+    if a.len() - sa != b.len() - sb { return false }
+    let n: u64 = a.len() - sa
+    let k: u64 = 0u64
+    while k < n {
+        if a.byte(sa + k) != b.byte(sb + k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// True when `long` starts with `short` and the next byte is `.` (path-segment prefix).
+priv fn seg_prefix(long: str, short: str) -> bool {
+    if short.len() == 0u64 || long.len() <= short.len() { return false }
+    let k: u64 = 0u64
+    while k < short.len() {
+        if long.byte(k) != short.byte(k) { return false }
+        k += 1u64
+    }
+    long.byte(short.len()) == '.'
+}
+
+/// Case-sensitive owner-type receiver match: exact, final segment either way, or dotted prefix.
+priv fn owner_matches(owner: str, recv: str) -> bool {
+    if owner.len() == 0u64 || recv.len() == 0u64 { return false }
+    if owner == recv { return true }
+    if final_seg_eq(owner, recv) { return true }
+    if final_segs_eq(owner, recv) { return true }
+    if seg_prefix(owner, recv) { return true }
+    if seg_prefix(recv, owner) { return true }
+    false
+}
+
+priv fn candidate_tier(c: u64, defs: [Def], def_file: [u64], def_pkg: [u64], def_ws: [u64], def_ns: [u64], src_file: u64, src_ns: u64, src_ns_live: bool, src_pkg: u64, src_ws: u64, src_owner: str) -> u64 {
+    if def_file[c] == src_file { return 0u64 }
+    if src_ns_live && def_ns[c] == src_ns { return 1u64 }
+    if src_owner.len() > 0u64 && owner_matches(defs[c].owner_type, src_owner) { return 2u64 }
+    if def_pkg[c] == src_pkg { return 3u64 }
+    if def_ws[c] == src_ws { return 4u64 }
+    5u64
+}
+
+/// Fill `out` with the best-tier candidates for one ref, in ascending candidate id order.
+/// Tiers: same file, same namespace, receiver-owner match (dot calls with a hint), same
+/// package ownership (manifest package/workspace directory), same workspace, then all
+/// candidates. Capping happens in `finish`.
+priv fn resolve_into(defs: [Def], def_file: [u64], def_pkg: [u64], def_ws: [u64], def_ns: [u64], cands: [u64], from: u64, dot: bool, recv: str, mut out: Vec<u64>) {
+    out.clear()
+    if cands.len() == 0u64 { return }
+    let use_methods: bool = false
+    let owner_any_any: bool = false
+    let owner_any_method: bool = false
+    let check_owner: bool = dot && recv.len() > 0u64
+    if dot {
+        for c in cands {
+            let is_method: bool = defs[c].is_method
+            if is_method { use_methods = true }
+            if check_owner && !owner_any_method && (!owner_any_any || is_method) {
+                if owner_matches(defs[c].owner_type, recv) {
+                    owner_any_any = true
+                    if is_method { owner_any_method = true }
+                }
+            }
+            if use_methods && (!check_owner || owner_any_method) { break }
+        }
+    }
+    let owner_any: bool = if use_methods { owner_any_method } else { owner_any_any }
+    let src_file: u64 = def_file[from]
+    let src_ns: u64 = def_ns[from]
+    let src_ns_live: bool = defs[from].ns.len() > 0u64
+    let src_pkg: u64 = def_pkg[from]
+    let src_ws: u64 = def_ws[from]
+    let src_owner: str = defs[from].owner_type
+    let best: u64 = 6u64
+    for c in cands {
+        if use_methods && !defs[c].is_method { continue }
+        if check_owner && owner_any && !owner_matches(defs[c].owner_type, recv) { continue }
+        let tier: u64 = candidate_tier(c, defs, def_file, def_pkg, def_ws, def_ns, src_file, src_ns, src_ns_live, src_pkg, src_ws, src_owner)
+        if tier < best {
+            best = tier
+            out.clear()
+            out.push(c)
+        } else if tier == best {
+            out.push(c)
+        }
+    }
+}
+
+/// Edge provenance for one emitted site. Multi-candidate refs are "split"; dot calls whose
+/// receiver matched the candidate owner are "dot" (or "impl" when the member lives in an
+/// impl container); dot calls resolved only by final segment name fall back to
+/// "final-segment"; plain calls are "call".
+priv fn site_prov(r: Ref, defs: [Def], to: u64, multi: bool) -> str {
+    if multi { return "split" }
+    if r.kind == "call" { return "call" }
+    let d: Def = defs[to]
+    if r.recv.len() > 0u64 && owner_matches(d.owner_type, r.recv) {
+        if d.parent.starts_with("impl ") { return "impl" }
+        return "dot"
+    }
+    if r.kind == "dot" { return "final-segment" }
+    "call"
+}
+
+priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>) -> Index {
+    let n: u64 = defs.len()
+    let by_final: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(n)
+    for i in 0..n {
+        let d: Def = defs[i]
+        if d.kind == "fn" {
+            map_push(mut by_final, d.final_name, i)
+        }
+    }
+    let path_file: Map<str, u64> = Map.with_capacity<str, u64>(recs.len())
+    for i in 0..recs.len() {
+        path_file.insert_str_view(recs[i].path, i)
+    }
+    let minfo: ManifestInfo = mf_info_from_recs(recs.view_of())
+    let ws_dirs: Vec<str> = Vec.new()
+    for r in recs {
+        if base_name(r.path) == "workspace.blood" {
+            let d: str = dir_prefix(r.path)
+            if !contains_str(ws_dirs, d) { ws_dirs.push(d) }
+        }
+    }
+    let common: str = common_dir_prefix(recs.view_of())
+    let pkg_ids: Map<str, u64> = Map.new<str, u64>()
+    let ws_ids: Map<str, u64> = Map.new<str, u64>()
+    let rec_pkg: Vec<u64> = Vec.with_capacity<u64>(recs.len())
+    let rec_ws: Vec<u64> = Vec.with_capacity<u64>(recs.len())
+    let rec_pkg_name: Vec<str> = Vec.with_capacity<str>(recs.len())
+    for r in recs {
+        let own: PathOwn = file_ownership(r.path, minfo.packages.view_of(), ws_dirs.view_of(), common)
+        rec_pkg.push(intern_id(mut pkg_ids, own.pkg_key))
+        rec_ws.push(intern_id(mut ws_ids, own.ws_key))
+        rec_pkg_name.push(own.pkg_name)
+    }
+    let ns_ids: Map<str, u64> = Map.new<str, u64>()
+    let def_file: Vec<u64> = Vec.with_capacity<u64>(n)
+    let def_pkg: Vec<u64> = Vec.with_capacity<u64>(n)
+    let def_ws: Vec<u64> = Vec.with_capacity<u64>(n)
+    let def_ns: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let p: str = defs[i].path
+        let fid: u64 = path_file.lookup_str(p) ?? 0u64
+        def_file.push(fid)
+        def_pkg.push(rec_pkg[fid])
+        def_ws.push(rec_ws[fid])
+        def_ns.push(intern_id(mut ns_ids, defs[i].ns))
+    }
+    let sites: Vec<Site> = Vec.with_capacity<Site>(refs.len())
+    let edges: Vec<EdgeKey> = Vec.with_capacity<EdgeKey>(refs.len())
+    let unresolved: u64 = 0u64
+    let external: u64 = 0u64
+    let ambiguous: u64 = 0u64
+    let capped: u64 = 0u64
+    let type_refs: u64 = 0u64
+    let def_amb: Vec<u64> = Vec.filled(n, 0u64)
+    let chosen: Vec<u64> = Vec.new()
+    for r in refs {
+        let is_call: bool = r.kind == "call" || r.kind == "dot"
+        if !is_call {
+            if r.kind == "type" {
+                type_refs += 1u64
+            }
+            continue
+        }
+        let own_pkg: str = if r.from < n { rec_pkg_name[def_file[r.from]] } else { "" }
+        match by_final.get_view_str(r.name) {
+            Option.None => {
+                if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                    external += 1u64
+                } else {
+                    unresolved += 1u64
+                }
+                continue
+            }
+            Option.Some(cands) => {
+                let cv: [u64] = cands.view_of()
+                if cv.len() == 1u64 {
+                    let to: u64 = cv[0]
+                    if to == r.from { continue }
+                    let prov: str = site_prov(r, defs.view_of(), to, false)
+                    sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: 1.0f64 })
+                    edges.push(EdgeKey { from: r.from, to })
+                    continue
+                }
+                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), cv, r.from, r.kind == "dot", r.recv, mut chosen)
+            }
+        }
+        if chosen.len() == 0u64 {
+            if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                external += 1u64
+            } else {
+                unresolved += 1u64
+            }
+            continue
+        }
+        let multi: bool = chosen.len() > 1u64
+        if multi { ambiguous += 1u64 }
+        let limit: u64 = if chosen.len() > MAX_FANOUT { MAX_FANOUT } else { chosen.len() }
+        if chosen.len() > MAX_FANOUT { capped += 1u64 }
+        let share: f64 = 1.0f64 / limit.to_f64()
+        for k in 0..limit {
+            let to: u64 = chosen[k]
+            if to == r.from { continue }
+            let prov: str = site_prov(r, defs.view_of(), to, multi)
+            sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: share })
+            edges.push(EdgeKey { from: r.from, to })
+            if multi { def_amb[to] += 1u64 }
+        }
+    }
+    edges.sort()
+    let uw: u64 = 0u64
+    for i in 0..edges.len() {
+        let e: EdgeKey = edges[i]
+        if uw == 0u64 || !edge_same(edges[uw - 1u64], e) {
+            if uw != i { edges[uw] = e }
+            uw += 1u64
+        }
+    }
+    edges.truncate(uw)
+    let out_deg: Vec<u64> = Vec.filled(n, 0u64)
+    let in_deg: Vec<u64> = Vec.filled(n, 0u64)
+    for e in edges {
+        out_deg[e.from] += 1u64
+        in_deg[e.to] += 1u64
+    }
+    let out_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let in_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0..n {
+        out_adj.push(Vec.with_capacity<u64>(out_deg[i]))
+        in_adj.push(Vec.with_capacity<u64>(in_deg[i]))
+    }
+    for e in edges {
+        out_adj[e.from].push(e.to)
+        in_adj[e.to].push(e.from)
+    }
+    let out_w: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(n)
+    for i in 0..n {
+        out_w.push(Vec.filled(out_adj[i].len(), 0.0f64))
+    }
+    for s in sites {
+        let row_len: u64 = out_adj[s.from].len()
+        let k: u64 = 0u64
+        while k < row_len && out_adj[s.from][k] != s.to { k += 1u64 }
+        if k < row_len { out_w[s.from][k] = out_w[s.from][k] + s.weight }
+    }
+    for u in 0..n {
+        let row_len: u64 = out_w[u].len()
+        let sum: f64 = 0.0f64
+        for k in 0..row_len { sum = sum + out_w[u][k] }
+        if sum > 0.0f64 {
+            for k in 0..row_len { out_w[u][k] = out_w[u][k] / sum }
+        } else if row_len > 0u64 {
+            let flat: f64 = 1.0f64 / row_len.to_f64()
+            for k in 0..row_len { out_w[u][k] = flat }
+        }
+    }
+    let mut_idx: Index = Index {
+        files: recs,
+        defs,
+        sites,
+        out_adj,
+        in_adj,
+        unresolved,
+        ambiguous,
+        type_refs,
+        rank: Vec.new<f64>(),
+        capped,
+        external,
+        out_w,
+        def_amb,
+    }
+    mut_idx.rank = pagerank_uniform(mut_idx, n)
+    mut_idx
+}
+
+fn contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for e in v {
+        if e == x { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ranking
+
+const DAMPING: f64 = 0.85f64
+const ITERATIONS: u64 = 32u64
+
+pub fn pagerank_uniform(idx: Index, n: u64) -> Vec<f64> {
+    let tele: Vec<f64> = Vec.filled(n, 1.0f64 / n.to_f64())
+    pagerank_with(idx, tele)
+}
+
+pub fn pagerank_with(idx: Index, tele: Vec<f64>) -> Vec<f64> {
+    let n: u64 = idx.defs.len()
+    let rank: Vec<f64> = Vec.filled(n, 0.0f64)
+    if n == 0u64 { return rank }
+    let mut_rank: Vec<f64> = tele.clone()
+    let next: Vec<f64> = Vec.filled(n, 0.0f64)
+    let weighted: bool = idx.out_w.len() == n
+    for _ in 0..ITERATIONS {
+        for v in 0..n { next[v] = 0.0f64 }
+        for u in 0..n {
+            let deg: u64 = idx.out_adj[u].len()
+            if deg == 0u64 { continue }
+            if weighted && idx.out_w[u].len() == deg {
+                let base: f64 = mut_rank[u] * DAMPING
+                for k in 0..deg {
+                    let v: u64 = idx.out_adj[u][k]
+                    next[v] = next[v] + base * idx.out_w[u][k]
+                }
+            } else {
+                let share: f64 = mut_rank[u] * DAMPING / deg.to_f64()
+                for v in idx.out_adj[u] {
+                    next[v] = next[v] + share
+                }
+            }
+        }
+        for v in 0..n {
+            mut_rank[v] = (1.0f64 - DAMPING) * tele[v] + next[v]
+        }
+    }
+    mut_rank
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+fn is_stopword(w: str) -> bool {
+    match w {
+        "the" | "and" | "for" | "how" | "where" | "what" | "does" | "doesn" | "work"
+        | "code" | "file" | "function" | "functions" | "with" | "from" | "this" | "that"
+        | "into" | "add" | "change" | "when" | "were" | "are" | "is" | "to" | "in" | "on"
+        | "of" | "a" | "an" | "or" | "by" | "as" | "it" | "be" | "can" | "we" | "you"
+        | "they" | "their" | "its" | "use" | "using" | "used" | "new" | "make" | "makes"
+        | "task" | "about" | "find" | "call" | "calls" | "called" | "which" | "who" | "why" => true
+        _ => false
+    }
+}
+
+pub fn query_terms(task: str) -> Vec<str> {
+    let low: str = ascii_lower(task)
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= low.len() {
+        let sep: bool = i == low.len() || !is_word_byte(low.byte(i))
+        if sep {
+            if i > start + 1u64 {
+                let w: str = low[start..i].clone()
+                if !is_stopword(w) && !contains_str(out, w) { out.push(w) }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// ASCII case-insensitive substring test; `low_needle` must already be lowercase.
+priv fn ci_contains(hay: str, low_needle: str) -> bool {
+    let n: u64 = low_needle.len()
+    if n == 0u64 { return true }
+    let h: u64 = hay.len()
+    if n > h { return false }
+    let hb: [u8] = hay
+    let nb: [u8] = low_needle
+    let first: u8 = nb[0]
+    let last: u64 = h - n
+    let i: u64 = 0u64
+    while i <= last {
+        if ascii_lower_byte(hb[i]) == first {
+            let k: u64 = 1u64
+            while k < n && ascii_lower_byte(hb[i + k]) == nb[k] { k += 1u64 }
+            if k == n { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when `ns.leaf` equals `target` without allocating the qualified string.
+priv fn qualified_eq(ns: str, leaf: str, target: str) -> bool {
+    if ns.len() == 0u64 { return leaf == target }
+    let total: u64 = ns.len() + 1u64 + leaf.len()
+    if target.len() != total { return false }
+    let tb: [u8] = target
+    let a: u64 = 0u64
+    while a < ns.len() {
+        if tb[a] != ns.byte(a) { return false }
+        a += 1u64
+    }
+    if tb[ns.len()] != '.' { return false }
+    let off: u64 = ns.len() + 1u64
+    let b: u64 = 0u64
+    while b < leaf.len() {
+        if tb[off + b] != leaf.byte(b) { return false }
+        b += 1u64
+    }
+    true
+}
+
+@inline
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn contains_str(v: Vec<str>, s: str) -> bool {
+    for e in v {
+        if e == s { return true }
+    }
+    false
+}
+
+pub fn lexical_weights(idx: Index, task: str) -> Vec<f64> {
+    let n: u64 = idx.defs.len()
+    let raw: Vec<f64> = Vec.filled(n, 0.0f64)
+    let terms: Vec<str> = query_terms(task)
+    let total: f64 = 0.0f64
+    if terms.len() == 0u64 {
+        return Vec.filled(n, 1.0f64 / n.to_f64())
+    }
+    for i in 0..n {
+        let d: Def = idx.defs[i]
+        let s: f64 = 0.0f64
+        for t in terms {
+            if ci_contains(d.name, t) { s = s + 4.0f64 }
+            if ci_contains(d.doc, t) { s = s + 2.0f64 }
+            if ci_contains(d.sig, t) { s = s + 1.0f64 }
+            if ci_contains(d.path, t) { s = s + 1.0f64 }
+        }
+        raw[i] = s
+        total = total + s
+    }
+    let out: Vec<f64> = Vec.filled(n, 0.0f64)
+    if total <= 0.0f64 {
+        for i in 0..n { out[i] = 1.0f64 / n.to_f64() }
+        return out
+    }
+    for i in 0..n { out[i] = raw[i] / total }
+    out
+}
+
+pub fn rank_for(idx: Index, task: str) -> Vec<f64> {
+    let tele: Vec<f64> = lexical_weights(idx, task)
+    pagerank_with(idx, tele)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+
+pub fn find_defs(idx: Index, name: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.name == name || d.final_name == name || qualified_eq(d.ns, d.name, name) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn caller_rows(idx: Index, targets: Vec<u64>) -> Vec<CallerRow> {
+    let rows: Vec<CallerRow> = Vec.new()
+    if targets.len() == 0u64 { return rows }
+    let pos: Map<u64, u64> = Map.new<u64, u64>()
+    for t in targets {
+        for u in idx.in_adj[t] {
+            if pos.lookup(u) is Option.None {
+                pos.insert(u, rows.len())
+                rows.push(CallerRow { def_id: u, lines: Vec.new<u64>() })
+            }
+        }
+    }
+    if rows.len() > 0u64 {
+        let n: u64 = idx.defs.len()
+        let is_target: Vec<bool> = Vec.filled(n, false)
+        for t in targets { is_target[t] = true }
+        for s in idx.sites {
+            if !is_target[s.to] { continue }
+            if pos.lookup(s.from) is Option.Some(ri) {
+                let lines: Vec<u64> = rows[ri].lines
+                if !contains_u64(lines, s.line) { rows[ri].lines.push(s.line) }
+            }
+        }
+    }
+    rows
+}
+
+pub fn impact_rows(idx: Index, targets: Vec<u64>, max_depth: u64) -> Vec<ImpactRow> {
+    let n: u64 = idx.defs.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = Vec.new()
+    for t in targets {
+        seen[t] = true
+        queue.push(t)
+    }
+    let out: Vec<ImpactRow> = Vec.new()
+    let mut_head: u64 = 0u64
+    let mut_level_end: u64 = queue.len()
+    let mut_d: u64 = 1u64
+    while mut_head < mut_level_end && mut_d <= max_depth {
+        while mut_head < mut_level_end {
+            let u: u64 = queue[mut_head]
+            mut_head += 1u64
+            for p in idx.in_adj[u] {
+                if !seen[p] {
+                    seen[p] = true
+                    queue.push(p)
+                    out.push(ImpactRow { def_id: p, depth: mut_d })
+                }
+            }
+        }
+        mut_level_end = queue.len()
+        mut_d += 1u64
+    }
+    out
+}
+
+/// Reaching tests for old callers: transitive reverse call-graph reachability only (no sibling
+/// expansion). An empty target list routes through `blood_test_plan` as a no-op fast path.
+pub fn reaching_tests(idx: Index, targets: Vec<u64>) -> Vec<u64> {
+    if targets.len() == 0u64 { return blood_test_plan(idx, targets, true) }
+    let seen: Vec<bool> = Vec.filled(idx.defs.len(), false)
+    let stack: Vec<u64> = Vec.new()
+    for t in targets {
+        if !seen[t] { seen[t] = true; stack.push(t) }
+    }
+    while stack.len() > 0u64 {
+        let u: u64 = stack.pop() ?? 0u64
+        for p in idx.in_adj[u] {
+            if !seen[p] { seen[p] = true; stack.push(p) }
+        }
+    }
+    let tests: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if seen[i] && idx.defs[i].kind == "test" { tests.push(i) }
+    }
+    tests
+}
+
+/// Per-def ambiguity count (ambiguous refs that emitted an edge to the def).
+pub fn amb_counts(idx: Index) -> Vec<u64> {
+    if idx.def_amb.len() == idx.defs.len() { return idx.def_amb.clone() }
+    Vec.filled(idx.defs.len(), 0u64)
+}
+
+priv fn bw_is_test_file_path(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.ends_with("_test.blood")
+}
+
+/// Sibling test paths beside a non-test Blood source: `<stem>_tests.blood` and `<stem>_test.blood`.
+priv fn bw_sibling_test_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if bw_is_test_file_path(path) { return out }
+    if !path.ends_with(".blood") { return out }
+    let stem: str = path[0u64..path.len() - 6u64]
+    out.push("${stem}_tests.blood")
+    out.push("${stem}_test.blood")
+    out
+}
+
+/// Human-readable disclosure of the test-planner approximation.
+pub fn blood_test_plan_note(all_reaching: bool) -> str {
+    if all_reaching {
+        "tests (kind 'test') that transitively reach targets over the reverse call graph (any depth), plus every test declared in sibling *_tests.blood/*_test.blood files of non-test target files; props excluded; graph resolution is heuristic."
+    } else {
+        "tests (kind 'test') that directly call a target (1-hop reverse call edge), plus every test declared in sibling *_tests.blood/*_test.blood files of non-test target files; pass all_reaching for transitive reachability; props excluded; graph resolution is heuristic."
+    }
+}
+
+/// Blood-aligned test planner approximation. Returns sorted test def ids (kind == "test").
+/// Rules (documented in `blood_test_plan_note`):
+///   - a target that is itself a test is selected;
+///   - default: tests with a direct call edge to a target (1-hop reverse caller), matching
+///     Blood's FILE_TEST_DEPTH = 1 for file targets;
+///   - all_reaching: every test that transitively reaches any target over reverse call edges;
+///   - for each target in a non-test file (`path` not ending `_tests.blood`/`_test.blood`),
+///     every test defined in the sibling `<stem>_tests.blood` or `<stem>_test.blood` files is
+///     selected regardless of a call edge (Blood's sibling convention).
+/// Call edges are bleedwire's heuristic resolved edges, not compiler K2 edges; props and tests
+/// in non-sibling unrelated files without a call path are excluded.
+pub fn blood_test_plan(idx: Index, targets: Vec<u64>, all_reaching: bool) -> Vec<u64> {
+    let n: u64 = idx.defs.len()
+    let included: Vec<bool> = Vec.filled(n, false)
+    let valid: Vec<u64> = Vec.new()
+    for t in targets {
+        if t < n && !contains_u64(valid, t) { valid.push(t) }
+    }
+    for t in valid {
+        if idx.defs[t].kind == "test" { included[t] = true }
+    }
+    if all_reaching {
+        let seen: Vec<bool> = Vec.filled(n, false)
+        let stack: Vec<u64> = Vec.new()
+        for t in valid {
+            if !seen[t] { seen[t] = true; stack.push(t) }
+        }
+        while stack.len() > 0u64 {
+            let u: u64 = stack.pop() ?? 0u64
+            for p in idx.in_adj[u] {
+                if !seen[p] { seen[p] = true; stack.push(p) }
+            }
+        }
+        for i in 0..n {
+            if seen[i] && idx.defs[i].kind == "test" { included[i] = true }
+        }
+    } else {
+        for t in valid {
+            for p in idx.in_adj[t] {
+                if idx.defs[p].kind == "test" { included[p] = true }
+            }
+        }
+    }
+    let sibs: Vec<str> = Vec.new()
+    for t in valid {
+        let path: str = idx.defs[t].path
+        if !bw_is_test_file_path(path) {
+            for p in bw_sibling_test_paths(path) {
+                if !contains_str(sibs, p) { sibs.push(p.clone()) }
+            }
+        }
+    }
+    if sibs.len() > 0u64 {
+        for i in 0..n {
+            if idx.defs[i].kind == "test" && contains_str(sibs, idx.defs[i].path) {
+                included[i] = true
+            }
+        }
+    }
+    let out: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if included[i] && idx.defs[i].kind == "test" { out.push(i) }
+    }
+    out
+}
+
+pub fn dead_defs(idx: Index) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.kind != "fn" { continue }
+        if d.parent.len() > 0u64 { continue }
+        if d.vis == "pub" { continue }
+        if d.name == "main" || d.final_name == "main" { continue }
+        if idx.in_adj[i].len() == 0u64 { out.push(i) }
+    }
+    out
+}
+
+pub fn def_at(idx: Index, path: str, line: u64) -> Option<u64> {
+    let best: Option<u64> = Option<u64>.None
+    let best_line: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.path == path && d.line <= line && line <= d.end_line && d.line >= best_line && d.kind != "field" && d.kind != "variant" {
+            best = Option<u64>.Some(i)
+            best_line = d.line
+        }
+    }
+    best
+}
+
+priv fn def_at_in(idx: Index, ids: Vec<u64>, line: u64) -> Option<u64> {
+    let best: Option<u64> = Option<u64>.None
+    let best_line: u64 = 0u64
+    for i in ids {
+        let d: Def = idx.defs[i]
+        if d.line <= line && line <= d.end_line && d.line >= best_line && d.kind != "field" && d.kind != "variant" {
+            best = Option<u64>.Some(i)
+            best_line = d.line
+        }
+    }
+    best
+}
+
+priv fn defs_by_path(idx: Index) -> Map<str, Vec<u64>> {
+    let m: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(idx.files.len())
+    for i in 0..idx.defs.len() {
+        map_push(mut m, idx.defs[i].path, i)
+    }
+    m
+}
+
+pub fn grep(idx: Index, needle: str) -> Vec<GrepHit> {
+    let hits: Vec<GrepHit> = Vec.new()
+    let low_needle: str = ascii_lower(needle)
+    let groups: Map<str, Vec<u64>> = defs_by_path(idx)
+    for f in idx.files {
+        let low_text: str = ascii_lower(f.text)
+        if !low_text.contains(low_needle) { continue }
+        let bs: [u8] = f.text
+        let text: str = f.text
+        let group: Vec<u64> = groups.lookup_str(f.path) ?? Vec.new<u64>()
+        let len: u64 = text.len()
+        let mut_start: u64 = 0u64
+        let mut_line: u64 = 1u64
+        loop {
+            let mut_i: u64 = mut_start
+            while mut_i < len && bs[mut_i] != 10u8 { mut_i += 1u64 }
+            let low_line: str = low_text[mut_start..mut_i]
+            if low_line.contains(low_needle) {
+                hits.push(GrepHit {
+                    path: f.path.clone(),
+                    line: mut_line,
+                    text: text[mut_start..mut_i].clone(),
+                    def_id: def_at_in(idx, group, mut_line),
+                })
+            }
+            if mut_i >= len { break }
+            mut_line += 1u64
+            mut_start = mut_i + 1u64
+        }
+    }
+    hits
+}
+
+pub fn expand_text(idx: Index, id: u64) -> str {
+    let d: Def = idx.defs[id]
+    let out: str = ""
+    if d.end_line == 0u64 { return out }
+    let lo_line: u64 = if d.line > 0u64 { d.line } else { 1u64 }
+    let hi_line: u64 = d.end_line
+    if lo_line > hi_line { return out }
+    for f in idx.files {
+        if f.path == d.path {
+            let bs: [u8] = f.text
+            let text: str = f.text
+            let len: u64 = text.len()
+            let mut_start: u64 = 0u64
+            let mut_line: u64 = 1u64
+            while mut_line <= hi_line {
+                let mut_i: u64 = mut_start
+                while mut_i < len && bs[mut_i] != 10u8 { mut_i += 1u64 }
+                if mut_line >= lo_line {
+                    out.push("${mut_line}: ")
+                    out.push(text[mut_start..mut_i])
+                    out.push("\n")
+                }
+                if mut_i >= len { break }
+                mut_line += 1u64
+                mut_start = mut_i + 1u64
+            }
+            break
+        }
+    }
+    out
+}

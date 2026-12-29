@@ -1,0 +1,381 @@
+# bleedwire command reference
+
+Reference for **bleedwire 0.1.0** (Blood `0.0.25`). The short card printed by `bleedwire --help`
+is a summary; this file documents every flag the binary accepts, its defaults, exit behavior,
+and examples. See [MCP.md](MCP.md) for the stdio server and [CONFIG.md](CONFIG.md) for cache,
+environment, and planned knobs.
+
+## Invocation and flag syntax
+
+```text
+bleedwire [PATH] [FLAGS]
+```
+
+- `PATH` defaults to `.`. It is crawled recursively for `.blood` files; a single `.blood`
+  file path also works. If no `.blood` files are found, bleedwire prints
+  `bleedwire: no .blood files under <PATH>` to stderr and exits `1`.
+- The last bare argument that does not start with `-` becomes `PATH`.
+- Crawl rules: only files ending in `.blood`; results sorted by path. Directories whose
+  names start with `.` are skipped, plus `target`, `node_modules`, `dist`, `build`, `out`,
+  `vendor`, and `__pycache__`. `package.blood` / `workspace.blood` files in the crawl are read
+  as manifests (data, not symbols). Source files that cannot be read or decoded as UTF-8 are
+  skipped and disclosed as `unreadable` under `--skipped`.
+- `--exclude=SUBSTR` is repeatable and filters files and directories during the crawl: an
+  entry is excluded when its full path contains `SUBSTR` or its basename equals `SUBSTR`.
+  Because matching is substring-based, `--exclude=src/syntax` also excludes
+  `src/syntax_shim.blood` and `src/syntax_codec_shim.blood`.
+- Value flags accept `--flag=VALUE` or `--flag VALUE`. Toggle flags are bare words only
+  (`--json=true` is parsed as an unknown value flag and exits `2`). Values containing spaces
+  must be quoted (e.g. `--slice='parse_opts args'`).
+- Unknown value flags print `bleedwire: unknown flag --<name>` to stderr and exit `2`.
+  `--batch=` and `--cache=` with empty values print a specific error and exit `2`.
+- Numeric knobs (`--top-k`, `--depth`, `--max-bytes`, `--max-tokens`, and the optional numeric
+  arguments to `--clones` / `--pack-signatures`) parse as unsigned integers; a malformed
+  value silently falls back to that knob's default (or `0`/renderer default where noted).
+- Mode flags are mutually exclusive: the last mode-setting flag wins (a bare toggle followed
+  by a value form of the same family also follows this). `--help`/`--version` return
+  immediately when encountered. Between `--apply` and `--dry-run`, the last one wins.
+- Precedence after indexing: `--skipped` returns its report first; then `--mcp` overrides
+  `--batch` and query modes; `--batch` overrides query modes.
+- `--cache-stats` writes one line to stderr after loading; it never changes stdout.
+
+## Shared knobs
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--json` | off | Emit the JSON mirror instead of XML/text. `--json-output` is an alias. |
+| `--top-k=N` | `200` | Row cap for `map`, `cochange`, `hotspots`; mode-specific defaults below apply while this stays at the `200` sentinel. |
+| `--depth=N` | `64` | Max depth for `--impact`; for `--detail`, the level (default sentinel `64` maps to level `1`; `0` signature, `1` graph+doc, `2` body). |
+| `--max-bytes=N` | `0` → `16000` | Byte budget for `--pack-task` (v2 quota bundle). |
+| `--max-tokens=N` | `0` (off) | Token budget for `map` and `--for`: rows are omitted whole; exits `3` when rows are withheld or the ceiling is exceeded. Other modes ignore it. |
+| `--exclude=SUBSTR` | none | Repeatable path/dir substring or exact-basename exclusion. |
+| `--all-reaching` | off | `--test-gate` only: use transitive reverse-call reachability instead of 1-hop direct callers (sibling tests are included in both modes). |
+| `--docs-dir=DIR` | none | `--recall` only: score `.md`/`.txt`/`.markdown` files under `DIR` instead of the indexed source corpus. |
+| `--cache=DIR` | env-resolved default | Use `DIR` as the parse-cache root (enabled even if `BLEEDWIRE_NO_CACHE` is set). |
+| `--no-cache` | off | Disable cache reads/writes (overrides `--cache` and environment defaults). |
+| `--cache-stats` | off | Print one cache counter line to stderr after loading. |
+| `--help`, `-h` | — | Print usage and exit `0`. |
+| `--version` | — | Print `bleedwire 0.1.0` and exit `0`. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Answer produced (including valid zero-row reports such as `map`, `dead-code`, `doc-drift` with rows, `metrics`, `--test-gate` with no tests, `--pack-task` even when `over_ceiling='1'`). |
+| `1` | No matching definition for target/neighbor/specific verbs; input/load error (no `.blood` files, unreadable batch file); git unavailable / `diff-failed` / `invalid-base` (`--pr-context` with empty or leading-`-` base); bad/missing quality baseline; snapshot write failure; `--arch` rule file read failure; edit refusal (`ambiguous-target`, `has-callers`, `missing-payload`, `edit-plan-failed`, `parse-rejected`, `write-failed`); `--graph-query` not found / error; `--affected`/`--from-trace`/`--recall`/`--slice`/`--lego`/`--detail` with nothing found. |
+| `2` | Unknown flag, bad `--batch`/`--cache` usage, `--quality-delta` reporting metric debt, or `--arch` violations (`gate='1'`). |
+| `3` | `--max-tokens` shaped `map` or `--for` output withheld at least one row (`withheld > 0`) or could not fit its empty envelope (`over_ceiling='1'`). |
+| `4` | `--test-gate` found one or more tests to run. |
+
+Batch mode has its own precedence: `1` if any line errored (unknown verb, missing definition,
+`graph-query`/`slice`/`recall`/`lego` not found, or an `arch` gate hit), else `4` if any
+`test-gate` line found tests, else `0`. In batch, `arch` gate is error exit `1`, not `2`.
+
+## Output formats, JSON mirror, and validity
+
+- **XML** is the default for most modes: single-quoted, XML-escaped attributes (`&`, `<`, `>`,
+  `'`) and deterministic ordering. `map` emits a leading `<!-- ... -->` legend comment followed
+  by one `<r schema='bleedwire.map/v1'>` root, so it parses as one XML document. `--expand` is
+  plain `//` comment/text by default (JSON mode wraps matches). Most answers carry
+  `counts_floor='1'`; a zero count is a call-graph floor ("none found"), not proof of absence.
+- **JSON** (`--json`) is an allow-list mirror as one JSON document per invocation with explicit
+  `schema` fields where present: `bleedwire.map/v1`, `bleedwire.signatures/v1`,
+  `bleedwire.skeleton/v1`, `bleedwire.pack-task/v2`, `bleedwire.deps/v1`,
+  `bleedwire.external-surface/v1`, `bleedwire.doctor/v1`, `bleedwire.skipped/v1`,
+  `bleedwire.graph-query/v1`, `bleedwire.clones/v1`, `bleedwire.slice/v1`,
+  `bleedwire.arch/v1`, `bleedwire.recall/v1`, `bleedwire.doc-drift/v1`,
+  `bleedwire.hotspots/v1`, `bleedwire.cochange/v1`, `bleedwire.owners/v1`,
+  `bleedwire.pr-context/v1`, `bleedwire.quality/v1`, `bleedwire.quality-delta/v1`, and others
+  whose JSON uses direct keys. `--expand` wraps matches as `{"matches":[...]}`. Edit verbs emit
+  one JSON object (one target required); `--edit-check`, `--edit-check-strong`, and
+  `--edit-safety` emit one JSON object per matched definition in sequence (consume line by
+  line, not as an array). Keys mirror XML attribute meanings but abbreviations differ
+  (`p`/`n`/`t`).
+- **Validity caveats:** `json_escape` escapes `"`, `\`, LF, CR, tab, but not other C0 control
+  characters; XML escaping does not strip XML 1.0-illegal control bytes. Normal UTF-8 Blood
+  sources are fine, but pathological source bytes can yield invalid JSON/XML. Edit-result XML
+  embeds the full `new_text` in an attribute (XML parsers normalize newlines there) — use
+  `--json` for exact proposed text.
+- **No raw truncation:** `--max-tokens` on `map` and `--for` drops whole rows and always
+  produces a complete XML/JSON document with budget fields in the header. Other modes do not
+  trim output at all (`--max-tokens` is ignored by them, by `--pack-task`, `--batch`, and
+  `--mcp`). `--pack-task` enforces `--max-bytes` by truncating section rows or emitting a
+  marker-only `over_ceiling='1'` document.
+- **Batch output:** XML mode concatenates blocks (not a single XML document); JSON mode is one
+  `{"results":[...]}` document.
+
+## Map header, rows, and cache
+
+Unshaped `map` (XML/JSON) header: `files`, `symbols`, `edges`, `unresolved`, `external`,
+`ambiguous`, `capped`. Rows may carry `entry='1'` (name matches a manifest `entry`, or
+`namespace.name`) and `amb='K'` (number of ambiguous multi-candidate refs that emitted an edge
+to this definition); JSON uses `entry: true` and `amb`.
+
+With `--max-tokens=N` on `map`, the header instead carries `est_tokens`, `max_tokens`,
+`fit_bytes = floor(N*23/10)`, `shown`, `withheld`, `total`, `over_ceiling`, and
+`counts_floor='1'` alongside `unresolved`/`ambiguous`/`capped` (the shaped renderer does not
+emit the `external` header field or per-row `entry`/`amb` markers). `--for` shaped output adds
+the same budget fields to its header (`task`, `top_k`, …).
+
+Cache is on by default when a root is resolvable: `BLEEDWIRE_CACHE_DIR` (non-empty) → else
+`$XDG_CACHE_HOME/bleedwire` → else `$HOME/.cache/bleedwire`; disabled if none exist or
+`BLEEDWIRE_NO_CACHE` is non-empty and not `"0"`. `--cache=DIR` overrides the default (and
+`BLEEDWIRE_NO_CACHE`); `--no-cache` disables regardless. Per-file parse results are keyed by
+BLAKE3(format version `1`, parser mode `exact-first+m0-fallback`, path, source content) and
+stored as `<root>/v1/parse/<first2hex>/<64hex>.cache`. Manifests are read each run and never parse-cached.
+Hits, misses, stores, and corrupt/unreadable entries (`load_errors`, which are reparsed and
+rewritten) are shown by `--cache-stats`:
+`bleedwire: cache enabled=1 hits=42 misses=0 stores=0 load_errors=0` (stderr). There is no
+cache prune or parallel parse; old entries stay until removed manually. Cached and uncached
+outputs are byte-identical.
+
+```sh
+./target/bleedwire src --exclude=src/syntax --cache=/tmp/bw-cache --cache-stats --top-k=5
+./target/bleedwire src --exclude=src/syntax --no-cache --top-k=5
+BLEEDWIRE_CACHE_DIR=/tmp/bw-cache BLEEDWIRE_NO_CACHE=1 ./target/bleedwire src --cache-stats
+```
+
+## Orient / map
+
+| Flag | Argument | Behavior / defaults |
+| --- | --- | --- |
+| *(default)* | `[PATH]` | Ranked symbol map by weighted PageRank, up to 200 rows (`--top-k=N`); shaped when `--max-tokens>0`. |
+| `--for=TASK` | task words | Lexical seeds (name ×4, doc ×2, signature ×1, path ×1; stopwords removed) as teleport + weighted personalized PageRank. Default 25 rows; shaped when `--max-tokens>0`. |
+| `--exemplar=TASK` | task words | Non-test definitions ranked for the task with signatures, callees, caller counts; default 10 rows (`--top-k=0` also means 10). Exit `1` if no rows. |
+| `--pack-task=TASK` | task words | Quota-governed v2 bundle (`schema='bleedwire.pack-task/v2'`), `--max-bytes=N` default 16000 (`0` = default). Section quotas: signatures 45%, callers 20%, tests 8%, bodies 25%, envelope reserve 2%; excess drops bodies → tests → callers → sigs. If even the header exceeds the budget, emits a marker-only doc with `over_ceiling='1'` (still exit `0`). |
+| `--outline` | — | All printable definitions grouped by file path then line. |
+| `--tree` | — | Per-directory file/definition/edge summary. |
+| `--skeleton` | — | All printable definitions grouped by file, signature-only (`bleedwire.skeleton/v1`). |
+| `--pack-signatures[=N]` | optional top-k | Body-elided ranked signatures (`bleedwire.signatures/v1`); default 50 (`0` = default). |
+| `--detail=NAME` | symbol | Detail view for first match: `--depth=0` signature only; default/`--depth=1` adds doc, callers, callees, reaching tests; `--depth=2` (or higher) adds body text. Exit `1` when not found. |
+| `--explain-rank[=TASK]` | optional task | Why-ranked breakdown for top-k by `rank_for(task)`: terms, `base`, `lex`, `seed`, matched hits/fields/weights, PPR method. Default top-k 10; bare form uses an empty task (global rank explanation). |
+| `--around=NAME` | symbol | Callers with sites, callees, reaching tests, namespace neighbor count for first match. Exit `1` if absent. |
+| `--uses=NAME` | symbol | Call sites plus whole-word textual mentions. Exit `1` if absent. |
+| `--path='SRC->DST'` | two names | Shortest directed call path; accepts `SRC->DST`, `SRC DST`, or `SRC,DST`. Exit `1` when not found/truncated. |
+| `--connect='A,B,C'` | comma names | Connecting subgraph over the undirected call graph; `reason` is `ok`, `need_two_terminals`, `missing`, `disconnected`, or `truncated`; exit `1` unless found. |
+| `--recall=QUERY` | query terms | Lexical recall (no embeddings). Default corpus: indexed `.blood` source lines plus definitions (name/doc/signature). With `--docs-dir=DIR`: scans `.md`/`.txt`/`.markdown` files under `DIR` instead. Terms lowercase, length ≥2, no stopword removal; default 10 rows (`--top-k`); exit `1` when no rows/terms. |
+| `--lego=NAME` | trait/service name | Implementation checklist for a trait (`impl <Trait> for <Type>`) or service (layers naming the service): operations, `done`/`missing`, implementors with members. Default 10 implementors (`--top-k`); heuristic owner+final-name matching; exit `1` when not found/not a trait or service. |
+
+```sh
+bleedwire [PATH] --top-k=25
+bleedwire [PATH] --for='parse options' --max-tokens=400
+bleedwire [PATH] --pack-task='safe delete' --max-bytes=8000
+bleedwire [PATH] --detail=parse_opts --depth=2
+bleedwire [PATH] --explain-rank='cache root' --top-k=5
+bleedwire [PATH] --recall='cache root' --docs-dir=docs
+bleedwire [PATH] --lego=Eq
+```
+
+## Navigate
+
+| Flag | Argument | Behavior |
+| --- | --- | --- |
+| `--defs=NAME` | symbol | Declarations matching `NAME` (name, final segment, or namespace-qualified); exit `1` if none. |
+| `--callers=NAME` | symbol | Direct callers with call-site lines; exit `1` if no definition matches. |
+| `--callees=NAME` | symbol | Resolved callees; exit `1` if no definition matches. |
+| `--impact=NAME` | symbol | Transitive callers, depth-ordered; `--depth=N` (default 64); exit `1` if no definition matches. |
+| `--grep=TEXT` | literal text | Case-insensitive literal search with enclosing definition per hit; exit `0` even with zero hits. |
+| `--expand=NAME` | symbol | Definition source plus callee signatures as `//` text; with `--json`, `{"matches":[...]}`. |
+| `--from-trace=FILE` | file or inline trace | Maps `path:line` stack frames to definitions. If the argument names a readable non-empty file, its contents are used as the trace; otherwise the argument itself is scanned as inline trace text. Exit `1` when no frame resolves. |
+| `--affected=PATH` | path suffix | Definitions in files whose path ends with `PATH` plus their reaching tests (transitive reverse call graph); exit `1` if none. |
+| `--graph-query=EXPR` | query expression | Tiny call-graph query language (below). Exit `0` when found, `1` on no match/error. |
+
+### `--graph-query` forms
+
+Forms (case-insensitive head; whitespace around args stripped; optional extra parentheses around an
+argument are unwrapped): `callers(NAME)` (with sites), `callees(NAME)`, `impact(NAME)` or
+`impact(NAME,DEPTH)`, `path(A,B)` (directed shortest path with `step`/`via_line`), `dead()`,
+`defs(SUBSTRING)` (case-insensitive substring of name/final name/namespace). Errors emit a
+`<graph-query ... found='0' error='...'>` (or JSON) and exit `1`: `unparseable`,
+`unknown-form`, `missing-arg`, `bad-arity`, `bad-arg`, `bad-depth`, `no-definition`, `no-match`,
+`no-path`. `dead()` is `found='1'` even when the list is empty.
+
+```sh
+bleedwire [PATH] --defs=json_escape
+bleedwire [PATH] --callers=parse_opts
+bleedwire [PATH] --uses=xml_escape
+bleedwire [PATH] --impact=load_index --depth=2
+bleedwire [PATH] --from-trace='src/main.blood:947'
+bleedwire [PATH] --graph-query='impact(parse_opts,1)'
+```
+
+## Tests, quality, and analysis
+
+| Flag | Argument | Behavior |
+| --- | --- | --- |
+| `--test-gate=NAME` | symbol | Blood-aligned approximate planner over the heuristic graph: a test target selects itself; default selects `test` definitions with a direct (1-hop) call edge to a target plus every `test` in sibling `<stem>_tests.blood`/`<stem>_test.blood` files of non-test target files; `--all-reaching` selects tests that transitively reach any target and still adds sibling tests. Props are excluded; K2/type-checked edges are not used. Output includes `rules='...'`. Exit `4` when tests found, `0` when definition exists with none, `1` when no definition matches. |
+| `--dead-code` | — | Unreferenced private top-level `fn` definitions (excludes `pub`, `main`, container members, non-fn kinds). |
+| `--metrics` | — | Per-definition line count, approximate complexity, params, fan-in/out, plus kind totals and grand totals. |
+| `--quality-panel` | — | Risky definitions ranked by count of agreeing signals: `high_complexity` (approx cc ≥ 8), `long_body` (≥ 50 lines), `high_fan_out` (≥ 8), `untested` (non-test fn with edges and no reaching test; skips `main` and container members), `dead_candidate` (in `dead-code`), `many_callers` (fan-in ≥ 5). |
+| `--deps` | — | Module/package dependency graph (`bleedwire.deps/v1`). Module key = namespace when non-empty, else source directory. Edges are resolved call edges between modules (`calls` weighted call sites, `unique` def pairs); cycles are Tarjan SCCs of ≥2 modules. Exit `0`. |
+| `--external-surface` | — | Names referenced by call/dot refs with no in-tree definition, with occurrence counts (`bleedwire.external-surface/v1`). Heuristic floor: excludes type refs, implicit calls, and prelude operations; includes unresolved method names like `len`/`push`. Exit `0`. |
+| `--clones[=N]` | optional min lines | Function-body clone groups (`bleedwire.clones/v1`): lexer tokens of `fn` bodies, comments/whitespace stripped, non-keyword identifiers renamed `v1..vN`, numbers `N`, literals `S`; groups of ≥2 sharing a skeleton; default min body lines 4 (`0` = default); `exact='1'` when normalized tokens also match exactly. Exit `0`. |
+| `--slice='FUNC VAR'` | function and variable | Lexical slice of lines mentioning `VAR` inside `FUNC` body (`FUNC:VAR` or `FUNC VAR`); classifies each line `def`/`return`/`control`/`call`/`use`, records nearest control keyword and direct callee; max 120 rows (`truncated`). Exit `1` on unparseable spec or missing function; found function with zero matching lines exits `0`. |
+| `--arch=FILE` | rule file | Layering rules over resolved call edges. Lines: `deny <from-glob> -> <to-glob>` or `allow <from-glob> -> <to-glob>` (`#`/`//` comments; `*` matches any bytes; literal patterns also match children at `/` or `.` boundaries). Only `deny` produces violations; same-file edges skipped; up to 8 samples per rule; malformed lines become warnings. `gate='1'` and exit `2` when any violation; file read failure emits `arch-read-failed`/`read-failed` and exits `1`. |
+| `--doc-drift[=FILTER]` | optional filter | Heuristic scan of `///` doc comments (backticked identifier/path tokens and bare `name(` mentions) against indexed definition names; missing symbols reported as `bleedwire.doc-drift/v1`, with a plausibility filter (ignores prose words lacking `_`/`.`/digit/camelCase and file-extension tokens). `FILTER` restricts rows to path/in-name/token substrings; header reports filtered `drift` and `total_drift`. Exit `0` even with drift. |
+| `--doctor` | — | Ten health checks (`bleedwire.doctor/v1`): `files_indexed`, `symbols_indexed`, `edges`, `unresolved`, `ambiguous`, `capped`, `dead_defs`, `zero_def_files`, `empty_files`, `git_available` (runs git). Statuses `ok`/`info`/`warn`; exit `0` regardless. Does not check toolchain/cache/parser vendor. |
+| `--skipped` | — | Discloses crawl skips grouped by reason (`bleedwire.skipped/v1`): `excluded` (`--exclude`), `hidden` (dot-directories), `build` (`target`/`build`/`dist`/`out`), `vendor` (`node_modules`/`vendor`), `cache` (`__pycache__`), `unreadable` (source read/UTF-8 failure). Handled before `--mcp`/`--batch`; exit `0`. |
+
+```sh
+bleedwire [PATH] --test-gate=parse_opts --all-reaching
+bleedwire [PATH] --deps
+bleedwire [PATH] --external-surface
+bleedwire [PATH] --clones=6
+bleedwire [PATH] --slice='parse_opts args'
+bleedwire [PATH] --arch=layer-rules.txt
+bleedwire [PATH] --doc-drift=src/main
+bleedwire [PATH] --doctor
+bleedwire [PATH] --skipped
+```
+
+## History and change safety (git)
+
+History verbs shell out to `git` via `std.sys.Process.run_status` (argv array, no shell). They
+expect `PATH` to be the repository root (or a directory inside it) and read at most 500 commits
+for churn/hotspots and 300 for co-change. Missing git or failed git commands render
+`error='git-unavailable'` / `error='diff-failed'` answers and exit `1`.
+`--cochange=PATH` and `--owners=PATH` expect repo-relative paths passed after `--`.
+
+| Flag | Argument | Behavior |
+| --- | --- | --- |
+| `--hotspots[=N]` | optional limit | Files ranked by churn/commits with defs/edges/max-cc. Default `20` (or `--top-k=N` when set; `0` = default). |
+| `--cochange=PATH` | repo-relative path | Files that changed in the same commits as `PATH`; limit `--top-k=N` (default `20`). Empty path reports `found='0'` (exit `1`). |
+| `--owners=PATH` | repo-relative path | Top authors of `PATH` by commit count (top 10 shown). Exit `1` on git error/empty path. |
+| `--pr-context=BASE` | git rev/ref | Diff `BASE...HEAD` (fallback `BASE`) against the index: changed files, changed defs, outside callers, reaching tests, risk flags (`churn>=100 \| commits>=10 \| callers>=5`). Empty or leading-`-` `BASE` is refused with `error='invalid-base'` (exit `1`) before invoking git. |
+| `--quality-snapshot=FILE` | output file | Write the deterministic quality snapshot JSON (`schema: bleedwire.quality/v1`, version 1) to `FILE` and print a confirmation. Writes without `--apply`; failure exits `1`. |
+| `--quality-delta=FILE` | baseline snapshot | Compare current index with a snapshot; reports rows whose lines/cc/fan-in/fan-out grew or whose test coverage regressed. New defs are `new_count`, not debt. Exit `2` when any debt row exists, `1` on bad/missing baseline. |
+
+### Edit inspection and edit verbs
+
+Edit inspection (`--edit-check`, `--edit-check-strong`, `--edit-safety`) is read-only. Edit
+verbs (`--replace-symbol-body`, `--insert-before-symbol`, `--insert-after-symbol`,
+`--safe-delete`) plan exactly one target (multiple matches → `error='ambiguous-target'`
+`matches=`, exit `1`), validate the result, and write only with `--apply`.
+
+- **Byte-span planning:** when the target has a valid exact byte span (`span_lo`/`span_hi`),
+  replace/insert/delete splice bytes at the covered source lines, preserving bytes outside the
+  span and the file's CRLF/LF convention. Targets without a usable exact span use the line-range
+  planner. Insert-before/after anchor at the target's first/last line; replace/delete cover
+  `[line..end_line]`.
+- **Validation:** before any write, the planner builds a unified-style diff preview (headers,
+  range, `-`/`+` lines, capped at 80 changed lines with an omission line) and parses the entire
+  resulting file with the exact parser (`parse_source_exact`). If parsing rejects the result,
+  the verb emits `<edit error='parse-rejected' detail='parse-rejected' diff='...'/>` (or JSON
+  `{"error":"parse-rejected","detail":...,"diff":...}`) and exits `1`; nothing is written, even
+  with `--apply`. Validation is syntax-only: no type check, `blood check`, or `blood test`.
+- **Dry-run output:** a valid plan prints the edit result (`path`, `start_line`, `end_line`,
+  `old_lines`, `new_lines`, `new_text`); the diff preview is only included on `parse-rejected`
+  errors. `--apply` then rewrites the whole file via `std.sys.write_text` (not atomic, no
+  backup) and prints the same result.
+- **Payload:** replace/insert verbs require `--edit-payload=FILE` or `-` (stdin). A missing or
+  unreadable `FILE` returns `error='missing-payload'` (exit `1`); an existing empty file is a
+  valid empty payload. `--safe-delete` takes no payload and refuses with
+  `error='has-callers'` (exit `1`) when direct callers exist unless `--force`.
+
+| Flag | Argument | Behavior |
+| --- | --- | --- |
+| `--edit-check=NAME` | symbol | Pre-edit report for every match: params (heuristic count, `params_known`), missing signature flag, callers with sites, test-file flag; JSON includes `arity_checked: 0`. |
+| `--edit-check-strong=NAME` | symbol | Stronger facts per match: full signature, param count, textual `needs`/`fails` clauses (`has_needs`/`has_fails`), `requires`/`ensures` flags, visibility, `test_sibling`, direct-caller breakdown (`test_callers`, `other_file_callers`, per-caller sites), warning flags `pub_changed`, `no_callers`, `callers_outside_package`; package heuristic = directory. |
+| `--edit-safety=NAME` | symbol | Safety summary per match: direct `has_callers`, `is_pub`, `tested_by` (transitive reaching-test count), `dead_candidate`. |
+| `--replace-symbol-body=NAME` | symbol | Replace target's span/lines with payload lines. Requires `--edit-payload`. |
+| `--insert-before-symbol=NAME` | symbol | Insert payload lines before target's first line. Requires `--edit-payload`. |
+| `--insert-after-symbol=NAME` | symbol | Insert payload lines after target's last line. Requires `--edit-payload`. |
+| `--safe-delete=NAME` | symbol | Remove target's full span/lines; direct-caller gate unless `--force`. No payload. |
+| `--edit-payload=FILE\|-` | file path or `-` | Payload text; `-` reads all of stdin. Missing/unreadable file → `missing-payload`. |
+| `--apply` | — | Write the validated plan. Only meaningful with an edit verb. |
+| `--dry-run` | — | Clear `--apply` (last of `--apply`/`--dry-run` wins). |
+| `--force` | — | Skip the direct-caller refusal gate for `--safe-delete`. |
+
+```sh
+bleedwire [PATH] --edit-check=parse_opts
+bleedwire [PATH] --edit-check-strong=parse_opts
+bleedwire [PATH] --edit-safety=parse_opts
+bleedwire [PATH] --replace-symbol-body=parse_opts --edit-payload=new.txt          # dry run
+bleedwire [PATH] --replace-symbol-body=parse_opts --edit-payload=new.txt --apply  # write if valid
+cat snippet.blood | bleedwire [PATH] --insert-after-symbol=main --edit-payload=- --apply
+bleedwire [PATH] --safe-delete=old_helper --force --apply
+```
+
+## Agent, batch, and output controls
+
+| Flag | Argument | Behavior |
+| --- | --- | --- |
+| `--mcp` | — | Build the index once, then serve read-only MCP over stdio (newline-delimited JSON-RPC 2.0, 4 MiB inbound line cap, 38 tools). Overrides batch and query modes (but not `--skipped`). See [MCP.md](MCP.md). |
+| `--batch=FILE` | query file | Run one query per line against one index. Empty value exits `2`. `--json` wraps all answers in `{"results":[...]}`; XML mode concatenates blocks. Exit precedence `1` > `4` > `0`. |
+| `--max-tokens=N` | token budget | Shapes `map` and `--for` only: byte ceiling `floor(N*23/10)`, rows dropped whole, complete XML/JSON header with `shown`/`withheld`/`total`/`over_ceiling`; exit `3` when `withheld>0` or `over_ceiling=1`. Ignored by other modes, `--pack-task`, `--batch`, `--mcp`. |
+| `--max-bytes=N` | byte budget | `--pack-task` v2 budget, default `16000` (`0` = default). |
+| `--json` | — | JSON mirror for single-shot modes (alias `--json-output`). In `--batch`, switches the whole output to one JSON document. Ignored by `--mcp`. |
+| `--exclude=SUBSTR` | substring/name | Repeatable crawl exclusion. |
+
+### Batch file syntax and verbs
+
+- Blank lines and lines starting with `//` or `#` are skipped.
+- Every other line is `<verb> [arg...]`; the argument is the trimmed rest of the line (one
+  matching pair of surrounding double quotes is stripped; no escape processing).
+- Verbs (38): `map`, `defs`, `callers`, `callees`, `impact`, `for`, `grep`, `dead-code`,
+  `test-gate`, `expand`, `outline`, `tree`, `path`, `connect`, `around`, `uses`, `exemplar`,
+  `pack-task`, `metrics`, `quality-panel`, `affected`, `from-trace`, `deps`,
+  `external-surface`, `graph-query`, `clones`, `pack-signatures`, `skeleton`, `slice`, `arch`,
+  `pack-task-budget`, `recall`, `lego`, `doc-drift`, `detail`, `explain-rank`,
+  `edit-check-strong`, `edit-safety`.
+- Fixed batch defaults: `map` top-k 200; `for` top-k 25; `exemplar` top-k 10; `impact` depth
+  64; `clones` min-lines 0→4; `pack-signatures` top-k 0→50; `pack-task` uses the classic
+  renderer (default 12000); `pack-task-budget` uses the v2 quota bundle (default 16000);
+  `recall` top-k 0→10; `lego` top-k 0→10; `explain-rank` top-k 10; `detail` level 1;
+  `edit-check-strong`/`edit-safety` target the first match. `arch` takes inline rule text (no
+  file access); `from-trace` takes inline trace text; `doc-drift` takes an optional filter;
+  `slice`/`graph-query` take their spec/expression.
+- Batch `test-gate` uses legacy transitive reverse-call reachability (`reaching_tests`, no
+  sibling expansion and no `--all-reaching`). `graph-query`, `slice`, `recall`, and `lego` set
+  the error flag (exit `1`) when their found marker is zero. For CLI-aligned Blood-planner
+  test-gate use the single-shot CLI.
+- `arch` violation (`gate='1'` / `"gate":1`) sets batch error exit `1` (CLI uses `2`).
+  Report verbs that exit 0 on empty (`doc-drift`, `deps`, `external-surface`, `clones`,
+  `pack-signatures`, `skeleton`, `explain-rank`, `pack-task-budget`) keep `error=false`.
+- Missing definitions on name verbs emit the zero block / `{"error":"no-definition-matches",...}`;
+  unknown verbs emit `<!-- error='unknown-verb' -->` / `{"error":"unknown-verb",...}` (exit `1`).
+- Batch ignores `--max-tokens`, cache flags (cache still applies to the shared load via CLI
+  flags/env), and query-mode flags; `--json` switches output format.
+
+```sh
+printf 'map\ndefs parse_opts\ntest-gate parse_opts\n' > queries.txt
+bleedwire [PATH] --batch=queries.txt
+bleedwire [PATH] --batch=queries.txt --json
+printf 'deps\nclones 6\npack-signatures 5\ngraph-query callers(parse_opts)\n' > extra.txt
+bleedwire [PATH] --batch=extra.txt --json
+```
+
+### MCP tools (38, read-only)
+
+`bleedwire_map`, `bleedwire_defs`, `bleedwire_callers`, `bleedwire_callees`,
+`bleedwire_impact`, `bleedwire_for`, `bleedwire_grep`, `bleedwire_dead_code`,
+`bleedwire_test_gate`, `bleedwire_expand`, `bleedwire_outline`, `bleedwire_tree`,
+`bleedwire_path`, `bleedwire_connect`, `bleedwire_around`, `bleedwire_uses`,
+`bleedwire_exemplar`, `bleedwire_pack_task`, `bleedwire_metrics`,
+`bleedwire_quality_panel`, `bleedwire_affected`, `bleedwire_from_trace`,
+`bleedwire_deps`, `bleedwire_external_surface`, `bleedwire_graph_query`,
+`bleedwire_clones`, `bleedwire_pack_signatures`, `bleedwire_skeleton`, `bleedwire_slice`,
+`bleedwire_arch`, `bleedwire_pack_task_budget`, `bleedwire_recall`, `bleedwire_lego`,
+`bleedwire_doc_drift`, `bleedwire_detail`, `bleedwire_explain_rank`,
+`bleedwire_edit_check_strong`, `bleedwire_edit_safety`.
+
+MCP exposes read-only query/analysis tools only: no git history, quality snapshot/delta,
+actual edit verbs, batch, `--doctor`, `--skipped`, or cache controls. `bleedwire_pack_task` is
+the classic renderer (default 12000); `bleedwire_pack_task_budget` is the v2 quota bundle
+(default 16000). `bleedwire_graph_query` requires `expr`, `bleedwire_arch` takes inline
+`rules`, `bleedwire_slice` takes `spec`, and `bleedwire_explain_rank` takes `task` and `top_k`
+(the MCP handler defaults `top_k` to `0`, so pass a value such as 10). See [MCP.md](MCP.md).
+
+## Quick flag index
+
+`--help`, `-h`, `--version`, `--json`, `--json-output`, `--top-k`, `--depth`, `--max-bytes`,
+`--max-tokens`, `--all-reaching`, `--exclude`, `--docs-dir`, `--cache`, `--no-cache`,
+`--cache-stats`, `--for`, `--exemplar`, `--pack-task`, `--outline`, `--tree`, `--skeleton`,
+`--pack-signatures`, `--detail`, `--explain-rank`, `--around`, `--uses`, `--path`, `--connect`,
+`--recall`, `--lego`, `--defs`, `--callers`, `--callees`, `--impact`, `--grep`, `--expand`,
+`--from-trace`, `--affected`, `--graph-query`, `--test-gate`, `--dead-code`, `--metrics`,
+`--quality-panel`, `--deps`, `--external-surface`, `--clones`, `--slice`, `--arch`,
+`--doc-drift`, `--doctor`, `--skipped`, `--hotspots`, `--cochange`, `--owners`, `--pr-context`,
+`--quality-snapshot`, `--quality-delta`, `--edit-check`, `--edit-check-strong`,
+`--edit-safety`, `--replace-symbol-body`, `--insert-before-symbol`, `--insert-after-symbol`,
+`--safe-delete`, `--edit-payload`, `--apply`, `--dry-run`, `--force`, `--mcp`, `--batch`.

@@ -1,0 +1,397 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Phase 2 content-hash per-file parse cache.
+///
+/// Key: BLAKE3 (`std.hash.Blake3`, 32-byte digest rendered as 64 lowercase hex digits) over
+/// cache format version + parser mode + source path + source content, each length-prefixed.
+/// Layout: `<root>/v1/parse/<first 2 hex>/<64-hex-key>.cache`.
+/// Root resolution: `$BLEEDWIRE_CACHE_DIR` if non-empty, else `$XDG_CACHE_HOME/bleedwire`,
+/// else `$HOME/.cache/bleedwire`; unavailable -> cache disabled.
+///
+/// File format: UTF-8 text, strict and unambiguous:
+///   magic line (`bleedwire.parse-cache/v1\n`), then `ns` string, `exact` bool, defs list,
+///   refs list. A string is `<byte length>:<exact bytes>`; an integer is `<decimal>;`; a bool
+///   is `0;`/`1;`; a list is `<count>;` followed by its elements. Decode rejects bad magic,
+///   truncation, trailing bytes, malformed numbers, out-of-range bools/counts, and any bad
+///   length prefix, returning `None` so callers reparse and rewrite (self-heal).
+namespace bleedwire
+
+pub const CACHE_FORMAT_VERSION: u64 = 1u64
+pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback"
+pub const CACHE_MAGIC: str = "bleedwire.parse-cache/v1\n"
+
+priv const CACHE_KEY_TAG: str = "bleedwire.parse-cache-key/v1"
+priv const CACHE_VERSION_DIR: str = "v1"
+priv const CACHE_PARSE_DIR: str = "parse"
+priv const CACHE_MAX_ITEMS: u64 = 1_000_000u64
+
+/// Compact per-run cache counters. `hits + misses` covers non-manifest source files when a
+/// cache root is active; `load_errors` counts present-but-unreadable/corrupt entries (each
+/// triggers a reparse + rewrite); `stores` counts successful atomic writes.
+@derive(Copy)
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub stores: u64,
+    pub load_errors: u64,
+}
+
+pub fn cache_stats_empty() -> CacheStats {
+    CacheStats { hits: 0u64, misses: 0u64, stores: 0u64, load_errors: 0u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Root resolution and keys
+
+/// Resolve the cache root from embedded env values (pure, for tests). Empty values are ignored.
+pub fn cache_root_from(direct: Option<str>, xdg_cache_home: Option<str>, home: Option<str>) -> Option<str> {
+    if direct is Option.Some(v) {
+        if v.len() > 0u64 { return Option<str>.Some(v.clone()) }
+    }
+    if xdg_cache_home is Option.Some(v) {
+        if v.len() > 0u64 { return Option<str>.Some(std.path.join(v, "bleedwire")) }
+    }
+    if home is Option.Some(v) {
+        if v.len() > 0u64 {
+            let base: str = std.path.join(v, ".cache")
+            return Option<str>.Some(std.path.join(base, "bleedwire"))
+        }
+    }
+    Option<str>.None
+}
+
+pub fn cache_root() -> Option<str> needs { std.sys.Env } {
+    let direct: Option<str> = std.sys.Env.var_non_empty("BLEEDWIRE_CACHE_DIR")
+    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_CACHE_HOME")
+    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+    cache_root_from(direct, xdg, home)
+}
+
+/// `BLEEDWIRE_NO_CACHE` disables the default cache unless set to `0` or `""`.
+pub fn cache_disabled_by_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLEEDWIRE_NO_CACHE") is Option.Some(v) {
+        return v != "0"
+    }
+    false
+}
+
+pub fn cache_key_valid(key: str) -> bool {
+    if key.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = key.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn blake_update_str(mut h: std.hash.Blake3, s: str) {
+    let bs: [u8] = s
+    std.hash.Blake3.update(mut h, bs)
+}
+
+priv fn cache_key_with(path: str, src: str, version: u64, mode: str) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    blake_update_str(mut h, CACHE_KEY_TAG)
+    blake_update_str(mut h, "|v=")
+    blake_update_str(mut h, "${version}")
+    blake_update_str(mut h, "|mode=")
+    blake_update_str(mut h, "${mode.len()}:")
+    blake_update_str(mut h, mode)
+    blake_update_str(mut h, "|path=")
+    blake_update_str(mut h, "${path.len()}:")
+    blake_update_str(mut h, path)
+    blake_update_str(mut h, "|src=")
+    blake_update_str(mut h, "${src.len()}:")
+    blake_update_str(mut h, src)
+    let digest: [u8; 32] = std.hash.Blake3.finish(h)
+    std.enc.hex_32(digest)
+}
+
+/// Stable per-file cache key: BLAKE3(format version, parser mode, path, source content).
+pub fn cache_key(path: str, src: str) -> str {
+    cache_key_with(path, src, CACHE_FORMAT_VERSION, CACHE_PARSER_MODE)
+}
+
+pub fn cache_entry_path(root: str, key: str) -> str {
+    if !cache_key_valid(key) { return "" }
+    let base: str = std.path.join(root, CACHE_VERSION_DIR)
+    let parse_dir: str = std.path.join(base, CACHE_PARSE_DIR)
+    let shard: str = key[0u64..2u64].clone()
+    let dir: str = std.path.join(parse_dir, shard)
+    let name: str = "${key}.cache"
+    std.path.join(dir, name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serialization
+
+priv struct Cur {
+    s: str,
+    at: u64,
+}
+
+priv fn enc_u64(mut out: str, v: u64) {
+    out.push("${v}")
+    out.push(";")
+}
+
+priv fn enc_bool(mut out: str, b: bool) {
+    if b { out.push("1;") } else { out.push("0;") }
+}
+
+priv fn enc_str(mut out: str, s: str) {
+    out.push("${s.len()}:")
+    out.push(s)
+}
+
+/// Lossless deterministic serialization of a `Parsed` (magic + version header included).
+pub fn encode_parsed(p: Parsed) -> str {
+    let out: str = CACHE_MAGIC.clone()
+    enc_str(mut out, p.ns)
+    enc_bool(mut out, p.exact)
+    enc_u64(mut out, p.defs.len())
+    for d in p.defs {
+        enc_str(mut out, d.name)
+        enc_str(mut out, d.final_name)
+        enc_str(mut out, d.kind)
+        enc_str(mut out, d.ns)
+        enc_str(mut out, d.path)
+        enc_str(mut out, d.parent)
+        enc_u64(mut out, d.line)
+        enc_u64(mut out, d.end_line)
+        enc_str(mut out, d.vis)
+        enc_str(mut out, d.doc)
+        enc_str(mut out, d.sig)
+        enc_bool(mut out, d.is_method)
+        enc_str(mut out, d.owner_type)
+        enc_u64(mut out, d.span_lo)
+        enc_u64(mut out, d.span_hi)
+        enc_u64(mut out, d.attrs.len())
+        for a in d.attrs {
+            enc_str(mut out, a)
+        }
+    }
+    enc_u64(mut out, p.refs.len())
+    for r in p.refs {
+        enc_u64(mut out, r.from)
+        enc_str(mut out, r.name)
+        enc_str(mut out, r.kind)
+        enc_u64(mut out, r.line)
+        enc_str(mut out, r.recv)
+        enc_str(mut out, r.qual)
+        enc_u64(mut out, r.span_lo)
+        enc_u64(mut out, r.span_hi)
+    }
+    out
+}
+
+priv fn dec_u64(mut c: Cur) -> u64 fails { std.Malformed } {
+    let start: u64 = c.at
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    let saw: bool = false
+    while c.at < c.s.len() {
+        let b: u8 = c.s.byte(c.at)
+        if b == ';' {
+            saw = true
+            c.at += 1u64
+            break
+        }
+        if b < '0' || b > '9' { fail std.Malformed { at: c.at } }
+        let d: u64 = (b - '0').to_u64()
+        if val > (u64.MAX - d) / 10u64 { fail std.Malformed { at: c.at } }
+        val = val * 10u64 + d
+        digits += 1u64
+        c.at += 1u64
+    }
+    if !saw || digits == 0u64 { fail std.Malformed { at: start } }
+    val
+}
+
+priv fn dec_bool(mut c: Cur) -> bool fails { std.Malformed } {
+    let at: u64 = c.at
+    let v: u64 = dec_u64(mut c)?
+    if v == 0u64 { return false }
+    if v == 1u64 { return true }
+    fail std.Malformed { at: at }
+}
+
+priv fn dec_str(mut c: Cur) -> str fails { std.Malformed } {
+    let start: u64 = c.at
+    let n: u64 = 0u64
+    let digits: u64 = 0u64
+    let saw: bool = false
+    while c.at < c.s.len() {
+        let b: u8 = c.s.byte(c.at)
+        if b == ':' {
+            saw = true
+            c.at += 1u64
+            break
+        }
+        if b < '0' || b > '9' { fail std.Malformed { at: c.at } }
+        let d: u64 = (b - '0').to_u64()
+        if n > (u64.MAX - d) / 10u64 { fail std.Malformed { at: c.at } }
+        n = n * 10u64 + d
+        digits += 1u64
+        c.at += 1u64
+    }
+    if !saw || digits == 0u64 { fail std.Malformed { at: start } }
+    if n > c.s.len() - c.at { fail std.Malformed { at: start } }
+    let out: str = c.s[c.at..c.at + n].clone()
+    c.at += n
+    out
+}
+
+priv fn dec_count(mut c: Cur) -> u64 fails { std.Malformed } {
+    let at: u64 = c.at
+    let n: u64 = dec_u64(mut c)?
+    if n > CACHE_MAX_ITEMS || n > c.s.len() - c.at { fail std.Malformed { at: at } }
+    n
+}
+
+priv fn decode_body(mut c: Cur) -> Parsed fails { std.Malformed } {
+    let ns: str = dec_str(mut c)?
+    let exact: bool = dec_bool(mut c)?
+    let nd: u64 = dec_count(mut c)?
+    let defs: Vec<Def> = Vec.with_capacity<Def>(nd)
+    for _ in 0..nd {
+        let name: str = dec_str(mut c)?
+        let final_name: str = dec_str(mut c)?
+        let kind: str = dec_str(mut c)?
+        let dns: str = dec_str(mut c)?
+        let path: str = dec_str(mut c)?
+        let parent: str = dec_str(mut c)?
+        let line: u64 = dec_u64(mut c)?
+        let end_line: u64 = dec_u64(mut c)?
+        let vis: str = dec_str(mut c)?
+        let doc: str = dec_str(mut c)?
+        let sig: str = dec_str(mut c)?
+        let is_method: bool = dec_bool(mut c)?
+        let owner_type: str = dec_str(mut c)?
+        let span_lo: u64 = dec_u64(mut c)?
+        let span_hi: u64 = dec_u64(mut c)?
+        let na: u64 = dec_count(mut c)?
+        let attrs: Vec<str> = Vec.with_capacity<str>(na)
+        for _ in 0..na {
+            attrs.push(dec_str(mut c)?)
+        }
+        defs.push(Def {
+            name,
+            final_name,
+            kind,
+            ns: dns,
+            path,
+            parent,
+            line,
+            end_line,
+            vis,
+            doc,
+            sig,
+            is_method,
+            owner_type,
+            span_lo,
+            span_hi,
+            attrs,
+        })
+    }
+    let nr: u64 = dec_count(mut c)?
+    let refs: Vec<Ref> = Vec.with_capacity<Ref>(nr)
+    for _ in 0..nr {
+        let from: u64 = dec_u64(mut c)?
+        let name: str = dec_str(mut c)?
+        let kind: str = dec_str(mut c)?
+        let line: u64 = dec_u64(mut c)?
+        let recv: str = dec_str(mut c)?
+        let qual: str = dec_str(mut c)?
+        let span_lo: u64 = dec_u64(mut c)?
+        let span_hi: u64 = dec_u64(mut c)?
+        refs.push(Ref { from, name, kind, line, recv, qual, span_lo, span_hi })
+    }
+    if c.at != c.s.len() { fail std.Malformed { at: c.at } }
+    Parsed { defs, refs, ns, exact }
+}
+
+/// Strict decoder: any bad magic, truncation, trailing byte, malformed token, bad length,
+/// or out-of-range bool/count returns `None`.
+pub fn decode_parsed(data: str) -> Option<Parsed> {
+    let mlen: u64 = CACHE_MAGIC.len()
+    if data.len() < mlen { return Option<Parsed>.None }
+    if data[0u64..mlen] != CACHE_MAGIC { return Option<Parsed>.None }
+    let c: Cur = Cur { s: data.clone(), at: mlen }
+    try {
+        Option<Parsed>.Some(decode_body(mut c)?)
+    } catch {
+        std.Malformed { .. } => Option<Parsed>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host I/O and parse integration
+
+/// Read and strictly decode one entry; absent, unreadable, or malformed all answer `None`.
+pub fn cache_load(root: str, key: str) -> Option<Parsed> needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return Option<Parsed>.None }
+    let path: str = cache_entry_path(root, key)
+    let data: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option<Parsed>.None
+    }
+    decode_parsed(data)
+}
+
+priv fn cache_entry_present(root: str, key: str) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = cache_entry_path(root, key)
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Best-effort atomic store (temp sibling + rename via `Fs.write_atomic`); never creates a
+/// partial entry at the final path and returns false on any filesystem failure.
+pub fn cache_store(root: str, key: str, p: Parsed) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = cache_entry_path(root, key)
+    let base: str = std.path.join(root, CACHE_VERSION_DIR)
+    let parse_dir: str = std.path.join(base, CACHE_PARSE_DIR)
+    let shard: str = key[0u64..2u64].clone()
+    let dir: str = std.path.join(parse_dir, shard)
+    let data: str = encode_parsed(p)
+    let bytes: [u8] = data
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Parse one file through the cache when `cache_dir` is `Some(root)` and non-empty:
+/// hit -> decoded `Parsed`; miss/corrupt -> `parse_source` plus best-effort store. `None` or
+/// empty disables the cache and leaves stats untouched.
+pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: CacheStats) -> (Parsed, CacheStats) needs { std.sys.Fs } {
+    let st: CacheStats = stats
+    if cache_dir is Option.Some(root) {
+        if root.len() > 0u64 {
+            let key: str = cache_key(path, src)
+            let hit: Option<Parsed> = cache_load(root, key)
+            if hit is Option.Some(found) {
+                st.hits += 1u64
+                return (found, st)
+            }
+            if cache_entry_present(root, key) { st.load_errors += 1u64 }
+            st.misses += 1u64
+            let parsed: Parsed = parse_source(path, src)
+            if cache_store(root, key, parsed) { st.stores += 1u64 }
+            return (parsed, st)
+        }
+    }
+    (parse_source(path, src), st)
+}

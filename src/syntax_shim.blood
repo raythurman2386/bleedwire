@@ -1,0 +1,44 @@
+namespace blood;
+
+@derive(Eq, Copy)
+pub enum Code { Syntax, OldSyntax, UnboundName, UnclosedDelimiter, UnterminatedString }
+
+@derive(Eq, Copy)
+pub enum Site { Expr { id: u32 }, Text { lo: u32, hi: u32 }, Whole }
+
+pub enum DiagArg { Word { text: str } }
+
+pub struct Diag { pub code: Code, pub site: Site, pub args: Vec<DiagArg> }
+
+pub struct Rejected { pub diags: Vec<Diag> }
+
+@derive(Copy)
+pub enum Binder { View, Mut, Move }
+
+@derive(Copy)
+pub enum DeclOwnership { Affine, Copy, Linear }
+
+@derive(Copy)
+pub enum DeferKind { Always, OnFail }
+
+pub trait Ordinal {
+    fn of(value: u64) -> Self from {}
+    fn index(id: Self) -> u64
+}
+
+fn ordinal_word(value: u64) -> u32 { value.to_u32() }
+
+pub fn builtin_copy_member(member: str) -> bool { member == "copy" || member == "clone" }
+pub fn builtin_self_member(member: str) -> bool { builtin_copy_member(member) || member == "to_owned" }
+
+pub fn primitive_type(name: str) -> Option<std.meta.TyNode> {
+    if type_scalar(name) is .Some(kind) {
+        .Some(std.meta.TyNode.Scalar { kind })
+    } else {
+        match name {
+            "str" => .Some(std.meta.TyNode.Str)
+            "bool" => .Some(std.meta.TyNode.Bool)
+            _ => .None
+        }
+    }
+}

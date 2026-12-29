@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for lexical recall over indexed Blood sources and caller-supplied docs.
+namespace bleedwire
+
+priv fn rct_json_ok(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn rct_corpus() -> Index {
+    let a_text: str = "/// Parser for widget records.\npub fn parse_widget(input: str) -> u64 {\n    let count = input.len();\n    count\n}\npub fn unrelated() -> u64 { 7u64 }\n"
+    let b_text: str = "/// Widget renderer.\nstruct Widget { pub name: str }\n/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64 { a + b }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "src/a.blood", text: a_text })
+    files.push(SourceFile { path: "src/b.blood", text: b_text })
+    build(files)
+}
+
+test "recall ranks def units and source lines with deterministic ties and disclosure" {
+    let idx: Index = rct_corpus()
+    let x: str = recall_xml(idx, "Widget parse", 10u64)
+    assert x.contains("<recall query='Widget parse' k='10'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("corpus='indexed-blood-lines+defs'")
+    assert x.contains("mode='lexical'")
+    assert x.contains("embedding='0'")
+    assert x.contains("found='1'")
+    assert x.contains("terms='widget,parse'")
+    assert x.contains("kind='def'")
+    assert x.contains("kind='doc-line'")
+    assert x.contains("name='parse_widget'")
+    assert x.contains("snippet='Parser for widget records.'")
+    assert x.contains("path='src/a.blood'")
+    assert x.contains("counts_floor='1'")
+    // Determinism.
+    assert recall_xml(idx, "Widget parse", 10u64) == x
+    let j: str = recall_json(idx, "Widget parse", 10u64)
+    assert rct_json_ok(j)
+    assert j.contains("\"mode\":\"lexical\"")
+    assert j.contains("\"embedding\":false")
+    assert j.contains("\"counts_floor\":1")
+    assert j.contains("\"name\":\"parse_widget\"")
+    assert recall_json(idx, "Widget parse", 10u64) == j
+}
+
+test "recall tokenizes lowercase dedupes terms and ignores length-one terms" {
+    let idx: Index = rct_corpus()
+    let x: str = recall_xml(idx, "WIDGET widget x a parse_widget", 5u64)
+    assert x.contains("terms='widget,parse_widget'")
+    assert x.contains("found='1'")
+    let none: str = recall_xml(idx, "a x", 10u64)
+    assert none.contains("found='0'")
+    assert none.contains("count='0'")
+    assert none.contains("total='0'")
+    assert none.contains("terms=''")
+    let miss: str = recall_xml(idx, "zzzznotpresent", 10u64)
+    assert miss.contains("found='0'") && miss.contains("count='0'")
+    assert miss.contains("total='0'")
+    let mj: str = recall_json(idx, "zzzznotpresent", 10u64)
+    assert rct_json_ok(mj)
+    assert mj.contains("\"found\":0")
+}
+
+test "recall default k is ten and caps rows with capped disclosure" {
+    let src: str = "/// widget widget\npub fn widget_one() -> u64 { 1u64 }\n/// widget\npub fn widget_two() -> u64 { 2u64 }\n/// widget\npub fn widget_three() -> u64 { 3u64 }\n"
+    let idx: Index = build([SourceFile { path: "w.blood", text: src }])
+    let all: str = recall_xml(idx, "widget", 100u64)
+    assert all.contains("total='") && all.contains("capped='0'")
+    let top: str = recall_xml(idx, "widget", 1u64)
+    assert top.contains("k='1'")
+    assert top.contains("count='1'")
+    assert top.contains("capped='1'")
+    assert top.contains("found='1'")
+    let json_top: str = recall_json(idx, "widget", 1u64)
+    assert rct_json_ok(json_top)
+    assert json_top.contains("\"count\":1")
+    assert json_top.contains("\"capped\":1")
+    // k = 0 falls back to the default of 10.
+    let def: str = recall_xml(idx, "widget", 0u64)
+    assert def.contains("k='10'")
+}
+
+test "recall snippets are capped at 160 bytes and UTF-8 boundary safe" {
+    let mut_text: str = "/// widget "
+    for _ in 0..200u64 { mut_text.push("é") }
+    mut_text.push("\nTAILMARK\npub fn sized() -> u64 { 1u64 }\n")
+    let idx: Index = build([SourceFile { path: "u.blood", text: mut_text }])
+    let x: str = recall_xml(idx, "widget", 10u64)
+    assert x.contains("found='1'")
+    assert !x.contains("TAILMARK")
+    let j: str = recall_json(idx, "widget", 10u64)
+    assert rct_json_ok(j)
+    assert !j.contains("TAILMARK")
+}
+
+test "recall_docs scores supplied markdown lines deterministically and handles empty input" {
+    let docs: Vec<RecallDoc> = Vec.new()
+    docs.push(RecallDoc { path: "README.md", text: "# Bleedwire\nWidget parser guide.\nOther notes about callers.\nWidget parser examples here.\n" })
+    docs.push(RecallDoc { path: "docs/RECALL.md", text: "Recall uses widget parser lexical matching.\n" })
+    let x: str = recall_docs_xml("widget parser", docs, 10u64)
+    assert x.contains("<recall query='widget parser' k='10' docs='2'")
+    assert x.contains("corpus='docs'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("kind='doc-line'")
+    assert x.contains("path='README.md'")
+    assert x.contains("path='docs/RECALL.md'")
+    assert x.contains("found='1'")
+    assert x.contains("terms='widget,parser'")
+    assert recall_docs_xml("widget parser", docs, 10u64) == x
+    let j: str = recall_docs_json("widget parser", docs, 10u64)
+    assert rct_json_ok(j)
+    assert j.contains("\"corpus\":\"docs\"")
+    assert j.contains("\"path\":\"docs/RECALL.md\"")
+    assert recall_docs_json("widget parser", docs, 10u64) == j
+    let capped: str = recall_docs_xml("widget parser", docs, 1u64)
+    assert capped.contains("count='1'") && capped.contains("capped='1'")
+    let empty: str = recall_docs_xml("", docs, 0u64)
+    assert empty.contains("k='10'") && empty.contains("found='0'")
+    assert empty.contains("count='0'") && empty.contains("total='0'")
+    let none: Vec<RecallDoc> = Vec.new()
+    let n: str = recall_docs_xml("widget", none, 0u64)
+    assert n.contains("docs='0'") && n.contains("found='0'")
+    let nj: str = recall_docs_json("widget", none, 0u64)
+    assert rct_json_ok(nj) && nj.contains("\"found\":0")
+}

@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+namespace bleedwire
+
+test "lexer skips nested-brace strings and comments, keeps docs" {
+    let src: str = "/// Doc\nfn a() { let s = \"}{ (\" // } \n b() }\n"
+    let toks: Vec<Tok> = lex(src)
+    assert toks.len() == 14u64
+    assert toks[0].kind == TOK_DOC && toks[0].text == "Doc"
+    assert toks[1].kind == TOK_IDENT && toks[1].text == "fn"
+    assert toks[1].line == 2u64
+    assert toks[9].kind == TOK_STRING
+    assert toks[10].kind == TOK_IDENT && toks[10].text == "b"
+}
+
+test "parser extracts defs, fields, variants, impls and refs" {
+    let src: str = "namespace demo\n/// Adds.\npub fn add(x: u64) -> u64 { x + helper(x) }\nstruct Row { pub n: u64, label: str }\nenum Mode { Fast, Slow { n: u64 } }\ntrait Show2 { fn show(x: Self) -> str }\nimpl Show2 for Row { fn show(x: Self) -> str { \"row\" } }\nfn Row.bump(r: Row) -> u64 { r.helper() }\ntest \"add works\" { assert add(1u64) == 2u64 }\n"
+    let p: Parsed = parse_source("t.blood", src)
+    let names: Vec<str> = Vec.new()
+    for d in p.defs { names.push(d.name.clone()) }
+    assert names.contains("add")
+    assert names.contains("Row")
+    assert names.contains("Row.n")
+    assert names.contains("Row.label")
+    assert names.contains("Mode")
+    assert names.contains("Mode.Fast")
+    assert names.contains("Mode.Slow")
+    assert names.contains("Show2")
+    assert names.contains("impl Show2 for Row")
+    let shows: u64 = 0u64
+    for n in names { if n == "show" { shows += 1u64 } }
+    assert shows == 2u64
+    assert names.contains("Row.bump")
+    assert names.contains("add works")
+    let add_id: u64 = 0u64
+    for i in 0..p.defs.len() { if p.defs[i].name == "add" && p.defs[i].kind == "fn" { add_id = i } }
+    let mut_saw_helper: bool = false
+    for r in p.refs {
+        if r.from == add_id && r.name == "helper" && r.kind == "call" { mut_saw_helper = true }
+    }
+    assert mut_saw_helper
+}
+
+test "index resolves callers, impact, tests and grep" {
+    let f1: SourceFile = SourceFile { path: "a.blood", text: "pub fn target() -> u64 { 1u64 }\npub fn caller() -> u64 { target() }\npriv fn orphan() -> u64 { 2u64 }\n" }
+    let f2: SourceFile = SourceFile { path: "a_tests.blood", text: "test \"t\" { caller() }\n" }
+    let srcs: Vec<SourceFile> = [f1, f2]
+    let idx: Index = build(srcs)
+    let tids: Vec<u64> = find_defs(idx, "target")
+    assert tids.len() == 1u64
+    let rows: Vec<CallerRow> = caller_rows(idx, tids.clone())
+    assert rows.len() == 1u64 && idx.defs[rows[0].def_id].name == "caller"
+    let imp: Vec<ImpactRow> = impact_rows(idx, tids.clone(), 64u64)
+    assert imp.len() == 2u64
+    let ts: Vec<u64> = reaching_tests(idx, tids)
+    assert ts.len() == 1u64 && idx.defs[ts[0]].name == "t"
+    let dead: Vec<u64> = dead_defs(idx)
+    let mut_saw_orphan: bool = false
+    for id in dead { if idx.defs[id].name == "orphan" { mut_saw_orphan = true } }
+    assert mut_saw_orphan
+    let hits: Vec<GrepHit> = grep(idx, "target")
+    assert hits.len() >= 2u64
+    assert hits[0].def_id is Option.Some(_)
+}
+
+test "personalized pagerank lifts the lexical match" {
+    let f: SourceFile = SourceFile { path: "a.blood", text: "pub fn widget_parser() -> u64 { helper() }\npub fn helper() -> u64 { 1u64 }\npub fn unrelated() -> u64 { helper() }\n" }
+    let idx: Index = build([f])
+    let scores: Vec<f64> = rank_for(idx, "fix the widget parser")
+    let w: Vec<u64> = find_defs(idx, "widget_parser")
+    let u: Vec<u64> = find_defs(idx, "unrelated")
+    assert scores[w[0]] > scores[u[0]]
+}
+
+test "parser records method owner types and receiver hints" {
+    let src: str = "struct Line { pub n: u64 }\nstruct Rect { pub w: u64 }\nstruct Holder { item: Rect }\ntrait Draw { fn draw(x: Self) -> u64 }\nimpl Draw for Rect { fn draw(x: Self) -> u64 { x.total() } }\nfn Line.total(l: Line) -> u64 { 1u64 }\nfn pkg.Line.other(l: Line) -> u64 { l.total() }\nfn Holder.go(h: Holder) -> u64 { item.total() }\n"
+    let p: Parsed = parse_source("p.blood", src)
+    let saw_line_owner: bool = false
+    let saw_nested_owner: bool = false
+    let saw_trait_owner: bool = false
+    let saw_impl_owner: bool = false
+    let holder_go: u64 = 0u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "Line.total" { assert d.owner_type == "Line"; saw_line_owner = true }
+        if d.name == "pkg.Line.other" { assert d.owner_type == "pkg.Line"; saw_nested_owner = true }
+        if d.name == "draw" && d.parent == "Draw" { assert d.owner_type == "Draw"; saw_trait_owner = true }
+        if d.name == "draw" && d.parent == "impl Draw for Rect" { assert d.owner_type == "Rect"; saw_impl_owner = true }
+        if d.name == "Holder.go" { holder_go = i }
+    }
+    assert saw_line_owner && saw_nested_owner && saw_trait_owner && saw_impl_owner
+    let saw_line_recv: bool = false
+    let saw_rect_recv: bool = false
+    let saw_field_recv: bool = false
+    for r in p.refs {
+        if r.name == "total" && r.kind == "dot" && r.recv == "Line" { saw_line_recv = true }
+        if r.name == "total" && r.kind == "dot" && r.recv == "Rect" { saw_rect_recv = true }
+        if r.from == holder_go && r.name == "total" && r.kind == "dot" && r.recv == "Rect" { saw_field_recv = true }
+    }
+    assert saw_line_recv && saw_rect_recv && saw_field_recv
+}
+
+test "receiver resolution picks the matching owner method" {
+    let src: str = "struct Line { pub n: u64 }\nstruct Rect { pub w: u64 }\nfn Line.total(l: Line) -> u64 { 1u64 }\nfn Rect.total(r: Rect) -> u64 { 2u64 }\nfn Line.go(l: Line) -> u64 { l.total() }\nfn Rect.go(r: Rect) -> u64 { r.total() }\n"
+    let idx: Index = build([SourceFile { path: "r.blood", text: src }])
+    let line_total: u64 = 0u64
+    let rect_total: u64 = 0u64
+    let line_go: u64 = 0u64
+    let rect_go: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.name == "Line.total" { line_total = i }
+        if d.name == "Rect.total" { rect_total = i }
+        if d.name == "Line.go" { line_go = i }
+        if d.name == "Rect.go" { rect_go = i }
+    }
+    assert idx.out_adj[line_go].contains(line_total)
+    assert !idx.out_adj[line_go].contains(rect_total)
+    assert idx.out_adj[rect_go].contains(rect_total)
+    assert !idx.out_adj[rect_go].contains(line_total)
+    assert idx.out_adj[line_go].len() == 1u64
+    assert idx.out_adj[rect_go].len() == 1u64
+}
+
+test "unknown receiver falls back to candidate tiers without losing edges" {
+    let src: str = "struct A { pub n: u64 }\nstruct B { pub n: u64 }\nfn A.hit(a: A) -> u64 { 1u64 }\nfn B.hit(b: B) -> u64 { 2u64 }\nfn caller1(u: Mystery) -> u64 { u.hit() }\nfn caller2(u) -> u64 { u.hit() }\n"
+    let idx: Index = build([SourceFile { path: "u.blood", text: src }])
+    let a_hit: u64 = 0u64
+    let b_hit: u64 = 0u64
+    let c1: u64 = 0u64
+    let c2: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.name == "A.hit" { a_hit = i }
+        if d.name == "B.hit" { b_hit = i }
+        if d.name == "caller1" { c1 = i }
+        if d.name == "caller2" { c2 = i }
+    }
+    assert idx.out_adj[c1].contains(a_hit) && idx.out_adj[c1].contains(b_hit)
+    assert idx.out_adj[c2].contains(a_hit) && idx.out_adj[c2].contains(b_hit)
+    assert idx.ambiguous >= 2u64
+}
+
+test "ambiguous fan-out is capped deterministically" {
+    let src: str = ""
+    for _ in 0..24u64 {
+        src.push("fn shared() -> u64 { 1u64 }\n")
+    }
+    src.push("fn caller() -> u64 { shared() }\n")
+    let idx: Index = build([SourceFile { path: "cap.blood", text: src.clone() }])
+    let caller: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].name == "caller" { caller = i }
+    }
+    assert idx.capped == 1u64
+    assert idx.ambiguous == 1u64
+    assert idx.out_adj[caller].len() == MAX_FANOUT
+    assert idx.sites.len() == MAX_FANOUT
+    let idx2: Index = build([SourceFile { path: "cap.blood", text: src }])
+    assert idx2.capped == idx.capped
+    assert idx2.ambiguous == idx.ambiguous
+    assert idx2.sites.len() == idx.sites.len()
+    for i in 0..idx.sites.len() {
+        assert idx.sites[i].from == idx2.sites[i].from
+        assert idx.sites[i].to == idx2.sites[i].to
+        assert idx.sites[i].line == idx2.sites[i].line
+        assert idx.sites[i].kind == idx2.sites[i].kind
+        assert idx.out_adj[caller][i] == idx2.out_adj[caller][i]
+    }
+}
+
+test "edges are deduped and sites deterministic" {
+    let src: str = "fn target() -> u64 { 1u64 }\nfn caller() -> u64 { target() + target() }\n"
+    let idx: Index = build([SourceFile { path: "d.blood", text: src.clone() }])
+    let tid: u64 = 0u64
+    let cid: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].name == "target" { tid = i }
+        if idx.defs[i].name == "caller" { cid = i }
+    }
+    assert idx.out_adj[cid].len() == 1u64
+    assert idx.out_adj[cid][0] == tid
+    assert idx.in_adj[tid].len() == 1u64
+    assert idx.in_adj[tid][0] == cid
+    assert idx.sites.len() == 2u64
+    let idx2: Index = build([SourceFile { path: "d.blood", text: src }])
+    assert idx2.sites.len() == idx.sites.len()
+    for i in 0..idx.sites.len() {
+        assert idx.sites[i].from == idx2.sites[i].from
+        assert idx.sites[i].to == idx2.sites[i].to
+        assert idx.sites[i].line == idx2.sites[i].line
+        assert idx.sites[i].kind == idx2.sites[i].kind
+    }
+    assert idx.out_adj[cid][0] == idx2.out_adj[cid][0]
+}

@@ -1,0 +1,857 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Heuristic Blood-only structural parser. Reads the token stream from `lex` and extracts:
+/// definitions (items, members, fields, enum variants, tests) with line/signature/doc info,
+/// and references (calls, dot calls, type mentions) anchored to their enclosing definition.
+///
+/// M0 is a self-contained scanner, not the compiler's type checker: it is exact on Blood's
+/// brace structure and item shapes, and deliberately heuristic on name resolution (the same
+/// contract as ripwire's name-based baseline, with ambiguity disclosed by the index).
+namespace bleedwire
+
+pub struct Def {
+    pub name: str
+    pub final_name: str
+    pub kind: str
+    pub ns: str
+    pub path: str
+    pub parent: str
+    pub line: u64
+    pub end_line: u64
+    pub vis: str
+    pub doc: str
+    pub sig: str
+    pub is_method: bool
+    /// Owning type for methods: dotted prefix for `fn Type.m`, impl for-type for members,
+    /// or the trait/service/layer container name for its members. Empty when unknown.
+    pub owner_type: str = ""
+    /// Byte span of the declaration in its source file (exact parser only; 0 on M0 fallback).
+    pub span_lo: u64 = 0u64
+    pub span_hi: u64 = 0u64
+    /// Written attribute paths, e.g. "derive", "inline" (exact parser only).
+    pub attrs: Vec<str> = []
+}
+
+pub struct Ref {
+    pub from: u64
+    pub name: str
+    pub kind: str
+    pub line: u64
+    /// Inferred receiver type (final segment) for dot calls; empty when unknown.
+    pub recv: str = ""
+    /// Dotted call path in callee position (best effort on M0), e.g. "std.sys.Fs.read_text".
+    /// Empty for type refs and when no callee path was recovered.
+    pub qual: str = ""
+    /// Byte span of the reference in its source file (exact parser only; 0 on M0 fallback).
+    pub span_lo: u64 = 0u64
+    pub span_hi: u64 = 0u64
+}
+
+pub struct Parsed {
+    pub defs: Vec<Def>
+    pub refs: Vec<Ref>
+    pub ns: str
+    /// True when the exact compiler parser produced this result; false on M0 scanner fallback.
+    pub exact: bool = false
+}
+
+priv struct PState {
+    ns: str,
+    path: str,
+    doc: str,
+    vis: str,
+    defs: Vec<Def>,
+    refs: Vec<Ref>,
+    field_types: Map<str, str>,
+}
+
+@derive(Copy)
+priv struct HeadScan {
+    open: Option<u64>,
+    close: u64,
+    header_end: u64,
+    next: u64,
+}
+
+@inline
+priv fn tok_punct(t: Tok, ch: str) -> bool {
+    t.kind == TOK_PUNCT && t.text == ch
+}
+
+@inline
+priv fn starts_upper(s: str) -> bool {
+    s.len() > 0u64 && s.byte(0u64) >= 'A' && s.byte(0u64) <= 'Z'
+}
+
+pub fn final_segment(name: str) -> str {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == '.' { last = i + 1u64 }
+        i += 1u64
+    }
+    name[last..name.len()].clone()
+}
+
+pub fn contains_dot(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '.' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Path before the final dot (`pkg.Line.total` -> `pkg.Line`), or empty when undotted.
+priv fn prefix_before_last_dot(name: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == '.' { last = i; found = true }
+        i += 1u64
+    }
+    if !found { return "" }
+    name[0u64..last].clone()
+}
+
+priv fn is_item_start(w: str) -> bool {
+    match w {
+        "fn" | "struct" | "enum" | "trait" | "service" | "layer" | "impl" | "const"
+        | "test" | "prop" | "namespace" | "pub" | "priv" | "extern" | "type" | "bundle" => true
+        _ => false
+    }
+}
+
+priv fn is_keyword(w: str) -> bool {
+    match w {
+        "namespace" | "priv" | "fn" | "struct" | "enum" | "const" | "test" | "requires"
+        | "ensures" | "view" | "mut" | "move" | "let" | "if" | "else" | "match" | "loop"
+        | "for" | "recur" | "continue" | "while" | "return" | "break" | "region" | "self"
+        | "Self" | "true" | "false" | "assert" | "fail" | "try" | "provide" | "scope"
+        | "fork" | "all" | "race" | "quote" | "race_ok" | "with_timeout" | "dyn" | "buf"
+        | "simd" | "is" | "as" | "in" | "where" | "from" | "needs" | "fails" | "catch"
+        | "extern" | "service" | "layer" | "bundle" | "default" | "trait" | "impl"
+        | "type" | "linear" | "defer" | "copy" | "errdefer" | "shareable" | "pub" | "prop" => true
+        _ => false
+    }
+}
+
+priv fn skip_group(toks: [Tok], idx: u64, hi: u64, open: str, close: str) -> u64 {
+    let depth: u64 = 0u64
+    let k: u64 = idx
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == open {
+                depth += 1u64
+            } else if t.text == close {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return k + 1u64 }
+            }
+        }
+        k += 1u64
+    }
+    hi
+}
+
+/// Index after an attribute's path and optional argument list. `idx` is the token after `@`.
+priv fn skip_attr(toks: [Tok], idx: u64, hi: u64) -> u64 {
+    let k: u64 = idx
+    if k < hi && toks[k].kind == TOK_IDENT { k += 1u64 }
+    while k + 1u64 < hi && tok_punct(toks[k], ".") && toks[k + 1u64].kind == TOK_IDENT {
+        k += 2u64
+    }
+    if k < hi && tok_punct(toks[k], "(") {
+        return skip_group(toks, k, hi, "(", ")")
+    }
+    k
+}
+
+priv fn parse_dotted(toks: [Tok], idx: u64, hi: u64) -> (str, u64) {
+    if idx >= hi || toks[idx].kind != TOK_IDENT { return ("", idx) }
+    let out: str = toks[idx].text.clone()
+    let mut_i: u64 = idx + 1u64
+    while mut_i + 1u64 < hi && tok_punct(toks[mut_i], ".") && toks[mut_i + 1u64].kind == TOK_IDENT {
+        out.push(".")
+        out.push(toks[mut_i + 1u64].text)
+        mut_i += 2u64
+    }
+    (out, mut_i)
+}
+
+/// Parse a simple type's dotted path starting at `idx` (skipping `?`, `&`, `view`, `dyn`,
+/// indirection and one level of `[...]`/`(...)`); stops before generic arguments.
+priv fn parse_type_path(toks: [Tok], idx: u64, hi: u64) -> (str, u64) {
+    let mut_i: u64 = idx
+    while mut_i < hi {
+        let t: Tok = toks[mut_i]
+        if t.kind == TOK_PUNCT && (t.text == "&" || t.text == "?") {
+            mut_i += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT
+            && (t.text == "view" || t.text == "linear" || t.text == "dyn" || t.text == "mut" || t.text == "move") {
+            mut_i += 1u64
+            continue
+        }
+        break
+    }
+    if mut_i >= hi { return ("", mut_i) }
+    let t: Tok = toks[mut_i]
+    if t.kind == TOK_PUNCT && (t.text == "[" || t.text == "(") {
+        let (inner, next) = parse_type_path(toks, mut_i + 1u64, hi)
+        if inner.len() > 0u64 { return (inner, next) }
+        return ("", mut_i)
+    }
+    if t.kind != TOK_IDENT { return ("", mut_i) }
+    let out: str = t.text.clone()
+    let mut_j: u64 = mut_i + 1u64
+    while mut_j + 1u64 < hi && tok_punct(toks[mut_j], ".") && toks[mut_j + 1u64].kind == TOK_IDENT {
+        out.push(".")
+        out.push(toks[mut_j + 1u64].text)
+        mut_j += 2u64
+    }
+    (out, mut_j)
+}
+
+/// Normalize a type at `idx` to the receiver-type name (final segment); `Self` maps to the
+/// enclosing owner type's final segment when known.
+priv fn type_hint_name(toks: [Tok], idx: u64, hi: u64, owner_type: str) -> (str, u64) {
+    let (path, next) = parse_type_path(toks, idx, hi)
+    let name: str = if path.len() == 0u64 { "" }
+        else if path == "Self" {
+            if owner_type.len() > 0u64 { final_segment(owner_type) } else { "Self".clone() }
+        } else { final_segment(path) }
+    (name, next)
+}
+
+/// Collect `name: Type` parameter hints from a function header into `env`.
+priv fn collect_param_hints(toks: [Tok], lo: u64, hi: u64, owner_type: str, mut env: Map<str, str>) {
+    let found: bool = false
+    let open_at: u64 = hi
+    let mut_scan: u64 = lo
+    while mut_scan < hi {
+        let t: Tok = toks[mut_scan]
+        if t.kind == TOK_PUNCT && t.text == "<" {
+            let mut_depth: u64 = 1u64
+            mut_scan += 1u64
+            while mut_scan < hi && mut_depth > 0u64 {
+                let g: Tok = toks[mut_scan]
+                if g.kind == TOK_PUNCT && g.text == "<" { mut_depth += 1u64 }
+                else if g.kind == TOK_PUNCT && g.text == ">" { mut_depth -= 1u64 }
+                mut_scan += 1u64
+            }
+            continue
+        }
+        if t.kind == TOK_PUNCT && t.text == "(" { found = true; open_at = mut_scan; break }
+        mut_scan += 1u64
+    }
+    if !found { return }
+    let end: u64 = skip_group(toks, open_at, hi, "(", ")")
+    let close: u64 = if end > 0u64 && end <= hi { end - 1u64 } else { hi }
+    let angle: u64 = 0u64
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let mut_p: u64 = open_at + 1u64
+    while mut_p < close {
+        let t: Tok = toks[mut_p]
+        if t.kind == TOK_PUNCT {
+            if t.text == "<" { angle += 1u64 }
+            else if t.text == ">" { if angle > 0u64 { angle -= 1u64 } }
+            else if t.text == "(" { paren += 1u64 }
+            else if t.text == ")" { if paren > 0u64 { paren -= 1u64 } }
+            else if t.text == "[" { bracket += 1u64 }
+            else if t.text == "]" { if bracket > 0u64 { bracket -= 1u64 } }
+            mut_p += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT && angle == 0u64 && paren == 0u64 && bracket == 0u64
+            && mut_p + 1u64 < close && tok_punct(toks[mut_p + 1u64], ":") {
+            let (hint, _next) = type_hint_name(toks, mut_p + 2u64, close, owner_type)
+            if hint.len() > 0u64 && t.text != "_" {
+                env.insert(t.text.clone(), hint)
+            }
+            mut_p += 2u64
+            continue
+        }
+        mut_p += 1u64
+    }
+}
+
+/// Collect `let name: Type = ...` annotations from a body into `env`.
+priv fn collect_body_hints(toks: [Tok], lo: u64, hi: u64, owner_type: str, mut env: Map<str, str>) {
+    let k: u64 = lo
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && t.text == "let" && k + 3u64 < hi
+            && toks[k + 1u64].kind == TOK_IDENT && tok_punct(toks[k + 2u64], ":") {
+            let (hint, _next) = type_hint_name(toks, k + 3u64, hi, owner_type)
+            if hint.len() > 0u64 && toks[k + 1u64].text != "_" {
+                env.insert(toks[k + 1u64].text.clone(), hint)
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Owning type of an `impl` header: the type after `for` (`impl Trait for pkg.Line<T>` -> `pkg.Line`),
+/// or the inherent type after a leading generic parameter list.
+priv fn impl_owner_type(toks: [Tok], lo: u64, hi: u64) -> str {
+    let angle: u64 = 0u64
+    let mut_k: u64 = lo
+    while mut_k < hi {
+        let t: Tok = toks[mut_k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "<" { angle += 1u64 }
+            else if t.text == ">" { if angle > 0u64 { angle -= 1u64 } }
+        } else if t.kind == TOK_IDENT && angle == 0u64 && t.text == "for" {
+            let (path, _next) = parse_type_path(toks, mut_k + 1u64, hi)
+            if path.len() > 0u64 { return path }
+        }
+        mut_k += 1u64
+    }
+    let mut_i: u64 = lo
+    if mut_i < hi && tok_punct(toks[mut_i], "<") {
+        let mut_depth: u64 = 1u64
+        mut_i += 1u64
+        while mut_i < hi && mut_depth > 0u64 {
+            let g: Tok = toks[mut_i]
+            if g.kind == TOK_PUNCT && g.text == "<" { mut_depth += 1u64 }
+            else if g.kind == TOK_PUNCT && g.text == ">" { mut_depth -= 1u64 }
+            mut_i += 1u64
+        }
+    }
+    let (path, _next) = parse_type_path(toks, mut_i, hi)
+    path
+}
+
+/// Find the token index of the matching closer for the opener at `open_idx`.
+priv fn find_close(toks: [Tok], open_idx: u64, hi: u64, open: str, close: str) -> u64 {
+    let end: u64 = skip_group(toks, open_idx, hi, open, close)
+    if end == 0u64 { 0u64 } else if end > hi { hi } else { end - 1u64 }
+}
+
+/// Scan a header from `start` to its body `{` at paren/bracket depth 0, skipping clause braces
+/// after `needs` / `fails` / `ensures` / `from`. A new-line item keyword ends a bodyless header
+/// (trait/service signatures).
+priv fn scan_to_body(toks: [Tok], start: u64, hi: u64) -> HeadScan {
+    let i: u64 = start
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let clause: bool = false
+    while i < hi {
+        let t: Tok = toks[i]
+        if t.kind == TOK_DOC {
+            i += 1u64
+            continue
+        }
+        if t.kind == TOK_PUNCT {
+            let p: str = t.text.clone()
+            if p == "(" { paren += 1u64; i += 1u64; continue }
+            if p == ")" { if paren > 0u64 { paren -= 1u64 }; clause = false; i += 1u64; continue }
+            if p == "[" { bracket += 1u64; i += 1u64; continue }
+            if p == "]" { if bracket > 0u64 { bracket -= 1u64 }; clause = false; i += 1u64; continue }
+            if p == "{" {
+                if paren > 0u64 || bracket > 0u64 || clause {
+                    i = skip_group(toks, i, hi, "{", "}")
+                    clause = false
+                    continue
+                }
+                let close: u64 = find_close(toks, i, hi, "{", "}")
+                return HeadScan { open: Option<u64>.Some(i), close, header_end: i, next: close + 1u64 }
+            }
+            if p == "}" {
+                return HeadScan { open: Option<u64>.None, close: i, header_end: i, next: i }
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT {
+            if paren == 0u64 && bracket == 0u64 {
+                let new_line: bool = i == start || t.line > toks[i - 1u64].line
+                if new_line && is_item_start(t.text) {
+                    return HeadScan { open: Option<u64>.None, close: i, header_end: i, next: i }
+                }
+                if t.text == "needs" || t.text == "fails" || t.text == "ensures" || t.text == "from" {
+                    clause = true
+                    i += 1u64
+                    continue
+                }
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        clause = false
+        i += 1u64
+    }
+    HeadScan { open: Option<u64>.None, close: hi, header_end: hi, next: hi }
+}
+
+priv fn collect_upper_refs(toks: [Tok], lo: u64, hi: u64, from: u64, mut st: PState) {
+    let k: u64 = lo
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && starts_upper(t.text) && !is_keyword(t.text) {
+            st.refs.push(Ref { from, name: t.text.clone(), kind: "type", line: t.line, recv: "" })
+        }
+        k += 1u64
+    }
+}
+
+/// Receiver type for the identifier `name` from the body's lexical hints, enclosing owner type,
+/// or a same-file struct field type.
+priv fn recv_for(toks: [Tok], k: u64, lo: u64, owner_type: str, env: Map<str, str>, st: PState) -> str {
+    if k < lo + 2u64 || !tok_punct(toks[k - 1u64], ".") { return "" }
+    let rt: Tok = toks[k - 2u64]
+    if rt.kind != TOK_IDENT { return "" }
+    if env.lookup_str(rt.text) is Option.Some(v) { return v }
+    if rt.text == "Self" || rt.text == "self" {
+        if owner_type.len() > 0u64 { return final_segment(owner_type) }
+        return ""
+    }
+    if st.field_types.len() > 0u64 {
+        if owner_type.len() > 0u64 {
+            let key: str = "${owner_type}.${rt.text}"
+            if st.field_types.lookup_str(key) is Option.Some(v) { return v }
+            let short: str = final_segment(owner_type)
+            let key2: str = "${short}.${rt.text}"
+            if st.field_types.lookup_str(key2) is Option.Some(v) { return v }
+        }
+        if st.field_types.lookup_str(rt.text) is Option.Some(v) { return v }
+    }
+    if starts_upper(rt.text) && !is_keyword(rt.text) { return rt.text.clone() }
+    ""
+}
+
+/// Best-effort dotted path ending at the identifier token `k` (`a.b.c` -> "a.b.c").
+priv fn dotted_qual_at(toks: [Tok], k: u64, lo: u64) -> str {
+    let start: u64 = k
+    while start >= lo + 2u64 && tok_punct(toks[start - 1u64], ".") && toks[start - 2u64].kind == TOK_IDENT {
+        start -= 2u64
+    }
+    let out: str = toks[start].text.clone()
+    let j: u64 = start + 1u64
+    while j < k {
+        if tok_punct(toks[j], ".") && j + 1u64 <= k && toks[j + 1u64].kind == TOK_IDENT {
+            out.push(".")
+            out.push(toks[j + 1u64].text)
+            j += 2u64
+        } else {
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn extract_body_refs(toks: [Tok], lo: u64, hi: u64, from: u64, owner_type: str, env: Map<str, str>, mut st: PState) {
+    let k: u64 = lo
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && !is_keyword(t.text) {
+            let next_is_call: bool = k + 1u64 < hi && tok_punct(toks[k + 1u64], "(")
+            if next_is_call {
+                let prev_dot: bool = k > lo && tok_punct(toks[k - 1u64], ".")
+                let kind: str = if prev_dot { "dot" } else { "call" }
+                let recv: str = if prev_dot { recv_for(toks, k, lo, owner_type, env, st) } else { "" }
+                let qual: str = dotted_qual_at(toks, k, lo)
+                st.refs.push(Ref { from, name: t.text.clone(), kind, line: t.line, recv, qual })
+            } else if k + 1u64 < hi && tok_punct(toks[k + 1u64], "{") && starts_upper(t.text) {
+                st.refs.push(Ref { from, name: t.text.clone(), kind: "type", line: t.line, recv: "" })
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn take_doc(mut st: PState) -> str {
+    let d: str = st.doc.clone()
+    st.doc = ""
+    d
+}
+
+priv fn clear_mods(mut st: PState) {
+    st.doc = ""
+    st.vis = ""
+}
+
+priv fn push_def(mut st: PState, name: str, kind: str, parent: str, line: u64, end_line: u64, sig: str, is_method: bool, owner_type: str) -> u64 {
+    let id: u64 = st.defs.len()
+    let doc: str = take_doc(mut st)
+    let vis: str = st.vis.clone()
+    st.vis = ""
+    st.defs.push(Def {
+        name: name.clone(),
+        final_name: final_segment(name),
+        kind: kind.clone(),
+        ns: st.ns.clone(),
+        path: st.path.clone(),
+        parent: parent.clone(),
+        line,
+        end_line,
+        vis,
+        doc,
+        sig: sig.clone(),
+        is_method,
+        owner_type: owner_type.clone(),
+    })
+    id
+}
+
+/// M0 structural scanner: fallback when the exact compiler parser refuses a source.
+pub fn parse_source_scan(path: str, src: str) -> Parsed {
+    let toks: Vec<Tok> = lex(src)
+    let st: PState = PState {
+        ns: "",
+        path: path.clone(),
+        doc: "",
+        vis: "",
+        defs: Vec.new<Def>(),
+        refs: Vec.new<Ref>(),
+        field_types: Map.new<str, str>(),
+    }
+    parse_items(toks.view_of(), src, 0u64, toks.len(), "", "", mut st)
+    Parsed { defs: st.defs, refs: st.refs, ns: st.ns }
+}
+
+priv fn parse_items(toks: [Tok], src: str, lo: u64, hi: u64, owner: str, owner_type: str, mut st: PState) {
+    let i: u64 = lo
+    while i < hi {
+        let t: Tok = toks[i]
+        if t.kind == TOK_DOC {
+            if st.doc.len() > 0u64 { st.doc.push("\n") }
+            st.doc.push(t.text)
+            i += 1u64
+            continue
+        }
+        if t.kind == TOK_PUNCT {
+            if t.text == "@" {
+                i = skip_attr(toks, i + 1u64, hi)
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if t.kind != TOK_IDENT {
+            i += 1u64
+            continue
+        }
+        let w: str = t.text.clone()
+        if w == "namespace" {
+            let (ns_name, j) = parse_dotted(toks, i + 1u64, hi)
+            if ns_name.len() > 0u64 { st.ns = ns_name }
+            st.doc = ""
+            st.vis = ""
+            i = j
+            if i < hi && tok_punct(toks[i], ";") { i += 1u64 }
+            continue
+        }
+        if w == "pub" { st.vis = "pub"; i += 1u64; continue }
+        if w == "priv" { st.vis = "priv"; i += 1u64; continue }
+        if w == "linear" { i += 1u64; continue }
+        if w == "extern" { i += 1u64; continue }
+        if w == "fn" {
+            i = parse_fn(toks, src, i, hi, owner, owner_type, mut st)
+            continue
+        }
+        if w == "struct" {
+            i = parse_struct(toks, src, i, hi, owner, mut st)
+            continue
+        }
+        if w == "enum" {
+            i = parse_enum(toks, src, i, hi, owner, mut st)
+            continue
+        }
+        if w == "trait" || w == "service" || w == "layer" || w == "impl" {
+            i = parse_container(toks, src, i, hi, owner, mut st)
+            continue
+        }
+        if w == "test" || w == "prop" {
+            i = parse_test(toks, src, i, hi, owner, owner_type, mut st)
+            continue
+        }
+        if w == "const" || w == "type" || w == "bundle" {
+            i = parse_simple(toks, src, i, hi, owner, w, mut st)
+            continue
+        }
+        clear_mods(mut st)
+        i += 1u64
+    }
+}
+
+priv fn parse_fn(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, owner_type: str, mut st: PState) -> u64 {
+    let (name, j) = parse_dotted(toks, idx + 1u64, hi)
+    if name.len() == 0u64 { return idx + 1u64 }
+    let hs: HeadScan = scan_to_body(toks, j, hi)
+    let head_lo: u64 = toks[idx].lo
+    let head_hi: u64 = if hs.header_end < hi { toks[hs.header_end].lo } else { token_end(toks, hi) }
+    let sig: str = src[head_lo..head_hi].trim().clone()
+    let line: u64 = toks[idx].line
+    let end_line: u64 = if hs.open is .Some(_) { toks[hs.close].line }
+        else if hs.header_end > idx { toks[hs.header_end - 1u64].line }
+        else { line }
+    let is_method: bool = owner.len() > 0u64 || contains_dot(name)
+    let own: str = if contains_dot(name) { prefix_before_last_dot(name) } else { owner_type.clone() }
+    let def_id: u64 = push_def(mut st, name, "fn", owner.clone(), line, end_line, sig, is_method, own.clone())
+    collect_upper_refs(toks, j, hs.header_end, def_id, mut st)
+    if hs.open is .Some(open_idx) {
+        let env: Map<str, str> = Map.new()
+        if own.len() > 0u64 {
+            let short: str = final_segment(own)
+            env.insert("self", short.clone())
+            env.insert("Self", short)
+        }
+        collect_param_hints(toks, j, hs.header_end, own, mut env)
+        collect_body_hints(toks, open_idx + 1u64, hs.close, own, mut env)
+        extract_body_refs(toks, open_idx + 1u64, hs.close, def_id, own, env, mut st)
+    }
+    hs.next
+}
+
+priv fn token_end(toks: [Tok], hi: u64) -> u64 {
+    if hi == 0u64 { 0u64 } else { toks[hi - 1u64].hi }
+}
+
+priv fn parse_struct(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, mut st: PState) -> u64 {
+    let (name, j) = parse_dotted(toks, idx + 1u64, hi)
+    if name.len() == 0u64 { return idx + 1u64 }
+    let line: u64 = toks[idx].line
+    // Find `{` or `(` of a struct body; skip generics and where clauses.
+    let k: u64 = j
+    let open_idx: u64 = find_struct_open(toks, j, hi)
+    let mut_end: u64 = line
+    if open_idx < hi && tok_punct(toks[open_idx], "(") {
+        mut_end = toks[find_close(toks, open_idx, hi, "(", ")")].line
+    } else if open_idx < hi && tok_punct(toks[open_idx], "{") {
+        mut_end = toks[find_close(toks, open_idx, hi, "{", "}")].line
+    }
+    let head_hi: u64 = if open_idx < hi { toks[open_idx].lo } else { token_end(toks, hi) }
+    let sig: str = src[toks[idx].lo..head_hi].trim().clone()
+    let sid: u64 = push_def(mut st, name.clone(), "struct", owner.clone(), line, mut_end, sig, false, "")
+    collect_upper_refs(toks, j, if open_idx < hi { open_idx } else { hi }, sid, mut st)
+    if open_idx < hi && tok_punct(toks[open_idx], "{") {
+        let close: u64 = find_close(toks, open_idx, hi, "{", "}")
+        parse_fields(toks, open_idx + 1u64, close, name, mut st)
+        return close + 1u64
+    }
+    if open_idx < hi && tok_punct(toks[open_idx], "(") {
+        let close: u64 = find_close(toks, open_idx, hi, "(", ")")
+        return close + 1u64
+    }
+    k
+}
+
+priv fn find_struct_open(toks: [Tok], start: u64, hi: u64) -> u64 {
+    let i: u64 = start
+    let paren: u64 = 0u64
+    while i < hi {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            if t.text == "(" { paren += 1u64; i += 1u64; continue }
+            if t.text == ")" { if paren > 0u64 { paren -= 1u64 }; i += 1u64; continue }
+            if t.text == "{" { return i }
+        }
+        if t.kind == TOK_IDENT && paren == 0u64 {
+            let new_line: bool = t.line > toks[i - 1u64].line
+            if new_line && is_item_start(t.text) { return hi }
+        }
+        i += 1u64
+    }
+    hi
+}
+
+priv fn parse_fields(toks: [Tok], lo: u64, hi: u64, owner: str, mut st: PState) {
+    let k: u64 = lo
+    while k < hi {
+        let t: Tok = toks[k]
+        if t.kind == TOK_DOC { k += 1u64; continue }
+        if t.kind == TOK_PUNCT {
+            if t.text == "@" { k = skip_attr(toks, k + 1u64, hi); continue }
+            if t.text == "{" { k = skip_group(toks, k, hi, "{", "}"); continue }
+            k += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT {
+            if t.text == "pub" || t.text == "priv" { k += 1u64; continue }
+            if k + 1u64 < hi && tok_punct(toks[k + 1u64], ":") {
+                let full: str = "${owner}.${t.text}"
+                let line: u64 = t.line
+                let sig: str = t.text.clone()
+                let (ftype, _next) = type_hint_name(toks, k + 2u64, hi, owner)
+                if ftype.len() > 0u64 {
+                    st.field_types.insert(full.clone(), ftype.clone())
+                    st.field_types.insert(t.text.clone(), ftype)
+                }
+                let _id = push_def(mut st, full, "field", owner, line, line, sig, false, "")
+                k += 2u64
+                continue
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn parse_enum(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, mut st: PState) -> u64 {
+    let (name, j) = parse_dotted(toks, idx + 1u64, hi)
+    if name.len() == 0u64 { return idx + 1u64 }
+    let line: u64 = toks[idx].line
+    let open_idx: u64 = find_body_open_after(toks, j, hi)
+    let mut_end: u64 = if open_idx < hi { toks[find_close(toks, open_idx, hi, "{", "}")].line } else { line }
+    let head_hi: u64 = if open_idx < hi { toks[open_idx].lo } else { token_end(toks, hi) }
+    let sig: str = src[toks[idx].lo..head_hi].trim().clone()
+    let eid: u64 = push_def(mut st, name.clone(), "enum", owner.clone(), line, mut_end, sig, false, "")
+    collect_upper_refs(toks, j, if open_idx < hi { open_idx } else { hi }, eid, mut st)
+    if open_idx >= hi { return j }
+    let close: u64 = find_close(toks, open_idx, hi, "{", "}")
+    let expect: bool = true
+    let k: u64 = open_idx + 1u64
+    while k < close {
+        let t: Tok = toks[k]
+        if t.kind == TOK_DOC { k += 1u64; continue }
+        if t.kind == TOK_PUNCT {
+            if t.text == "@" { k = skip_attr(toks, k + 1u64, close); continue }
+            if t.text == "," { expect = true; k += 1u64; continue }
+            if t.text == "{" { k = skip_group(toks, k, close, "{", "}"); expect = false; continue }
+            if t.text == "(" { k = skip_group(toks, k, close, "(", ")"); expect = false; continue }
+            k += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT && expect {
+            if t.text == "pub" || t.text == "priv" { k += 1u64; continue }
+            let full: str = "${name}.${t.text}"
+            let vline: u64 = t.line
+            let sig: str = t.text.clone()
+            let _vid = push_def(mut st, full, "variant", name, vline, vline, sig, false, "")
+            expect = false
+            k += 1u64
+            continue
+        }
+        k += 1u64
+    }
+    close + 1u64
+}
+
+priv fn find_body_open_after(toks: [Tok], start: u64, hi: u64) -> u64 {
+    let i: u64 = start
+    while i < hi {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            if t.text == "(" { i = skip_group(toks, i, hi, "(", ")"); continue }
+            if t.text == "{" { return i }
+        }
+        if t.kind == TOK_IDENT && i > start && t.line > toks[i - 1u64].line && is_item_start(t.text) {
+            return hi
+        }
+        i += 1u64
+    }
+    hi
+}
+
+priv fn parse_container(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, mut st: PState) -> u64 {
+    let kw: str = toks[idx].text.clone()
+    let line: u64 = toks[idx].line
+    if kw == "impl" {
+        let open_idx: u64 = find_body_open_after(toks, idx + 1u64, hi)
+        let head_hi: u64 = if open_idx < hi { toks[open_idx].lo } else { token_end(toks, hi) }
+        let header_end_tok: u64 = if open_idx < hi { open_idx } else { hi }
+        let for_type: str = impl_owner_type(toks, idx + 1u64, header_end_tok)
+        let header: str = src[toks[idx].hi..head_hi].trim().clone()
+        let disp: str = "impl ${header}"
+        let mut_end: u64 = if open_idx < hi { toks[find_close(toks, open_idx, hi, "{", "}")].line } else { line }
+        let sig: str = src[toks[idx].lo..head_hi].trim().clone()
+        let iid: u64 = push_def(mut st, disp.clone(), "impl", owner.clone(), line, mut_end, sig, false, for_type.clone())
+        collect_upper_refs(toks, idx + 1u64, header_end_tok, iid, mut st)
+        if open_idx >= hi { return idx + 1u64 }
+        let close: u64 = find_close(toks, open_idx, hi, "{", "}")
+        parse_items(toks, src, open_idx + 1u64, close, disp, for_type, mut st)
+        return close + 1u64
+    }
+    let (name, j) = parse_dotted(toks, idx + 1u64, hi)
+    if name.len() == 0u64 { return idx + 1u64 }
+    if kw == "layer" && j < hi && tok_punct(toks[j], "=") {
+        // `layer Name = { A, B }` bundle alias: no member scope.
+        let open_idx: u64 = find_body_open_after(toks, j + 1u64, hi)
+        let disp: str = name.clone()
+        let mut_end: u64 = if open_idx < hi { toks[find_close(toks, open_idx, hi, "{", "}")].line } else { line }
+        let sig: str = name.clone()
+        let _id = push_def(mut st, disp, "bundle", owner.clone(), line, mut_end, sig, false, "")
+        if open_idx >= hi { return j }
+        return find_close(toks, open_idx, hi, "{", "}") + 1u64
+    }
+    let hs: HeadScan = scan_to_body(toks, j, hi)
+    let head_hi: u64 = if hs.header_end < hi { toks[hs.header_end].lo } else { token_end(toks, hi) }
+    let sig: str = src[toks[idx].lo..head_hi].trim().clone()
+    let last_line: u64 = if hs.open is .Some(_) { toks[hs.close].line } else { line }
+    let did: u64 = push_def(mut st, name.clone(), kw, owner.clone(), line, last_line, sig, false, "")
+    collect_upper_refs(toks, j, hs.header_end, did, mut st)
+    if hs.open is .Some(open_idx) {
+        let container_owner: str = if kw == "trait" || kw == "service" || kw == "layer" { name.clone() } else { "" }
+        parse_items(toks, src, open_idx + 1u64, hs.close, name, container_owner, mut st)
+        return hs.close + 1u64
+    }
+    hs.next
+}
+
+priv fn unquote_test_name(t: Tok) -> str {
+    let s: str = t.text.clone()
+    if t.kind == TOK_STRING && s.len() >= 2u64 {
+        if s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"' {
+            return s[1u64..s.len() - 1u64].clone()
+        }
+    }
+    s
+}
+
+priv fn parse_test(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, owner_type: str, mut st: PState) -> u64 {
+    let j: u64 = idx + 1u64
+    if j >= hi { return j }
+    let line: u64 = toks[idx].line
+    let name: str = unquote_test_name(toks[j])
+    let after_name: u64 = j + 1u64
+    let hs: HeadScan = scan_to_body(toks, after_name, hi)
+    let head_hi: u64 = if hs.header_end < hi { toks[hs.header_end].lo } else { token_end(toks, hi) }
+    let sig: str = src[toks[idx].lo..head_hi].trim().clone()
+    let end_line: u64 = if hs.open is .Some(_) { toks[hs.close].line }
+        else if hs.header_end > idx { toks[hs.header_end - 1u64].line }
+        else { line }
+    let tid: u64 = push_def(mut st, name, "test", owner.clone(), line, end_line, sig, false, owner_type.clone())
+    collect_upper_refs(toks, after_name, hs.header_end, tid, mut st)
+    if hs.open is .Some(open_idx) {
+        let env: Map<str, str> = Map.new()
+        if owner_type.len() > 0u64 {
+            let short: str = final_segment(owner_type)
+            env.insert("self", short.clone())
+            env.insert("Self", short)
+        }
+        collect_body_hints(toks, open_idx + 1u64, hs.close, owner_type, mut env)
+        extract_body_refs(toks, open_idx + 1u64, hs.close, tid, owner_type, env, mut st)
+    }
+    hs.next
+}
+
+priv fn parse_simple(toks: [Tok], src: str, idx: u64, hi: u64, owner: str, kw: str, mut st: PState) -> u64 {
+    let j: u64 = idx + 1u64
+    if j >= hi { return j }
+    let t: Tok = toks[j]
+    if t.kind != TOK_IDENT { return j }
+    let name: str = t.text.clone()
+    let line: u64 = toks[idx].line
+    let kind: str = kw.clone()
+    let sig: str = name.clone()
+    let did: u64 = push_def(mut st, name, kind, owner.clone(), line, line, sig, false, "")
+    if kw == "bundle" {
+        let open_idx: u64 = find_body_open_after(toks, j + 1u64, hi)
+        if open_idx < hi {
+            let close: u64 = find_close(toks, open_idx, hi, "{", "}")
+            return close + 1u64
+        }
+    }
+    if kw == "type" {
+        // Collect type refs between name and the next item / `where`.
+        collect_upper_refs(toks, j + 1u64, hi, did, mut st)
+        return j + 1u64
+    }
+    j + 1u64
+}

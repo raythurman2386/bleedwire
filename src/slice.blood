@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Approximate variable slice inside one function (`--slice='FUNC VAR'` or `FUNC:VAR`).
+/// Scans the function body with the shared lexer, classifies lines that mention the variable
+/// as def / return / control / call / use, records direct callees touched, and discloses the
+/// lexical (non-dataflow) heuristic. Pure and deterministic; XML and JSON renderers.
+namespace bleedwire
+
+const SL_MAX_LINES: u64 = 120u64
+
+const SL_HEURISTIC: str = "lexical line roles over fn body tokens: def = let [mut]? VAR or VAR =/+=/etc (not ==); return = line has return; control = line has if/for/while/match/loop; call = VAR token inside ident(...) parens; use = other mention; ctrl = nearest enclosing control keyword by brace stack heuristic; no dataflow/aliasing/reaching-def analysis"
+
+priv struct SlRow {
+    n: u64,
+    role: str,
+    text: str,
+    ctrl: str,
+    callee: str,
+}
+
+priv struct SlResult {
+    found: bool,
+    reason: str,
+    func: str,
+    var: str,
+    name: str,
+    matches: u64,
+    ambiguous: bool,
+    path: str,
+    line: u64,
+    end_line: u64,
+    rows: Vec<SlRow>,
+    callees: Vec<str>,
+    total: u64,
+    defs: u64,
+    uses: u64,
+    calls: u64,
+    controls: u64,
+    returns: u64,
+}
+
+priv fn sl_empty_result(func: str, var: str, reason: str) -> SlResult {
+    SlResult {
+        found: false,
+        reason: reason.clone(),
+        func: func.clone(),
+        var: var.clone(),
+        name: "".clone(),
+        matches: 0u64,
+        ambiguous: false,
+        path: "".clone(),
+        line: 0u64,
+        end_line: 0u64,
+        rows: Vec.new<SlRow>(),
+        callees: Vec.new<str>(),
+        total: 0u64,
+        defs: 0u64,
+        uses: 0u64,
+        calls: 0u64,
+        controls: 0u64,
+        returns: 0u64,
+    }
+}
+
+/// Split `FUNC VAR` or `FUNC:VAR` into `(func, var, ok)`.
+priv fn sl_parse_spec(spec: str) -> (str, str, bool) {
+    let s: str = spec.trim().clone()
+    if s.len() == 0u64 { return ("".clone(), "".clone(), false) }
+    let sep: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == ':' || b == ' ' || b == '\t' {
+            sep = i
+            break
+        }
+        i += 1u64
+    }
+    if sep == u64.MAX { return ("".clone(), "".clone(), false) }
+    let func: str = s[0u64..sep].trim().clone()
+    let rest: str = s[sep + 1u64..s.len()].trim().clone()
+    if func.len() == 0u64 || rest.len() == 0u64 { return (func, "".clone(), false) }
+    // First whitespace-delimited token after the separator.
+    let v_end: u64 = rest.len()
+    let j: u64 = 0u64
+    while j < rest.len() {
+        let b: u8 = rest.byte(j)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            v_end = j
+            break
+        }
+        j += 1u64
+    }
+    let var: str = rest[0u64..v_end].trim().clone()
+    let ok: bool = var.len() > 0u64
+    (func, var, ok)
+}
+
+priv fn sl_is_control_word(w: str) -> bool {
+    w == "if" || w == "for" || w == "while" || w == "match" || w == "loop"
+}
+
+priv fn sl_is_call_excluded(w: str) -> bool {
+    sl_is_control_word(w) || w == "return" || w == "catch" || w == "test" || w == "prop"
+        || w == "fn" || w == "let" || w == "else" || w == "while"
+}
+
+priv fn sl_file_index(idx: Index) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.with_capacity<str, u64>(idx.files.len())
+    for i in 0..idx.files.len() {
+        if !m.contains_str(idx.files[i].path) {
+            m.insert_str_view(idx.files[i].path, i)
+        }
+    }
+    m
+}
+
+priv fn sl_line_span(text: str, line: u64, end_line: u64) -> (u64, u64, bool) {
+    if line == 0u64 || end_line < line { return (0u64, 0u64, false) }
+    let n: u64 = text.len()
+    let bs: [u8] = text
+    let mut_cur: u64 = 1u64
+    let mut_i: u64 = 0u64
+    let mut_lo: u64 = 0u64
+    let mut_have_lo: bool = false
+    let mut_hi: u64 = n
+    let mut_have_hi: bool = false
+    while mut_i < n {
+        if mut_cur == line && !mut_have_lo {
+            mut_lo = mut_i
+            mut_have_lo = true
+        }
+        if bs[mut_i] == 10u8 {
+            if mut_cur == end_line {
+                mut_hi = mut_i
+                mut_have_hi = true
+                break
+            }
+            mut_cur += 1u64
+        }
+        mut_i += 1u64
+    }
+    if !mut_have_lo { return (n, n, false) }
+    if !mut_have_hi { mut_hi = n }
+    (mut_lo, mut_hi, true)
+}
+
+priv fn sl_match_close(toks: [Tok], open_i: u64) -> u64 {
+    let depth: u64 = 0u64
+    let i: u64 = open_i
+    while i < toks.len() {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" {
+                depth += 1u64
+            } else if t.text == "}" {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return i }
+            }
+        }
+        i += 1u64
+    }
+    toks.len()
+}
+
+/// Inner body text and absolute file line of the body opening brace.
+priv fn sl_body_span(text: str, lo: u64, hi: u64, base_line: u64) -> (str, u64, bool) {
+    if hi <= lo || hi > text.len() { return ("".clone(), base_line, false) }
+    let span: str = text[lo..hi]
+    let toks: Vec<Tok> = lex(span)
+    let n: u64 = toks.len()
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let clause: bool = false
+    let open_i: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < n {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            let p: str = t.text
+            if p == "(" {
+                paren += 1u64
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == ")" {
+                if paren > 0u64 { paren -= 1u64 }
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "[" {
+                bracket += 1u64
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "]" {
+                if bracket > 0u64 { bracket -= 1u64 }
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "{" {
+                if paren > 0u64 || bracket > 0u64 || clause {
+                    let j: u64 = sl_match_close(toks.view_of(), i)
+                    if j < n { i = j + 1u64 } else { i = n }
+                    clause = false
+                    continue
+                }
+                open_i = i
+                break
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT {
+            if paren == 0u64 && bracket == 0u64 {
+                if t.text == "needs" || t.text == "fails" || t.text == "ensures" || t.text == "from" {
+                    clause = true
+                    i += 1u64
+                    continue
+                }
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        clause = false
+        i += 1u64
+    }
+    if open_i == u64.MAX { return ("".clone(), base_line, false) }
+    let close_i: u64 = sl_match_close(toks.view_of(), open_i)
+    if close_i >= n { return ("".clone(), base_line, false) }
+    let open_tok: Tok = toks[open_i]
+    let close_tok: Tok = toks[close_i]
+    let open_line: u64 = base_line + open_tok.line - 1u64
+    let inner: str = span[open_tok.hi..close_tok.lo].clone()
+    (inner, open_line, true)
+}
+
+priv fn sl_add_callee(mut callees: Vec<str>, name: str) {
+    for e in callees {
+        if e == name { return }
+    }
+    callees.push(name.clone())
+}
+
+priv fn sl_ctrl_ctx(stack: [str]) -> str {
+    let i: u64 = stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stack[i].len() > 0u64 { return stack[i].clone() }
+    }
+    "".clone()
+}
+
+priv fn sl_has_var(toks: [Tok], a: u64, b: u64, var: str) -> bool {
+    let k: u64 = a
+    while k < b {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && t.text == var { return true }
+        k += 1u64
+    }
+    false
+}
+
+priv fn sl_line_role(toks: [Tok], a: u64, b: u64, var: str) -> (str, str, bool) {
+    let has_def: bool = false
+    let has_return: bool = false
+    let has_control: bool = false
+    let has_call: bool = false
+    let callee: str = "".clone()
+    let k: u64 = a
+    while k < b {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT {
+            if t.text == var {
+                // let [mut]? VAR
+                if k > a && toks[k - 1u64].kind == TOK_IDENT {
+                    if toks[k - 1u64].text == "let" { has_def = true }
+                    else if toks[k - 1u64].text == "mut" && k > a + 1u64
+                        && toks[k - 2u64].kind == TOK_IDENT && toks[k - 2u64].text == "let" {
+                        has_def = true
+                    }
+                }
+                // VAR = ..., VAR += ... (but not VAR == ...)
+                if k + 1u64 < b && toks[k + 1u64].kind == TOK_PUNCT {
+                    let nx: str = toks[k + 1u64].text
+                    if nx == "=" {
+                        let eq2: bool = k + 2u64 < b && toks[k + 2u64].kind == TOK_PUNCT
+                            && toks[k + 2u64].text == "="
+                        if !eq2 { has_def = true }
+                    } else if k + 2u64 < b && toks[k + 2u64].kind == TOK_PUNCT
+                        && toks[k + 2u64].text == "=" {
+                        if nx == "+" || nx == "-" || nx == "*" || nx == "/" || nx == "%"
+                            || nx == "&" || nx == "|" || nx == "^" {
+                            has_def = true
+                        }
+                    }
+                }
+            }
+            if t.text == "return" { has_return = true }
+            if sl_is_control_word(t.text) { has_control = true }
+            // callee: ident( ... VAR ... )
+            if !has_call && !sl_is_call_excluded(t.text) && k + 1u64 < b
+                && toks[k + 1u64].kind == TOK_PUNCT && toks[k + 1u64].text == "(" {
+                let mut_m: u64 = k + 1u64
+                let depth: u64 = 0u64
+                let close: u64 = b
+                while mut_m < b {
+                    let p: Tok = toks[mut_m]
+                    if p.kind == TOK_PUNCT {
+                        if p.text == "(" {
+                            depth += 1u64
+                        } else if p.text == ")" {
+                            if depth > 0u64 { depth -= 1u64 }
+                            if depth == 0u64 {
+                                close = mut_m
+                                break
+                            }
+                        }
+                    }
+                    mut_m += 1u64
+                }
+                if close > k + 1u64 && sl_has_var(toks, k + 2u64, close, var) {
+                    has_call = true
+                    callee = t.text.clone()
+                }
+            }
+        }
+        k += 1u64
+    }
+    let role: str = if has_def { "def".clone() }
+        else if has_return { "return".clone() }
+        else if has_control { "control".clone() }
+        else if has_call { "call".clone() }
+        else { "use".clone() }
+    (role, callee, has_call)
+}
+
+/// Update the brace/control stack for one line of tokens; returns the control keyword
+/// introduced by this line (empty when none).
+priv fn sl_update_ctrl(toks: [Tok], a: u64, b: u64, mut stack: Vec<str>) -> (str, bool) {
+    let line_ctrl: str = "".clone()
+    let k: u64 = a
+    while k < b {
+        let t: Tok = toks[k]
+        if t.kind == TOK_IDENT && line_ctrl.len() == 0u64 && sl_is_control_word(t.text) {
+            line_ctrl = t.text.clone()
+        }
+        k += 1u64
+    }
+    let pushed_ctrl: bool = false
+    k = a
+    while k < b {
+        let t: Tok = toks[k]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" {
+                if !pushed_ctrl && line_ctrl.len() > 0u64 {
+                    stack.push(line_ctrl.clone())
+                    pushed_ctrl = true
+                } else {
+                    stack.push("".clone())
+                }
+            } else if t.text == "}" {
+                if stack.len() > 0u64 {
+                    let _dropped: str = stack.pop() ?? "".clone()
+                }
+            }
+        }
+        k += 1u64
+    }
+    (line_ctrl, pushed_ctrl)
+}
+
+priv fn sl_resolve_def(idx: Index, func: str) -> (Option<u64>, u64) {
+    let ids: Vec<u64> = find_defs(idx, func)
+    if ids.len() == 0u64 { return (Option<u64>.None, 0u64) }
+    for id in ids {
+        let k: str = idx.defs[id].kind
+        if k == "fn" || k == "test" || k == "prop" {
+            return (Option<u64>.Some(id), ids.len())
+        }
+    }
+    (Option<u64>.Some(ids[0]), ids.len())
+}
+
+priv fn sl_compute(idx: Index, spec: str) -> SlResult {
+    let (func, var, ok) = sl_parse_spec(spec)
+    if !ok { return sl_empty_result(func, var, "bad-spec") }
+    let (opt_id, matches) = sl_resolve_def(idx, func)
+    let id: u64 = match opt_id {
+        Option.Some(v) => v,
+        Option.None => return sl_empty_result(func, var, "missing-func")
+    }
+    let d: Def = idx.defs[id]
+    let mut_rows: Vec<SlRow> = Vec.new()
+    let mut_callees: Vec<str> = Vec.new()
+    let file_idx: Map<str, u64> = sl_file_index(idx)
+    let fi: u64 = file_idx.lookup_str(d.path) ?? u64.MAX
+    let mut_total: u64 = 0u64
+    let mut_defs: u64 = 0u64
+    let mut_uses: u64 = 0u64
+    let mut_calls: u64 = 0u64
+    let mut_controls: u64 = 0u64
+    let mut_returns: u64 = 0u64
+    if fi != u64.MAX && fi < idx.files.len() {
+        let text: str = idx.files[fi].text
+        let (lo, hi, lok) = sl_line_span(text, d.line, d.end_line)
+        if lok {
+            let (inner, open_line, bok) = sl_body_span(text, lo, hi, d.line)
+            if bok {
+                let lines: Vec<str> = inner.split("\n")
+                let toks: Vec<Tok> = lex(inner)
+                let ctrl_stack: Vec<str> = Vec.new()
+                let tp: u64 = 0u64
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    let a: u64 = tp
+                    while tp < toks.len() && toks[tp].line <= li + 1u64 { tp += 1u64 }
+                    let b: u64 = tp
+                    let tvs: [Tok] = toks.view_of()
+                    if sl_has_var(tvs, a, b, var) {
+                        let ctx: str = sl_ctrl_ctx(ctrl_stack.view_of())
+                        let (role, callee, has_call) = sl_line_role(tvs, a, b, var)
+                        if has_call && callee.len() > 0u64 {
+                            sl_add_callee(mut mut_callees, callee)
+                        }
+                        mut_total += 1u64
+                        if role == "def" { mut_defs += 1u64 }
+                        else if role == "use" { mut_uses += 1u64 }
+                        else if role == "call" { mut_calls += 1u64 }
+                        else if role == "control" { mut_controls += 1u64 }
+                        else if role == "return" { mut_returns += 1u64 }
+                        if mut_rows.len() < SL_MAX_LINES {
+                            let raw: str = lines[li]
+                            mut_rows.push(SlRow {
+                                n: open_line + li,
+                                role,
+                                text: raw.trim().clone(),
+                                ctrl: ctx,
+                                callee,
+                            })
+                        }
+                    }
+                    if b > a {
+                        let (_kw, _pushed) = sl_update_ctrl(tvs, a, b, mut ctrl_stack)
+                    }
+                    li += 1u64
+                }
+            }
+        }
+    }
+    mut_callees.sort()
+    let mut_found: bool = true
+    SlResult {
+        found: mut_found,
+        reason: "".clone(),
+        func,
+        var,
+        name: d.name.clone(),
+        matches,
+        ambiguous: matches > 1u64,
+        path: d.path.clone(),
+        line: d.line,
+        end_line: d.end_line,
+        rows: mut_rows,
+        callees: mut_callees,
+        total: mut_total,
+        defs: mut_defs,
+        uses: mut_uses,
+        calls: mut_calls,
+        controls: mut_controls,
+        returns: mut_returns,
+    }
+}
+
+priv fn sl_callees_attr(callees: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..callees.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(callees[i])
+    }
+    out
+}
+
+/// Approximate slice of lines mentioning `VAR` inside function `FUNC`, as XML.
+pub fn slice_xml(idx: Index, spec: str) -> str {
+    let res: SlResult = sl_compute(idx, spec)
+    let out: str = ""
+    if !res.found {
+        out.push("<slice func='${xml_escape(res.func)}' var='${xml_escape(res.var)}' found='0' reason='${xml_escape(res.reason)}' matches='0' count='0' counts_floor='1'/>\n")
+        return out
+    }
+    let trunc: str = if res.total > res.rows.len() { "1" } else { "0" }
+    let amb: str = if res.ambiguous { "1" } else { "0" }
+    out.push("<!-- bleedwire slice schema=bleedwire.slice/v1: ${SL_HEURISTIC}. Lines are 1-based source lines inside the function body; count/occurrences = lines mentioning the variable (not tokens); shown is capped at max_lines. Counts are floors; a zero means none found. -->\n")
+    out.push("<slice schema='bleedwire.slice/v1' func='${xml_escape(res.func)}' var='${xml_escape(res.var)}' n='${xml_escape(res.name)}' found='1' matches='${res.matches}' ambiguous='${amb}' p='${xml_escape(res.path)}' line='${res.line}' end_line='${res.end_line}' count='${res.total}' shown='${res.rows.len()}' occurrences='${res.total}' defs='${res.defs}' uses='${res.uses}' calls='${res.calls}' controls='${res.controls}' returns='${res.returns}' truncated='${trunc}' max_lines='${SL_MAX_LINES}' callees='${xml_escape(sl_callees_attr(res.callees))}' counts_floor='1' heuristic='${xml_escape(SL_HEURISTIC)}'>\n")
+    for r in res.rows {
+        out.push("<line n='${r.n}' role='${xml_escape(r.role)}' text='${xml_escape(r.text)}' ctrl='${xml_escape(r.ctrl)}' callee='${xml_escape(r.callee)}'/>\n")
+    }
+    out.push("</slice>\n")
+    out
+}
+
+/// Approximate slice of lines mentioning `VAR` inside function `FUNC`, as JSON.
+pub fn slice_json(idx: Index, spec: str) -> str {
+    let res: SlResult = sl_compute(idx, spec)
+    let out: str = ""
+    if !res.found {
+        out.push("{\"schema\":\"bleedwire.slice/v1\",\"func\":${json_escape(res.func)},\"var\":${json_escape(res.var)},\"found\":0,\"reason\":${json_escape(res.reason)},\"matches\":0,\"count\":0,\"counts_floor\":1}\n")
+        return out
+    }
+    let trunc_num: u64 = if res.total > res.rows.len() { 1u64 } else { 0u64 }
+    let amb_num: u64 = if res.ambiguous { 1u64 } else { 0u64 }
+    out.push("{\"schema\":\"bleedwire.slice/v1\",\"func\":${json_escape(res.func)},\"var\":${json_escape(res.var)},\"n\":${json_escape(res.name)},\"found\":1,\"matches\":${res.matches},\"ambiguous\":${amb_num},\"p\":${json_escape(res.path)},\"line\":${res.line},\"end_line\":${res.end_line},\"count\":${res.total},\"shown\":${res.rows.len()},\"occurrences\":${res.total},\"defs\":${res.defs},\"uses\":${res.uses},\"calls\":${res.calls},\"controls\":${res.controls},\"returns\":${res.returns},\"truncated\":${trunc_num},\"max_lines\":${SL_MAX_LINES},\"callees\":[")
+    for i in 0..res.callees.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(res.callees[i]))
+    }
+    out.push("],\"counts_floor\":1,\"heuristic\":${json_escape(SL_HEURISTIC)},\"rows\":[")
+    for i in 0..res.rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: SlRow = res.rows[i]
+        out.push("{\"n\":${r.n},\"role\":${json_escape(r.role)},\"text\":${json_escape(r.text)},\"ctrl\":${json_escape(r.ctrl)},\"callee\":${json_escape(r.callee)}}")
+    }
+    out.push("]}\n")
+    out
+}

@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Unit tests for batch mode (`batch.blood`).
+namespace bleedwire
+
+priv fn batch_test_index() -> Index {
+    let f1: SourceFile = SourceFile {
+        path: "b.blood",
+        text: "/// target doc\npub fn target() -> u64 { 1u64 }\npub fn caller() -> u64 { target() }\npriv fn orphan() -> u64 { 2u64 }\npub fn widget_parser() -> u64 { helper() }\npub fn helper() -> u64 { 1u64 }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "b_tests.blood",
+        text: "test \"t\" { caller() }\n",
+    }
+    build([f1, f2])
+}
+
+priv fn batch_test_rich_index() -> Index {
+    let a: str = "namespace demo.core\n/// Widget holds counts.\npub struct Widget {\n    pub count: u64,\n    label: str,\n}\n/// Adds one.\npub fn helper(x: u64) -> u64 { x + 1u64 }\n/// Computes with helper.\npub fn compute(a: u64) -> u64 {\n    let total: u64 = helper(a)\n    let doubled: u64 = total + total\n    return doubled\n}\n/// Uses an external routine.\npub fn helper2(x: u64) -> u64 { helper(x) + ext_std() }\npub fn clone_one(xs: Vec<u64>) -> u64 {\n    let total = 0u64\n    for x in xs {\n        total = total + x\n    }\n    total\n}\npub fn clone_two(values: Vec<u64>) -> u64 {\n    let acc = 1u64\n    for v in values {\n        acc = acc + v\n    }\n    acc\n}\n/// Shape trait.\npub trait Shape {\n    fn area(x: Self) -> u64\n    fn label(x: Self) -> str\n}\n/// Square shape.\npub struct Square { pub side: u64 }\nimpl Shape for Square {\n    fn area(x: Self) -> u64 { x.side }\n    fn label(x: Self) -> str { \"square\" }\n}\n"
+    let b: str = "namespace demo.ui\n/// Runs with compute.\npub fn run(w: Widget) -> u64 { compute(w.count) + ext_ui() }\n/// Uses `ghost_symbol` in docs.\npub fn documented() -> u64 { 1u64 }\n"
+    let t: str = "namespace demo.tests\ntest \"run works\" { let w = Widget { count: 1u64, label: \"x\" }; assert run(w) == 4u64 }\n"
+    build([
+        SourceFile { path: "pkg/core.blood", text: a },
+        SourceFile { path: "pkg/ui.blood", text: b },
+        SourceFile { path: "pkg/core_tests.blood", text: t },
+    ])
+}
+
+test "batch skips blank and comment lines and handles empty input in both modes" {
+    let idx: Index = batch_test_index()
+    let empty_xml: BatchResult = run_batch(idx, "", false)
+    assert empty_xml.text == "" && empty_xml.exit_code == 0u8
+    let comments: str = "\n   \n// defs target\n# callers target\n  # comment\n//\n"
+    let skipped: BatchResult = run_batch(idx, comments, false)
+    assert skipped.text == "" && skipped.exit_code == 0u8
+    let empty_json: BatchResult = run_batch(idx, "// nothing\n", true)
+    assert empty_json.exit_code == 0u8
+    assert empty_json.text == "{\"results\":[]}\n"
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(empty_json.text)?
+    assert parsed.get("results")?.len() == 0u64
+}
+
+test "batch XML mode concatenates blocks, preserves argument spaces, and sets exit 4 on test gate" {
+    let idx: Index = batch_test_index()
+    let text: str = "  map  \n// comment\ndefs target\ncallers target\ncallees caller\nimpact target\nfor widget parser\ngrep hi\ndead-code\ntest-gate target\nexpand target\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 4u8
+    assert res.text.contains("<r schema='bleedwire.map/v1'")
+    assert res.text.contains("<defs name='target' count='1'>")
+    assert res.text.contains("<callers of='target'")
+    assert res.text.contains("<callees of='caller'")
+    assert res.text.contains("<impact of='target'")
+    assert res.text.contains("<for task='widget parser' top_k='25'>")
+    assert res.text.contains("<grep pattern='hi'")
+    assert res.text.contains("<dead count='1'")
+    assert res.text.contains("n='orphan'")
+    assert res.text.contains("<test-gate of='target' count='1'")
+    assert res.text.contains("// fn target @ b.blood:")
+    assert res.text.contains("</defs>\n<callers")
+    assert res.text.contains("<s t='fn' n='target'")
+}
+
+test "batch JSON mode wraps renderer objects in a results array" {
+    let idx: Index = batch_test_index()
+    let text: str = "defs target\ntest-gate target\nmap\nexpand target\ngrep widget\ndead-code\n"
+    let res: BatchResult = run_batch(idx, text, true)
+    assert res.exit_code == 4u8
+    assert res.text.ends_with("\n")
+    let v: std.json.Value = std.json.decode<std.json.Value>(res.text)?
+    let results: std.json.Value = v.get("results")?
+    assert results.len() == 6u64
+    assert results.at(0)?.get("name")? == std.json.Value.Str { value: "target" }
+    assert results.at(0)?.get("count")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(1)?.get("of")? == std.json.Value.Str { value: "target" }
+    assert results.at(1)?.get("tests")?.len() == 1u64
+    assert results.at(2)?.get("schema")? == std.json.Value.Str { value: "bleedwire.map/v1" }
+    assert results.at(3)?.get("matches")?.len() == 1u64
+    assert results.at(4)?.get("pattern")? == std.json.Value.Str { value: "widget" }
+    assert results.at(5)?.get("count")? == std.json.decode<std.json.Value>("1")?
+}
+
+test "batch strips matching double quotes around arguments" {
+    let idx: Index = batch_test_index()
+    let res: BatchResult = run_batch(idx, "for \"widget parser\"\ngrep \"hi\"\ndefs \"target\"\n", false)
+    assert res.exit_code == 0u8
+    assert res.text.contains("<for task='widget parser' top_k='25'>")
+    assert res.text.contains("<grep pattern='hi'")
+    assert res.text.contains("<defs name='target' count='1'>")
+
+    // An unmatched quote is kept literally.
+    let unmatched: BatchResult = run_batch(idx, "grep \"hi\n", false)
+    assert unmatched.exit_code == 0u8
+    assert unmatched.text.contains("<grep pattern='\"hi'")
+}
+
+test "batch reports missing definitions and unknown verbs with exit 1 in both modes" {
+    let idx: Index = batch_test_index()
+    let xml_res: BatchResult = run_batch(idx, "defs nope_xyz\ncallers nope_xyz\nimpact nope_xyz\ntest-gate nope_xyz\nexpand nope_xyz\n", false)
+    assert xml_res.exit_code == 1u8
+    assert xml_res.text.contains("<defs name='nope_xyz' count='0'/>")
+    assert xml_res.text.contains("<callers of='nope_xyz' found='0' count='0'/>")
+    assert xml_res.text.contains("<impact of='nope_xyz' found='0' count='0'/>")
+    assert xml_res.text.contains("<test-gate of='nope_xyz' found='0' count='0'/>")
+    assert xml_res.text.contains("// no definition matches 'nope_xyz'")
+
+    let missing_json: BatchResult = run_batch(idx, "defs nope_xyz\n", true)
+    assert missing_json.exit_code == 1u8
+    let mv: std.json.Value = std.json.decode<std.json.Value>(missing_json.text)?
+    let item: std.json.Value = mv.get("results")?.at(0)?
+    assert item.get("error")? == std.json.Value.Str { value: "no-definition-matches" }
+    assert item.get("mode")? == std.json.Value.Str { value: "defs" }
+    assert item.get("of")? == std.json.Value.Str { value: "nope_xyz" }
+    assert item.get("found")? == std.json.decode<std.json.Value>("0")?
+    assert item.get("count")? == std.json.decode<std.json.Value>("0")?
+
+    let unknown_xml: BatchResult = run_batch(idx, "wat xyz\n", false)
+    assert unknown_xml.exit_code == 1u8
+    assert unknown_xml.text.contains("<!-- error='unknown-verb' -->")
+
+    let unknown_json: BatchResult = run_batch(idx, "wat \"a b\"\n", true)
+    assert unknown_json.exit_code == 1u8
+    let uv: std.json.Value = std.json.decode<std.json.Value>(unknown_json.text)?
+    let uitem: std.json.Value = uv.get("results")?.at(0)?
+    assert uitem.get("error")? == std.json.Value.Str { value: "unknown-verb" }
+    assert uitem.get("verb")? == std.json.Value.Str { value: "wat" }
+    assert uitem.get("line")? == std.json.Value.Str { value: "wat \"a b\"" }
+}
+
+test "batch supports pure query verbs in XML mode" {
+    let idx: Index = batch_test_index()
+    let text: str = "outline\ntree\npath caller->target\npath caller target\nconnect target,caller\naround target\nuses target\nexemplar widget parser\npack-task widget parser\nmetrics\nquality-panel\naffected b.blood\nfrom-trace at caller (b.blood:3)\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 0u8
+    assert res.text.contains("<outline files='2'")
+    assert res.text.contains("<tree dirs='1' files='2'")
+    assert res.text.contains("<path spec='caller-&gt;target'")
+    assert res.text.contains("<path spec='caller target'")
+    assert res.text.contains("<path spec='caller-&gt;target' src='caller' dst='target' src_matches='1' dst_matches='1' found='1'")
+    assert res.text.contains("<connect spec='target,caller' found='1'")
+    assert res.text.contains("<around of='target' found='1'")
+    assert res.text.contains("<uses of='target'")
+    assert res.text.contains("<exemplar task='widget parser' top_k='10'")
+    assert res.text.contains("n='widget_parser'")
+    assert res.text.contains("<pack-task task='widget parser'")
+    assert res.text.contains("bytes_limit='12000'")
+    assert res.text.contains("<metrics defs=")
+    assert res.text.contains("<quality-panel defs=")
+    assert res.text.contains("<affected path='b.blood' found='1'")
+    assert res.text.contains("<from-trace frames='1' resolved='1' found='1'")
+    assert res.text.contains("n='caller'")
+}
+
+test "batch supports pure query verbs in JSON mode" {
+    let idx: Index = batch_test_index()
+    let text: str = "outline\ntree\npath caller->target\nconnect target,caller\naround target\nuses target\nexemplar widget parser\npack-task widget parser\nmetrics\nquality-panel\naffected b.blood\nfrom-trace at caller (b.blood:3)\n"
+    let res: BatchResult = run_batch(idx, text, true)
+    assert res.exit_code == 0u8
+    let v: std.json.Value = std.json.decode<std.json.Value>(res.text)?
+    let results: std.json.Value = v.get("results")?
+    assert results.len() == 12u64
+    assert results.at(0)?.get("files")? == std.json.decode<std.json.Value>("2")?
+    assert results.at(1)?.get("files")? == std.json.decode<std.json.Value>("2")?
+    assert results.at(2)?.get("spec")? == std.json.Value.Str { value: "caller->target" }
+    assert results.at(2)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(3)?.get("spec")? == std.json.Value.Str { value: "target,caller" }
+    assert results.at(3)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(4)?.get("of")? == std.json.Value.Str { value: "target" }
+    assert results.at(4)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(5)?.get("of")? == std.json.Value.Str { value: "target" }
+    assert results.at(5)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(6)?.get("task")? == std.json.Value.Str { value: "widget parser" }
+    assert results.at(6)?.get("top_k")? == std.json.decode<std.json.Value>("10")?
+    assert results.at(7)?.get("bytes_limit")? == std.json.decode<std.json.Value>("12000")?
+    assert results.at(8)?.get("defs")? is std.json.Value.Number { .. }
+    assert results.at(9)?.get("defs")? is std.json.Value.Number { .. }
+    assert results.at(10)?.get("path")? == std.json.Value.Str { value: "b.blood" }
+    assert results.at(10)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(11)?.get("frames")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(11)?.get("resolved")? == std.json.decode<std.json.Value>("1")?
+}
+
+test "batch pure query verbs report misses with exit 1" {
+    let idx: Index = batch_test_index()
+    let text: str = "path caller->nope\nconnect target,nope\naround nope\nuses nope\naffected nope.blood\nfrom-trace at ghost (b.blood:999)\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 1u8
+    assert res.text.contains("<path spec='caller-&gt;nope'")
+    assert res.text.contains("<path spec='caller-&gt;nope'") && res.text.contains("found='0'")
+    assert res.text.contains("<connect spec='target,nope' found='0'")
+    assert res.text.contains("<around of='nope' found='0'")
+    assert res.text.contains("<uses of='nope' found='0'")
+    assert res.text.contains("<affected path='nope.blood' found='0'")
+    assert res.text.contains("<from-trace frames='1' resolved='0' found='0'")
+
+    let jres: BatchResult = run_batch(idx, "path caller->nope\n", true)
+    assert jres.exit_code == 1u8
+    let jv: std.json.Value = std.json.decode<std.json.Value>(jres.text)?
+    let item: std.json.Value = jv.get("results")?.at(0)?
+    assert item.get("found")? == std.json.decode<std.json.Value>("0")?
+}
+
+test "batch supports insight and analysis verbs in XML mode" {
+    let idx: Index = batch_test_rich_index()
+    let text: str = "deps\nexternal-surface\ngraph-query callers(helper)\nclones\nclones 1\npack-signatures\npack-signatures 2\nskeleton\nslice compute total\npack-task-budget helper compute\nrecall widget compute\nlego Shape\ndoc-drift documented\ndoc-drift\ndetail compute\nexplain-rank helper compute\nedit-check-strong helper\nedit-safety helper\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 0u8
+    assert res.text.contains("<deps schema='bleedwire.deps/v1'")
+    assert res.text.contains("groups='3'")
+    assert res.text.contains("<external-surface schema='bleedwire.external-surface/v1'")
+    assert res.text.contains("<ref n='ext_std'")
+    assert res.text.contains("<graph-query schema='bleedwire.graph-query/v1'")
+    assert res.text.contains("expr='callers(helper)'")
+    assert res.text.contains("kind='callers'")
+    assert res.text.contains("<clones schema='bleedwire.clones/v1'")
+    assert res.text.contains("min_lines='4'")
+    assert res.text.contains("min_lines='1'")
+    assert res.text.contains("n='clone_one'") && res.text.contains("n='clone_two'")
+    assert res.text.contains("<sigs schema='bleedwire.signatures/v1'")
+    assert res.text.contains("top_k='50'")
+    assert res.text.contains("top_k='2'")
+    assert res.text.contains("<skeleton schema='bleedwire.skeleton/v1'")
+    assert res.text.contains("<slice schema='bleedwire.slice/v1'")
+    assert res.text.contains("func='compute'")
+    assert res.text.contains("var='total'")
+    assert res.text.contains("found='1'")
+    assert res.text.contains("<pack-task schema='bleedwire.pack-task/v2' task='helper compute'")
+    assert res.text.contains("bytes_limit='16000'")
+    assert res.text.contains("<recall query='widget compute' k='10'")
+    assert res.text.contains("<lego of='Shape' kind='trait' found='1'")
+    assert res.text.contains("done='2'")
+    assert res.text.contains("<doc-drift filter='documented' found='1' drift='1'")
+    assert res.text.contains("symbol='ghost_symbol'")
+    assert res.text.contains("<doc-drift filter='' found='1'")
+    assert res.text.contains("<detail name='compute' found='1' matches='1' level='1'")
+    assert res.text.contains("<explain-rank task='helper compute' top_k='10'")
+    assert res.text.contains("n='compute'")
+    assert res.text.contains("<edit-check-strong of='helper'")
+    assert res.text.contains("<edit-safety of='helper'")
+}
+
+test "batch supports insight and knowledge verbs in JSON mode" {
+    let idx: Index = batch_test_rich_index()
+    let text: str = "deps\nexternal-surface\ngraph-query callers(helper)\nclones\npack-signatures 2\nskeleton\nslice compute total\npack-task-budget helper compute\nrecall widget compute\nlego Shape\ndoc-drift documented\ndetail compute\nexplain-rank helper compute\nedit-check-strong helper\nedit-safety helper\n"
+    let res: BatchResult = run_batch(idx, text, true)
+    assert res.exit_code == 0u8
+    assert res.text.ends_with("\n")
+    assert res.text.contains("\"n\":\"clone_one\"")
+    let v: std.json.Value = std.json.decode<std.json.Value>(res.text)?
+    let results: std.json.Value = v.get("results")?
+    assert results.len() == 15u64
+    assert results.at(0)?.get("schema")? == std.json.Value.Str { value: "bleedwire.deps/v1" }
+    assert results.at(0)?.get("group_count")? == std.json.decode<std.json.Value>("3")?
+    assert results.at(1)?.get("schema")? == std.json.Value.Str { value: "bleedwire.external-surface/v1" }
+    assert results.at(1)?.get("unique")? == std.json.decode<std.json.Value>("2")?
+    assert results.at(2)?.get("kind")? == std.json.Value.Str { value: "callers" }
+    assert results.at(2)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(3)?.get("schema")? == std.json.Value.Str { value: "bleedwire.clones/v1" }
+    assert results.at(4)?.get("schema")? == std.json.Value.Str { value: "bleedwire.signatures/v1" }
+    assert results.at(4)?.get("top_k")? == std.json.decode<std.json.Value>("2")?
+    assert results.at(5)?.get("schema")? == std.json.Value.Str { value: "bleedwire.skeleton/v1" }
+    assert results.at(6)?.get("schema")? == std.json.Value.Str { value: "bleedwire.slice/v1" }
+    assert results.at(6)?.get("func")? == std.json.Value.Str { value: "compute" }
+    assert results.at(6)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(7)?.get("schema")? == std.json.Value.Str { value: "bleedwire.pack-task/v2" }
+    assert results.at(7)?.get("task")? == std.json.Value.Str { value: "helper compute" }
+    assert results.at(7)?.get("bytes_limit")? == std.json.decode<std.json.Value>("16000")?
+    assert results.at(8)?.get("schema")? == std.json.Value.Str { value: "bleedwire.recall/v1" }
+    assert results.at(8)?.get("query")? == std.json.Value.Str { value: "widget compute" }
+    assert results.at(8)?.get("k")? == std.json.decode<std.json.Value>("10")?
+    assert results.at(8)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(9)?.get("schema")? == std.json.Value.Str { value: "bleedwire.lego/v1" }
+    assert results.at(9)?.get("kind")? == std.json.Value.Str { value: "trait" }
+    assert results.at(9)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(10)?.get("schema")? == std.json.Value.Str { value: "bleedwire.doc-drift/v1" }
+    assert results.at(10)?.get("filter")? == std.json.Value.Str { value: "documented" }
+    assert results.at(10)?.get("drift")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(11)?.get("n")? == std.json.Value.Str { value: "compute" }
+    assert results.at(11)?.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(11)?.get("level")? == std.json.decode<std.json.Value>("1")?
+    assert results.at(12)?.get("task")? == std.json.Value.Str { value: "helper compute" }
+    assert results.at(12)?.get("top_k")? == std.json.decode<std.json.Value>("10")?
+    assert results.at(13)?.get("of")? == std.json.Value.Str { value: "helper" }
+    assert results.at(14)?.get("of")? == std.json.Value.Str { value: "helper" }
+}
+
+test "batch arch sets error flag on violation while clean rules exit 0" {
+    let idx: Index = batch_test_rich_index()
+    let viol_xml: BatchResult = run_batch(idx, "arch deny demo.ui -> demo.core\n", false)
+    assert viol_xml.exit_code == 1u8
+    assert viol_xml.text.contains("gate='1'")
+    assert viol_xml.text.contains("<violation")
+    let clean_xml: BatchResult = run_batch(idx, "arch deny demo.core -> demo.ui\n", false)
+    assert clean_xml.exit_code == 0u8
+    assert clean_xml.text.contains("gate='0'")
+    let viol_json: BatchResult = run_batch(idx, "arch deny demo.ui -> demo.core\n", true)
+    assert viol_json.exit_code == 1u8
+    let vv: std.json.Value = std.json.decode<std.json.Value>(viol_json.text)?
+    assert vv.get("results")?.at(0)?.get("gate")? == std.json.decode<std.json.Value>("1")?
+    let clean_json: BatchResult = run_batch(idx, "arch deny demo.core -> demo.ui\n", true)
+    assert clean_json.exit_code == 0u8
+    let cv: std.json.Value = std.json.decode<std.json.Value>(clean_json.text)?
+    assert cv.get("results")?.at(0)?.get("gate")? == std.json.decode<std.json.Value>("0")?
+}
+
+test "batch new verbs report missing definitions and misses with exit 1" {
+    let idx: Index = batch_test_rich_index()
+    let text: str = "detail nope_xyz\nlego nope_xyz\nedit-check-strong nope_xyz\nedit-safety nope_xyz\ngraph-query callers(nope_xyz)\nslice no_such_fn x\nrecall zzzznotthere\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 1u8
+    assert res.text.contains("// no definition matches 'nope_xyz'")
+    assert res.text.contains("found='0'")
+
+    let jtext: str = "detail nope_xyz\nlego nope_xyz\nedit-check-strong nope_xyz\nedit-safety nope_xyz\n"
+    let jres: BatchResult = run_batch(idx, jtext, true)
+    assert jres.exit_code == 1u8
+    let v: std.json.Value = std.json.decode<std.json.Value>(jres.text)?
+    let results: std.json.Value = v.get("results")?
+    assert results.len() == 4u64
+    assert results.at(0)?.get("error")? == std.json.Value.Str { value: "no-definition-matches" }
+    assert results.at(0)?.get("mode")? == std.json.Value.Str { value: "detail" }
+    assert results.at(1)?.get("mode")? == std.json.Value.Str { value: "lego" }
+    assert results.at(2)?.get("mode")? == std.json.Value.Str { value: "edit-check-strong" }
+    assert results.at(3)?.get("mode")? == std.json.Value.Str { value: "edit-safety" }
+}
+
+test "batch new verbs strip one quote pair and preserve spaces" {
+    let idx: Index = batch_test_rich_index()
+    let text: str = "graph-query \"callers(helper)\"\npack-task-budget \"helper compute\"\nrecall \"widget compute\"\nexplain-rank \"helper compute\"\ndetail \"compute\"\nlego \"Shape\"\ndoc-drift \"documented\"\narch \"allow demo.ui -> demo.core\"\n"
+    let res: BatchResult = run_batch(idx, text, false)
+    assert res.exit_code == 0u8
+    assert res.text.contains("expr='callers(helper)'")
+    assert res.text.contains("<pack-task schema='bleedwire.pack-task/v2' task='helper compute'")
+    assert res.text.contains("<recall query='widget compute'")
+    assert res.text.contains("<explain-rank task='helper compute'")
+    assert res.text.contains("<detail name='compute'")
+    assert res.text.contains("<lego of='Shape'")
+    assert res.text.contains("<doc-drift filter='documented'")
+    assert res.text.contains("<allow rule='allow demo.ui -&gt; demo.core'")
+}
+
+test "batch new verbs are deterministic in XML and JSON" {
+    let idx: Index = batch_test_rich_index()
+    let text: str = "deps\nexternal-surface\ngraph-query callers(helper)\nclones\npack-signatures 2\nskeleton\nslice compute total\narch deny demo.ui -> demo.core\npack-task-budget helper compute\nrecall widget compute\nlego Shape\ndoc-drift documented\ndetail compute\nexplain-rank helper compute\nedit-check-strong helper\nedit-safety helper\n"
+    let x1: BatchResult = run_batch(idx, text, false)
+    let x2: BatchResult = run_batch(idx, text, false)
+    assert x1.text == x2.text
+    assert x1.exit_code == x2.exit_code
+    assert x1.exit_code == 1u8
+    let j1: BatchResult = run_batch(idx, text, true)
+    let j2: BatchResult = run_batch(idx, text, true)
+    assert j1.text == j2.text
+    assert j1.exit_code == j2.exit_code
+    assert j1.exit_code == 1u8
+    let v: std.json.Value = std.json.decode<std.json.Value>(j1.text)?
+    assert v.get("results")?.len() == 16u64
+}
+
+test "batch exit code precedence is 1 over 4 over 0" {
+    let idx: Index = batch_test_index()
+    let gate_only: BatchResult = run_batch(idx, "test-gate target\n", false)
+    assert gate_only.exit_code == 4u8
+    let gate_miss: BatchResult = run_batch(idx, "test-gate helper\n", false)
+    assert gate_miss.exit_code == 0u8
+    let gate_and_unknown: BatchResult = run_batch(idx, "test-gate target\nwat\n", false)
+    assert gate_and_unknown.exit_code == 1u8
+    let gate_and_missing: BatchResult = run_batch(idx, "test-gate target\ndefs nope_xyz\n", false)
+    assert gate_and_missing.exit_code == 1u8
+    let gate_and_unknown_json: BatchResult = run_batch(idx, "test-gate target\nwat\n", true)
+    assert gate_and_unknown_json.exit_code == 1u8
+    let _: std.json.Value = std.json.decode<std.json.Value>(gate_and_unknown_json.text)?
+}

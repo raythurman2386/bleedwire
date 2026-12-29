@@ -1,0 +1,1152 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure insight answers: module/package dependency graph (with Tarjan SCC cycles),
+/// external-surface references, doctor checks, skipped-file disclosure, and the small
+/// `graph-query` language over the call graph. Every answer is deterministic and has an
+/// XML and a JSON renderer returning owned `str`.
+///
+/// Module key choice for `--deps`: a definition's namespace when non-empty; otherwise the
+/// directory of its source path (`pkg/a.blood` -> `pkg`, `root.blood` -> `.`).
+/// Dependency edges are resolved call edges between different modules: `calls` counts resolved
+/// call sites (weighted, so ambiguous fan-out can contribute more than one), `unique` counts
+/// distinct caller/callee definition pairs. Only cycles of two or more modules are reported
+/// (self-recursion inside one module is not a module cycle).
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Shared small helpers
+
+priv fn ins_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for e in v {
+        if e == x { return true }
+    }
+    false
+}
+
+priv fn ins_control_byte(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+priv fn ins_single_line(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if ins_control_byte(s.byte(i)) {
+            if i > start { out.push(s[start..i]) }
+            out.push(" ")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() { out.push(s[start..s.len()]) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Deps: module/package dependency graph
+
+@derive(Copy)
+priv struct InsDepEdge {
+    from: u64,
+    to: u64,
+    calls: u64,
+    unique: u64,
+}
+
+impl std.Eq for InsDepEdge {
+    @inline fn eq(a: Self, b: Self) -> bool { a.from == b.from && a.to == b.to }
+}
+
+impl std.Ord for InsDepEdge {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.from < b.from { Ordering.Less }
+        else if a.from > b.from { Ordering.Greater }
+        else if a.to < b.to { Ordering.Less }
+        else if a.to > b.to { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct InsCycle {
+    members: Vec<u64>,
+    key: str,
+}
+
+impl std.Eq for InsCycle {
+    @inline fn eq(a: Self, b: Self) -> bool { a.key == b.key }
+}
+
+impl std.Ord for InsCycle {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { std.Ord.cmp(a.key, b.key) }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct InsDepsData {
+    keys: Vec<str>,
+    defs: Vec<u64>,
+    outgoing: Vec<u64>,
+    incoming: Vec<u64>,
+    out_calls: Vec<u64>,
+    in_calls: Vec<u64>,
+    edges: Vec<InsDepEdge>,
+    cycles: Vec<InsCycle>,
+    total_calls: u64,
+}
+
+priv fn ins_module_key(d: Def) -> str {
+    if d.ns.len() > 0u64 { return d.ns.clone() }
+    let p: str = d.path
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < p.len() {
+        if p.byte(i) == '/' {
+            last = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found { return ".".clone() }
+    if last == 0u64 { return "/".clone() }
+    p[0u64..last].clone()
+}
+
+priv fn ins_cycle_key(keys: [str], members: [u64]) -> str {
+    let out: str = ""
+    for i in 0..members.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(keys[members[i]])
+    }
+    out
+}
+
+priv fn ins_cycle_groups(keys: [str], members: [u64]) -> str {
+    let out: str = ""
+    for i in 0..members.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(keys[members[i]])
+    }
+    out
+}
+
+priv fn ins_deps_compute(idx: Index) -> InsDepsData {
+    let n: u64 = idx.defs.len()
+    let old_ids: Map<str, u64> = Map.new<str, u64>()
+    let old_keys: Vec<str> = Vec.new()
+    let old_group: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let key: str = ins_module_key(idx.defs[i])
+        if old_ids.lookup_str(key) is Option.Some(g) {
+            old_group.push(g)
+        } else {
+            let g: u64 = old_keys.len()
+            old_ids.insert(key.clone(), g)
+            old_keys.push(key)
+            old_group.push(g)
+        }
+    }
+    let m: u64 = old_keys.len()
+    let keys: Vec<str> = old_keys.clone()
+    keys.sort()
+    let new_ids: Map<str, u64> = Map.with_capacity<str, u64>(m)
+    for g in 0..keys.len() {
+        new_ids.insert(keys[g].clone(), g)
+    }
+    let remap: Vec<u64> = Vec.with_capacity<u64>(m)
+    for g in 0..old_keys.len() {
+        remap.push(new_ids.lookup_str(old_keys[g]) ?? 0u64)
+    }
+    let def_group: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        def_group.push(remap[old_group[i]])
+    }
+    let def_counts: Vec<u64> = Vec.filled(m, 0u64)
+    for i in 0..n {
+        def_counts[def_group[i]] += 1u64
+    }
+    let outgoing: Vec<u64> = Vec.filled(m, 0u64)
+    let incoming: Vec<u64> = Vec.filled(m, 0u64)
+    let out_calls: Vec<u64> = Vec.filled(m, 0u64)
+    let in_calls: Vec<u64> = Vec.filled(m, 0u64)
+    let pair_pos: Map<str, u64> = Map.new<str, u64>()
+    let seen_dp: Map<str, u64> = Map.new<str, u64>()
+    let edges: Vec<InsDepEdge> = Vec.new()
+    let total_calls: u64 = 0u64
+    for s in idx.sites {
+        let fg: u64 = def_group[s.from]
+        let tg: u64 = def_group[s.to]
+        if fg == tg { continue }
+        total_calls += 1u64
+        let pk: str = "${fg}|${tg}"
+        let dp: str = "${fg}|${tg}|${s.from}|${s.to}"
+        let first_dp: bool = seen_dp.lookup_str(dp) is Option.None
+        if first_dp { seen_dp.insert(dp, 1u64) }
+        if pair_pos.lookup_str(pk) is Option.Some(ix) {
+            edges[ix].calls += 1u64
+            if first_dp { edges[ix].unique += 1u64 }
+        } else {
+            let ix: u64 = edges.len()
+            pair_pos.insert(pk.clone(), ix)
+            let u0: u64 = if first_dp { 1u64 } else { 0u64 }
+            edges.push(InsDepEdge { from: fg, to: tg, calls: 1u64, unique: u0 })
+        }
+    }
+    edges.sort()
+    for e in edges {
+        outgoing[e.from] += 1u64
+        incoming[e.to] += 1u64
+        out_calls[e.from] += e.calls
+        in_calls[e.to] += e.calls
+    }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(m)
+    for g in 0..m {
+        adj.push(Vec.new<u64>())
+    }
+    for e in edges {
+        adj[e.from].push(e.to)
+    }
+    // Iterative Tarjan SCC over the module graph.
+    let index_of: Vec<u64> = Vec.filled(m, u64.MAX)
+    let low: Vec<u64> = Vec.filled(m, 0u64)
+    let on_stack: Vec<bool> = Vec.filled(m, false)
+    let stack: Vec<u64> = Vec.new()
+    let frame_node: Vec<u64> = Vec.new()
+    let frame_next: Vec<u64> = Vec.new()
+    let cycles: Vec<InsCycle> = Vec.new()
+    let counter: u64 = 0u64
+    for start in 0..m {
+        if index_of[start] != u64.MAX { continue }
+        index_of[start] = counter
+        low[start] = counter
+        counter += 1u64
+        stack.push(start)
+        on_stack[start] = true
+        frame_node.push(start)
+        frame_next.push(0u64)
+        while frame_node.len() > 0u64 {
+            let top: u64 = frame_node.len() - 1u64
+            let u: u64 = frame_node[top]
+            let ni: u64 = frame_next[top]
+            if ni < adj[u].len() {
+                let v: u64 = adj[u][ni]
+                frame_next[top] = ni + 1u64
+                if index_of[v] == u64.MAX {
+                    index_of[v] = counter
+                    low[v] = counter
+                    counter += 1u64
+                    stack.push(v)
+                    on_stack[v] = true
+                    frame_node.push(v)
+                    frame_next.push(0u64)
+                } else if on_stack[v] && index_of[v] < low[u] {
+                    low[u] = index_of[v]
+                }
+            } else {
+                let _popped_node: u64 = frame_node.pop() ?? 0u64
+                let _popped_next: u64 = frame_next.pop() ?? 0u64
+                if frame_node.len() > 0u64 {
+                    let parent: u64 = frame_node[frame_node.len() - 1u64]
+                    if low[u] < low[parent] { low[parent] = low[u] }
+                }
+                if low[u] == index_of[u] {
+                    let comp: Vec<u64> = Vec.new()
+                    loop {
+                        let w: u64 = stack.pop() ?? 0u64
+                        on_stack[w] = false
+                        comp.push(w)
+                        if w == u { break }
+                    }
+                    if comp.len() >= 2u64 {
+                        comp.sort()
+                        let ckey: str = ins_cycle_key(keys.view_of(), comp.view_of())
+                        cycles.push(InsCycle { members: comp, key: ckey })
+                    }
+                }
+            }
+        }
+    }
+    cycles.sort()
+    InsDepsData {
+        keys,
+        defs: def_counts,
+        outgoing,
+        incoming,
+        out_calls,
+        in_calls,
+        edges,
+        cycles,
+        total_calls,
+    }
+}
+
+/// Module/package dependency graph with cycles via Tarjan SCC, as XML.
+pub fn deps_xml(idx: Index) -> str {
+    let data: InsDepsData = ins_deps_compute(idx)
+    let out: str = ""
+    out.push("<deps schema='bleedwire.deps/v1' groups='${data.keys.len()}' defs='${idx.defs.len()}' edges='${data.edges.len()}' calls='${data.total_calls}' cycles='${data.cycles.len()}' module_key='ns-if-nonempty-else-dir' counts_floor='1' unresolved='${idx.unresolved}' ambiguous='${idx.ambiguous}' capped='${idx.capped}'>\n")
+    for g in 0..data.keys.len() {
+        out.push("<group key='${xml_escape(data.keys[g])}' defs='${data.defs[g]}' outgoing='${data.outgoing[g]}' incoming='${data.incoming[g]}' out_calls='${data.out_calls[g]}' in_calls='${data.in_calls[g]}'/>\n")
+    }
+    for e in data.edges {
+        out.push("<edge from='${xml_escape(data.keys[e.from])}' to='${xml_escape(data.keys[e.to])}' calls='${e.calls}' unique='${e.unique}'/>\n")
+    }
+    for c in data.cycles {
+        let groups: str = ins_cycle_groups(data.keys.view_of(), c.members.view_of())
+        out.push("<cycle groups='${xml_escape(groups)}' len='${c.members.len()}'/>\n")
+    }
+    out.push("</deps>\n")
+    out
+}
+
+/// Module/package dependency graph with cycles via Tarjan SCC, as JSON.
+pub fn deps_json(idx: Index) -> str {
+    let data: InsDepsData = ins_deps_compute(idx)
+    let out: str = "{\"schema\":\"bleedwire.deps/v1\",\"group_count\":${data.keys.len()},\"defs\":${idx.defs.len()},\"edge_count\":${data.edges.len()},\"calls\":${data.total_calls},\"cycle_count\":${data.cycles.len()},\"module_key\":\"ns-if-nonempty-else-dir\",\"counts_floor\":1,\"unresolved\":${idx.unresolved},\"ambiguous\":${idx.ambiguous},\"capped\":${idx.capped},\"groups\":["
+    for g in 0..data.keys.len() {
+        if g > 0u64 { out.push(",") }
+        out.push("{\"key\":${json_escape(data.keys[g])},\"defs\":${data.defs[g]},\"outgoing\":${data.outgoing[g]},\"incoming\":${data.incoming[g]},\"out_calls\":${data.out_calls[g]},\"in_calls\":${data.in_calls[g]}}")
+    }
+    out.push("],\"edges\":[")
+    for i in 0..data.edges.len() {
+        if i > 0u64 { out.push(",") }
+        let e: InsDepEdge = data.edges[i]
+        out.push("{\"from\":${json_escape(data.keys[e.from])},\"to\":${json_escape(data.keys[e.to])},\"calls\":${e.calls},\"unique\":${e.unique}}")
+    }
+    out.push("],\"cycles\":[")
+    for i in 0..data.cycles.len() {
+        if i > 0u64 { out.push(",") }
+        let c: InsCycle = data.cycles[i]
+        out.push("{\"groups\":[")
+        for k in 0..c.members.len() {
+            if k > 0u64 { out.push(",") }
+            out.push(json_escape(data.keys[c.members[k]]))
+        }
+        out.push("],\"len\":${c.members.len()}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. External surface
+
+priv struct InsExtRow {
+    name: str,
+    count: u64,
+}
+
+impl std.Eq for InsExtRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.name == b.name }
+}
+
+impl std.Ord for InsExtRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.count != b.count {
+            return if a.count > b.count { Ordering.Less } else { Ordering.Greater }
+        }
+        std.Ord.cmp(a.name, b.name)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct InsExtData {
+    rows: Vec<InsExtRow>,
+    total: u64,
+    unique: u64,
+    in_tree_names: u64,
+}
+
+priv const INS_EXT_DISCLOSURE: str = "heuristic floor: call and dot refs only; implicit calls, prelude/std operations and type refs are excluded; counts are unresolved reference occurrences by name"
+
+priv fn ins_ext_compute(idx: Index) -> InsExtData {
+    let in_tree: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.kind == "field" || d.kind == "variant" { continue }
+        if in_tree.lookup_str(d.final_name) is Option.None {
+            in_tree.insert(d.final_name.clone(), 1u64)
+        }
+    }
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let names: Vec<str> = Vec.new()
+    let vals: Vec<u64> = Vec.new()
+    let total: u64 = 0u64
+    for fi in 0..idx.files.len() {
+        let f: FileRec = idx.files[fi]
+        let parsed: Parsed = parse_source(f.path, f.text)
+        for r in parsed.refs {
+            if r.kind != "call" && r.kind != "dot" { continue }
+            if in_tree.lookup_str(r.name) is Option.Some(_) { continue }
+            total += 1u64
+            if counts.lookup_str(r.name) is Option.Some(ix) {
+                vals[ix] += 1u64
+            } else {
+                let ix: u64 = names.len()
+                counts.insert(r.name.clone(), ix)
+                names.push(r.name.clone())
+                vals.push(1u64)
+            }
+        }
+    }
+    let rows: Vec<InsExtRow> = Vec.with_capacity<InsExtRow>(names.len())
+    for i in 0..names.len() {
+        rows.push(InsExtRow { name: names[i].clone(), count: vals[i] })
+    }
+    rows.sort()
+    InsExtData { rows, total, unique: names.len(), in_tree_names: in_tree.len() }
+}
+
+/// Names referenced by call/dot refs with no in-tree definition, as XML.
+pub fn external_surface_xml(idx: Index) -> str {
+    let data: InsExtData = ins_ext_compute(idx)
+    let out: str = ""
+    out.push("<external-surface schema='bleedwire.external-surface/v1' files='${idx.files.len()}' in_tree_names='${data.in_tree_names}' total='${data.total}' unique='${data.unique}' counts_floor='1' heuristic='1' disclosure='${xml_escape(INS_EXT_DISCLOSURE)}'>\n")
+    for i in 0..data.rows.len() {
+        let r: InsExtRow = data.rows[i]
+        out.push("<ref n='${xml_escape(r.name)}' count='${r.count}'/>\n")
+    }
+    out.push("</external-surface>\n")
+    out
+}
+
+/// Names referenced by call/dot refs with no in-tree definition, as JSON.
+pub fn external_surface_json(idx: Index) -> str {
+    let data: InsExtData = ins_ext_compute(idx)
+    let out: str = "{\"schema\":\"bleedwire.external-surface/v1\",\"files\":${idx.files.len()},\"in_tree_names\":${data.in_tree_names},\"total\":${data.total},\"unique\":${data.unique},\"counts_floor\":1,\"heuristic\":1,\"disclosure\":${json_escape(INS_EXT_DISCLOSURE)},\"rows\":["
+    for i in 0..data.rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: InsExtRow = data.rows[i]
+        out.push("{\"n\":${json_escape(r.name)},\"count\":${r.count}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Doctor
+
+priv struct InsCheck {
+    name: str,
+    status: str,
+    detail: str,
+}
+
+priv fn ins_check(name: str, status: str, detail: str) -> InsCheck {
+    InsCheck { name: name.clone(), status: status.clone(), detail: detail.clone() }
+}
+
+priv fn ins_doctor_rows(idx: Index, git_ok: bool) -> Vec<InsCheck> {
+    let files: u64 = idx.files.len()
+    let defs: u64 = idx.defs.len()
+    let edges: u64 = edge_count(idx)
+    let dead: u64 = dead_defs(idx).len()
+    let printable: u64 = printable_symbols(idx)
+    let def_paths: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..idx.defs.len() {
+        let p: str = idx.defs[i].path
+        if def_paths.lookup_str(p) is Option.None {
+            def_paths.insert(p.clone(), 1u64)
+        }
+    }
+    let zero_def_files: u64 = 0u64
+    let empty_files: u64 = 0u64
+    for i in 0..idx.files.len() {
+        let f: FileRec = idx.files[i]
+        if def_paths.lookup_str(f.path) is Option.None { zero_def_files += 1u64 }
+        if f.text.len() == 0u64 { empty_files += 1u64 }
+    }
+    let rows: Vec<InsCheck> = Vec.new()
+    rows.push(ins_check("files_indexed", if files > 0u64 { "ok" } else { "warn" }, if files > 0u64 { "${files} source files indexed" } else { "0 source files indexed (empty tree or all skipped)" }))
+    rows.push(ins_check("symbols_indexed", if defs > 0u64 { "ok" } else { "warn" }, "${defs} definitions indexed (${printable} printable symbols)"))
+    rows.push(ins_check("edges", if edges > 0u64 { "ok" } else { "warn" }, "${edges} resolved call edges (call-graph floor)"))
+    rows.push(ins_check("unresolved", if idx.unresolved == 0u64 { "ok" } else { "info" }, "${idx.unresolved} unresolved call references (in-tree evidence, no resolved edge)"))
+    rows.push(ins_check("ambiguous", if idx.ambiguous == 0u64 { "ok" } else { "info" }, "${idx.ambiguous} ambiguous call references resolved to multiple candidates"))
+    rows.push(ins_check("capped", if idx.capped == 0u64 { "ok" } else { "warn" }, "${idx.capped} references truncated at fan-out cap ${MAX_FANOUT}"))
+    rows.push(ins_check("dead_defs", if dead == 0u64 { "ok" } else { "info" }, "${dead} unreferenced private functions (heuristic)"))
+    rows.push(ins_check("zero_def_files", if zero_def_files == 0u64 { "ok" } else { "info" }, "${zero_def_files} source files with no indexed definitions"))
+    rows.push(ins_check("empty_files", if empty_files == 0u64 { "ok" } else { "info" }, "${empty_files} source files with empty text"))
+    rows.push(ins_check("git_available", if git_ok { "ok" } else { "warn" }, if git_ok { "git available for history answers in root" } else { "git unavailable; history answers will report errors" }))
+    rows
+}
+
+/// Workspace/index health checks, including git availability, as XML.
+pub fn doctor_xml(idx: Index, root: str) -> str needs { std.sys.Process } {
+    let git_ok: bool = git_available(root)
+    let rows: Vec<InsCheck> = ins_doctor_rows(idx, git_ok)
+    let ok: u64 = 0u64
+    let warn: u64 = 0u64
+    let info: u64 = 0u64
+    for r in rows {
+        if r.status == "ok" { ok += 1u64 }
+        else if r.status == "warn" { warn += 1u64 }
+        else { info += 1u64 }
+    }
+    let out: str = ""
+    out.push("<doctor schema='bleedwire.doctor/v1' root='${xml_escape(root)}' check_count='${rows.len()}' ok='${ok}' warn='${warn}' info='${info}' counts_floor='1'>\n")
+    for i in 0..rows.len() {
+        let r: InsCheck = rows[i]
+        out.push("<check name='${xml_escape(r.name)}' status='${xml_escape(r.status)}' detail='${xml_escape(r.detail)}'/>\n")
+    }
+    out.push("</doctor>\n")
+    out
+}
+
+/// Workspace/index health checks, including git availability, as JSON.
+pub fn doctor_json(idx: Index, root: str) -> str needs { std.sys.Process } {
+    let git_ok: bool = git_available(root)
+    let rows: Vec<InsCheck> = ins_doctor_rows(idx, git_ok)
+    let ok: u64 = 0u64
+    let warn: u64 = 0u64
+    let info: u64 = 0u64
+    for r in rows {
+        if r.status == "ok" { ok += 1u64 }
+        else if r.status == "warn" { warn += 1u64 }
+        else { info += 1u64 }
+    }
+    let out: str = "{\"schema\":\"bleedwire.doctor/v1\",\"root\":${json_escape(root)},\"check_count\":${rows.len()},\"ok\":${ok},\"warn\":${warn},\"info\":${info},\"counts_floor\":1,\"checks\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: InsCheck = rows[i]
+        out.push("{\"name\":${json_escape(r.name)},\"status\":${json_escape(r.status)},\"detail\":${json_escape(r.detail)}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Skipped files/dirs disclosure
+
+/// One source path skipped by the host crawl, with the reason it was skipped.
+pub struct SkipItem {
+    pub path: str,
+    pub reason: str,
+}
+
+priv struct InsSkipRow {
+    reason: str,
+    path: str,
+}
+
+impl std.Eq for InsSkipRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.reason == b.reason && a.path == b.path }
+}
+
+impl std.Ord for InsSkipRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.reason != b.reason { return std.Ord.cmp(a.reason, b.reason) }
+        std.Ord.cmp(a.path, b.path)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct InsSkipGroup {
+    reason: str,
+    paths: Vec<str>,
+}
+
+priv fn ins_skip_rows(items: Vec<SkipItem>) -> Vec<InsSkipRow> {
+    let rows: Vec<InsSkipRow> = Vec.with_capacity<InsSkipRow>(items.len())
+    for it in items {
+        rows.push(InsSkipRow { reason: it.reason.clone(), path: it.path.clone() })
+    }
+    rows.sort()
+    rows
+}
+
+priv fn ins_skip_groups(items: Vec<SkipItem>) -> Vec<InsSkipGroup> {
+    let rows: Vec<InsSkipRow> = ins_skip_rows(items)
+    let groups: Vec<InsSkipGroup> = Vec.new()
+    for i in 0..rows.len() {
+        let r: InsSkipRow = rows[i]
+        if groups.len() > 0u64 && groups[groups.len() - 1u64].reason == r.reason {
+            groups[groups.len() - 1u64].paths.push(r.path.clone())
+        } else {
+            let paths: Vec<str> = Vec.new()
+            paths.push(r.path.clone())
+            groups.push(InsSkipGroup { reason: r.reason.clone(), paths })
+        }
+    }
+    groups
+}
+
+/// Disclosed skipped files/dirs grouped by reason (sorted), as XML.
+pub fn skipped_xml(skipped: Vec<SkipItem>) -> str {
+    let groups: Vec<InsSkipGroup> = ins_skip_groups(skipped)
+    let count: u64 = 0u64
+    for g in groups { count += g.paths.len() }
+    if count == 0u64 {
+        return "<skipped schema='bleedwire.skipped/v1' count='0' reasons='0' counts_floor='1'/>\n"
+    }
+    let out: str = ""
+    out.push("<skipped schema='bleedwire.skipped/v1' count='${count}' reasons='${groups.len()}' counts_floor='1'>\n")
+    for gi in 0..groups.len() {
+        let g: InsSkipGroup = groups[gi]
+        out.push("<reason r='${xml_escape(g.reason)}' count='${g.paths.len()}'>\n")
+        for pi in 0..g.paths.len() {
+            out.push("<item p='${xml_escape(g.paths[pi])}'/>\n")
+        }
+        out.push("</reason>\n")
+    }
+    out.push("</skipped>\n")
+    out
+}
+
+/// Disclosed skipped files/dirs grouped by reason (sorted), as JSON.
+pub fn skipped_json(skipped: Vec<SkipItem>) -> str {
+    let groups: Vec<InsSkipGroup> = ins_skip_groups(skipped)
+    let count: u64 = 0u64
+    for g in groups { count += g.paths.len() }
+    let out: str = "{\"schema\":\"bleedwire.skipped/v1\",\"count\":${count},\"reasons\":${groups.len()},\"counts_floor\":1,\"groups\":["
+    for gi in 0..groups.len() {
+        if gi > 0u64 { out.push(",") }
+        let g: InsSkipGroup = groups[gi]
+        out.push("{\"reason\":${json_escape(g.reason)},\"count\":${g.paths.len()},\"paths\":[")
+        for pi in 0..g.paths.len() {
+            if pi > 0u64 { out.push(",") }
+            out.push(json_escape(g.paths[pi]))
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Graph query
+
+priv const INS_GQ_DISCLOSURE: str = "counts are call-graph floors; a zero means none found, never none exists"
+
+priv struct InsGqParsed {
+    ok: bool,
+    kind: str,
+    error: str,
+    args: Vec<str>,
+    depth: u64,
+}
+
+priv struct InsGqRow {
+    id: u64,
+    sites: Vec<u64>,
+    depth: u64,
+    step: u64,
+    via_line: u64,
+}
+
+priv struct InsGqResult {
+    kind: str,
+    found: bool,
+    error: str,
+    defs: u64,
+    rows: Vec<InsGqRow>,
+    hops: u64,
+    max_depth: u64,
+}
+
+@derive(Copy)
+priv struct InsDepthItem {
+    depth: u64,
+    key: u64,
+    id: u64,
+}
+
+impl std.Eq for InsDepthItem {
+    @inline fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+impl std.Ord for InsDepthItem {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.depth != b.depth { return if a.depth < b.depth { Ordering.Less } else { Ordering.Greater } }
+        if a.key != b.key { return if a.key < b.key { Ordering.Less } else { Ordering.Greater } }
+        if a.id < b.id { Ordering.Less } else if a.id > b.id { Ordering.Greater } else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn ins_gq_parse_error(kind: str, error: str) -> InsGqParsed {
+    InsGqParsed { ok: false, kind: kind.clone(), error: error.clone(), args: Vec.new<str>(), depth: 64u64 }
+}
+
+priv fn ins_gq_known_form(head: str) -> bool {
+    head == "callers" || head == "callees" || head == "impact" || head == "path"
+        || head == "dead" || head == "defs"
+}
+
+priv fn ins_gq_valid_head(head: str) -> bool {
+    if head.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < head.len() {
+        let b: u8 = head.byte(i)
+        let letter: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit: bool = b >= '0' && b <= '9'
+        if !(letter || digit || b == '_' || b == '-') { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ins_gq_valid_name(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ins_gq_valid_pattern(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if ins_control_byte(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ins_gq_unwrap(s: str) -> str {
+    let cur: str = s.trim().clone()
+    loop {
+        let n: u64 = cur.len()
+        if n < 2u64 || cur.byte(0u64) != '(' || cur.byte(n - 1u64) != ')' {
+            return cur
+        }
+        let depth: u64 = 0u64
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < n {
+            let b: u8 = cur.byte(k)
+            if b == '(' {
+                depth += 1u64
+            } else if b == ')' {
+                if depth == 0u64 { ok = false; break }
+                depth -= 1u64
+                if depth == 0u64 && k + 1u64 < n { ok = false; break }
+            }
+            k += 1u64
+        }
+        if !ok || depth != 0u64 { return cur }
+        cur = cur[1u64..n - 1u64].trim().clone()
+    }
+    cur
+}
+
+priv fn ins_gq_parse(expr: str) -> InsGqParsed {
+    let text: str = expr.trim().clone()
+    if text.len() == 0u64 { return ins_gq_parse_error("invalid", "unparseable") }
+    let open: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '(' {
+            open = i
+            break
+        }
+        i += 1u64
+    }
+    if open == u64.MAX {
+        let head0: str = text.trim().clone()
+        if !ins_gq_valid_head(head0) { return ins_gq_parse_error("invalid", "unparseable") }
+        let low0: str = ascii_lower(head0)
+        if ins_gq_known_form(low0) { return ins_gq_parse_error(low0, "unparseable") }
+        return ins_gq_parse_error("unknown", "unknown-form")
+    }
+    let head_raw: str = text[0u64..open].trim().clone()
+    if !ins_gq_valid_head(head_raw) { return ins_gq_parse_error("invalid", "unparseable") }
+    let head: str = ascii_lower(head_raw)
+    if !ins_gq_known_form(head) { return ins_gq_parse_error("unknown", "unknown-form") }
+    if text.byte(text.len() - 1u64) != ')' { return ins_gq_parse_error(head, "unparseable") }
+    let depth: u64 = 0u64
+    let j: u64 = open
+    let balanced: bool = true
+    while j < text.len() {
+        let b: u8 = text.byte(j)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            if depth == 0u64 {
+                balanced = false
+                break
+            }
+            depth -= 1u64
+            if depth == 0u64 && j + 1u64 < text.len() {
+                balanced = false
+                break
+            }
+        }
+        j += 1u64
+    }
+    if !balanced || depth != 0u64 { return ins_gq_parse_error(head, "unparseable") }
+    let inner: str = text[open + 1u64..text.len() - 1u64].clone()
+    let args: Vec<str> = Vec.new()
+    let core: str = inner.trim().clone()
+    if core.len() > 0u64 {
+        let seg_start: u64 = 0u64
+        let pdepth: u64 = 0u64
+        let broken: bool = false
+        let k: u64 = 0u64
+        while k < inner.len() {
+            let b: u8 = inner.byte(k)
+            if b == '(' {
+                pdepth += 1u64
+            } else if b == ')' {
+                if pdepth == 0u64 {
+                    broken = true
+                    break
+                }
+                pdepth -= 1u64
+            } else if b == ',' && pdepth == 0u64 {
+                let part: str = inner[seg_start..k].trim().clone()
+                if part.len() == 0u64 {
+                    broken = true
+                    break
+                }
+                args.push(ins_gq_unwrap(part))
+                seg_start = k + 1u64
+            }
+            k += 1u64
+        }
+        if !broken && pdepth == 0u64 {
+            let last_part: str = inner[seg_start..inner.len()].trim().clone()
+            if last_part.len() == 0u64 {
+                broken = true
+            } else {
+                args.push(ins_gq_unwrap(last_part))
+            }
+        } else {
+            broken = true
+        }
+        if broken { return ins_gq_parse_error(head, "unparseable") }
+        for a in args {
+            if a.len() == 0u64 { return ins_gq_parse_error(head, "missing-arg") }
+        }
+    }
+    if head == "dead" {
+        if args.len() != 0u64 { return ins_gq_parse_error(head, "bad-arity") }
+        return InsGqParsed { ok: true, kind: head.clone(), error: "", args, depth: 64u64 }
+    }
+    if head == "callers" || head == "callees" {
+        if args.len() != 1u64 { return ins_gq_parse_error(head, "bad-arity") }
+        if !ins_gq_valid_name(args[0]) { return ins_gq_parse_error(head, "bad-arg") }
+        return InsGqParsed { ok: true, kind: head.clone(), error: "", args, depth: 64u64 }
+    }
+    if head == "impact" {
+        if args.len() != 1u64 && args.len() != 2u64 { return ins_gq_parse_error(head, "bad-arity") }
+        if !ins_gq_valid_name(args[0]) { return ins_gq_parse_error(head, "bad-arg") }
+        let mut_depth: u64 = 64u64
+        if args.len() == 2u64 {
+            let ds: str = args[1].trim().clone()
+            if ds.len() == 0u64 { return ins_gq_parse_error(head, "bad-depth") }
+            let di: u64 = 0u64
+            while di < ds.len() {
+                let b: u8 = ds.byte(di)
+                if b < '0' || b > '9' { return ins_gq_parse_error(head, "bad-depth") }
+                di += 1u64
+            }
+            let parsed_depth: Option<u64> = try {
+                Option.Some(std.num.parse_u64(ds)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+            if parsed_depth is Option.None { return ins_gq_parse_error(head, "bad-depth") }
+            mut_depth = parsed_depth ?? 64u64
+            args[1] = ds
+        }
+        return InsGqParsed { ok: true, kind: head.clone(), error: "", args, depth: mut_depth }
+    }
+    if head == "path" {
+        if args.len() != 2u64 { return ins_gq_parse_error(head, "bad-arity") }
+        if !ins_gq_valid_name(args[0]) || !ins_gq_valid_name(args[1]) {
+            return ins_gq_parse_error(head, "bad-arg")
+        }
+        return InsGqParsed { ok: true, kind: head.clone(), error: "", args, depth: 64u64 }
+    }
+    if head == "defs" {
+        if args.len() != 1u64 { return ins_gq_parse_error(head, "bad-arity") }
+        if !ins_gq_valid_pattern(args[0]) { return ins_gq_parse_error(head, "bad-arg") }
+        return InsGqParsed { ok: true, kind: head.clone(), error: "", args, depth: 64u64 }
+    }
+    ins_gq_parse_error(head, "unparseable")
+}
+
+priv fn ins_gq_error_result(kind: str, error: str) -> InsGqResult {
+    InsGqResult {
+        kind: kind.clone(),
+        found: false,
+        error: error.clone(),
+        defs: 0u64,
+        rows: Vec.new<InsGqRow>(),
+        hops: 0u64,
+        max_depth: 0u64,
+    }
+}
+
+priv fn ins_gq_plain_row(id: u64) -> InsGqRow {
+    InsGqRow {
+        id,
+        sites: Vec.new<u64>(),
+        depth: 0u64,
+        step: 0u64,
+        via_line: 0u64,
+    }
+}
+
+priv fn ins_edge_line(idx: Index, from: u64, to: u64) -> u64 {
+    let best: u64 = 0u64
+    for s in idx.sites {
+        if s.from == from && s.to == to {
+            if best == 0u64 || s.line < best { best = s.line }
+        }
+    }
+    best
+}
+
+priv fn ins_gq_compute(idx: Index, expr: str) -> InsGqResult {
+    let p: InsGqParsed = ins_gq_parse(expr)
+    if !p.ok { return ins_gq_error_result(p.kind, p.error) }
+    if p.kind == "dead" {
+        let ids: Vec<u64> = dead_defs(idx)
+        let ordered: Vec<u64> = source_order(idx, ids)
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(ordered.len())
+        for id in ordered { rows.push(ins_gq_plain_row(id)) }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: 0u64, rows, hops: 0u64, max_depth: 0u64 }
+    }
+    if p.kind == "defs" {
+        let needle: str = ascii_lower(p.args[0].clone())
+        let matched: Vec<u64> = Vec.new()
+        for i in 0..idx.defs.len() {
+            let d: Def = idx.defs[i]
+            if ascii_lower(d.name).contains(needle)
+                || ascii_lower(d.final_name).contains(needle)
+                || ascii_lower(d.ns).contains(needle) {
+                matched.push(i)
+            }
+        }
+        if matched.len() == 0u64 {
+            return ins_gq_error_result(p.kind, "no-match")
+        }
+        let ordered: Vec<u64> = source_order(idx, matched)
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(ordered.len())
+        for id in ordered { rows.push(ins_gq_plain_row(id)) }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: rows.len(), rows, hops: 0u64, max_depth: 0u64 }
+    }
+    if p.kind == "callers" {
+        let name: str = p.args[0].clone()
+        let ids: Vec<u64> = find_defs(idx, name)
+        if ids.len() == 0u64 { return ins_gq_error_result(p.kind, "no-definition") }
+        let call_rows: Vec<CallerRow> = caller_rows(idx, ids.clone())
+        let row_ids: Vec<u64> = Vec.with_capacity<u64>(call_rows.len())
+        let pos: Map<u64, u64> = Map.with_capacity<u64, u64>(call_rows.len())
+        for i in 0..call_rows.len() {
+            row_ids.push(call_rows[i].def_id)
+            pos.insert(call_rows[i].def_id, i)
+        }
+        let ordered: Vec<u64> = source_order(idx, row_ids)
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(ordered.len())
+        for oi in 0..ordered.len() {
+            let id: u64 = ordered[oi]
+            let mut_lines: Vec<u64> = Vec.new()
+            if pos.lookup(id) is Option.Some(ri) { mut_lines = call_rows[ri].lines.clone() }
+            mut_lines.sort()
+            let r: InsGqRow = InsGqRow { id, sites: mut_lines, depth: 0u64, step: 0u64, via_line: 0u64 }
+            rows.push(r)
+        }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: ids.len(), rows, hops: 0u64, max_depth: 0u64 }
+    }
+    if p.kind == "callees" {
+        let name: str = p.args[0].clone()
+        let ids: Vec<u64> = find_defs(idx, name)
+        if ids.len() == 0u64 { return ins_gq_error_result(p.kind, "no-definition") }
+        let callees: Vec<u64> = Vec.new()
+        for t in ids {
+            for c in idx.out_adj[t] {
+                if !ins_contains_u64(callees, c) { callees.push(c) }
+            }
+        }
+        let ordered: Vec<u64> = source_order(idx, callees)
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(ordered.len())
+        for id in ordered { rows.push(ins_gq_plain_row(id)) }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: ids.len(), rows, hops: 0u64, max_depth: 0u64 }
+    }
+    if p.kind == "impact" {
+        let name: str = p.args[0].clone()
+        let depth: u64 = p.depth
+        let ids: Vec<u64> = find_defs(idx, name)
+        if ids.len() == 0u64 { return ins_gq_error_result(p.kind, "no-definition") }
+        let imp: Vec<ImpactRow> = impact_rows(idx, ids.clone(), depth)
+        let items: Vec<InsDepthItem> = Vec.with_capacity<InsDepthItem>(imp.len())
+        for r in imp {
+            let key: u64 = if idx.rank[r.def_id] > 0.0f64 { u64.MAX - score_key(idx.rank[r.def_id]) } else { u64.MAX }
+            items.push(InsDepthItem { depth: r.depth, key, id: r.def_id })
+        }
+        items.sort()
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(items.len())
+        for it in items {
+            let r: InsGqRow = InsGqRow {
+                id: it.id,
+                sites: Vec.new<u64>(),
+                depth: it.depth,
+                step: 0u64,
+                via_line: 0u64,
+            }
+            rows.push(r)
+        }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: ids.len(), rows, hops: 0u64, max_depth: depth }
+    }
+    if p.kind == "path" {
+        let a_name: str = p.args[0].clone()
+        let b_name: str = p.args[1].clone()
+        let a_ids: Vec<u64> = find_defs(idx, a_name)
+        let b_ids: Vec<u64> = find_defs(idx, b_name)
+        if a_ids.len() == 0u64 || b_ids.len() == 0u64 {
+            return ins_gq_error_result(p.kind, "no-definition")
+        }
+        let src: u64 = a_ids[0]
+        let dst: u64 = b_ids[0]
+        let n: u64 = idx.defs.len()
+        let parent: Vec<u64> = Vec.filled(n, u64.MAX)
+        let seen: Vec<bool> = Vec.filled(n, false)
+        let queue: Vec<u64> = Vec.new()
+        seen[src] = true
+        parent[src] = src
+        queue.push(src)
+        let mut_head: u64 = 0u64
+        let mut_found: bool = src == dst
+        let budget: u64 = 200000u64
+        let popped: u64 = 0u64
+        while mut_head < queue.len() && !mut_found {
+            if popped >= budget { break }
+            let u: u64 = queue[mut_head]
+            mut_head += 1u64
+            popped += 1u64
+            for v in idx.out_adj[u] {
+                if !seen[v] {
+                    seen[v] = true
+                    parent[v] = u
+                    queue.push(v)
+                    if v == dst {
+                        mut_found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !mut_found {
+            return ins_gq_error_result(p.kind, "no-path")
+        }
+        let rev: Vec<u64> = Vec.new()
+        rev.push(dst)
+        let walk: u64 = dst
+        while walk != src {
+            let par: u64 = parent[walk]
+            if par == u64.MAX { break }
+            rev.push(par)
+            walk = par
+        }
+        let plen: u64 = rev.len()
+        let rows: Vec<InsGqRow> = Vec.with_capacity<InsGqRow>(plen)
+        for d in 0..plen {
+            let id: u64 = rev[plen - 1u64 - d]
+            let via: u64 = if d == 0u64 { 0u64 } else { ins_edge_line(idx, rev[plen - d], id) }
+            let r: InsGqRow = InsGqRow {
+                id,
+                sites: Vec.new<u64>(),
+                depth: 0u64,
+                step: d,
+                via_line: via,
+            }
+            rows.push(r)
+        }
+        let hops: u64 = if plen > 0u64 { plen - 1u64 } else { 0u64 }
+        return InsGqResult { kind: p.kind, found: true, error: "", defs: a_ids.len() + b_ids.len(), rows, hops, max_depth: 0u64 }
+    }
+    ins_gq_error_result("invalid", "unparseable")
+}
+
+priv fn ins_gq_row_xml(idx: Index, kind: str, row: InsGqRow) -> str {
+    let d: Def = idx.defs[row.id]
+    let out: str = "<r t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}'"
+    if kind == "callers" {
+        out.push(" sites='")
+        for i in 0..row.sites.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("${row.sites[i]}")
+        }
+        out.push("'")
+    } else if kind == "impact" {
+        out.push(" depth='${row.depth}'")
+    } else if kind == "path" {
+        out.push(" step='${row.step}' via_line='${row.via_line}'")
+    }
+    out.push("/>\n")
+    out
+}
+
+priv fn ins_gq_row_json(idx: Index, kind: str, row: InsGqRow) -> str {
+    let d: Def = idx.defs[row.id]
+    let out: str = "{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line}"
+    if kind == "callers" {
+        out.push(",\"sites\":[")
+        for i in 0..row.sites.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("${row.sites[i]}")
+        }
+        out.push("]")
+    } else if kind == "impact" {
+        out.push(",\"depth\":${row.depth}")
+    } else if kind == "path" {
+        out.push(",\"step\":${row.step},\"via_line\":${row.via_line}")
+    }
+    out.push("}")
+    out
+}
+
+/// Tiny call-graph query language answer, as XML.
+pub fn graph_query_xml(idx: Index, expr: str) -> str {
+    let r: InsGqResult = ins_gq_compute(idx, expr)
+    let found: str = if r.found { "1" } else { "0" }
+    let shown_expr: str = ins_single_line(expr)
+    let out: str = ""
+    out.push("<graph-query schema='bleedwire.graph-query/v1' expr='${xml_escape(shown_expr)}' kind='${xml_escape(r.kind)}' found='${found}' count='${r.rows.len()}' defs='${r.defs}'")
+    if r.kind == "path" {
+        out.push(" hops='${r.hops}' nodes='${r.rows.len()}'")
+    }
+    if r.kind == "impact" {
+        out.push(" max_depth='${r.max_depth}'")
+    }
+    if r.error.len() > 0u64 {
+        out.push(" error='${xml_escape(r.error)}'")
+    }
+    out.push(" counts_floor='1' disclosure='${xml_escape(INS_GQ_DISCLOSURE)}'>\n")
+    for i in 0..r.rows.len() {
+        out.push(ins_gq_row_xml(idx, r.kind, r.rows[i]))
+    }
+    out.push("</graph-query>\n")
+    out
+}
+
+/// Tiny call-graph query language answer, as JSON.
+pub fn graph_query_json(idx: Index, expr: str) -> str {
+    let r: InsGqResult = ins_gq_compute(idx, expr)
+    let found: str = if r.found { "1" } else { "0" }
+    let shown_expr: str = ins_single_line(expr)
+    let out: str = "{\"schema\":\"bleedwire.graph-query/v1\",\"expr\":${json_escape(shown_expr)},\"kind\":${json_escape(r.kind)},\"found\":${found},\"count\":${r.rows.len()},\"defs\":${r.defs}"
+    if r.kind == "path" {
+        out.push(",\"hops\":${r.hops},\"nodes\":${r.rows.len()}")
+    }
+    if r.kind == "impact" {
+        out.push(",\"max_depth\":${r.max_depth}")
+    }
+    if r.error.len() > 0u64 {
+        out.push(",\"error\":${json_escape(r.error)}")
+    }
+    out.push(",\"counts_floor\":1,\"disclosure\":${json_escape(INS_GQ_DISCLOSURE)},\"rows\":[")
+    for i in 0..r.rows.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ins_gq_row_json(idx, r.kind, r.rows[i]))
+    }
+    out.push("]}\n")
+    out
+}

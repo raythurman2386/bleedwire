@@ -1,0 +1,1437 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Git-backed history answers (hotspots, co-change, owners, PR context) and
+/// quality snapshot/delta answers over a bleedwire index. Every git call goes
+/// through `std.sys.Process`; a missing git, a bad directory, or a repository
+/// with no usable history renders a deterministic error answer instead of trapping.
+namespace bleedwire
+
+priv const HIST_COMMIT_CAP: u64 = 500u64
+priv const HIST_COCHANGE_CAP: u64 = 300u64
+priv const HIST_DEFAULT_LIMIT: u64 = 20u64
+priv const HIST_OWNER_TOP: u64 = 10u64
+priv const HIST_QUALITY_SCHEMA: str = "bleedwire.quality/v1"
+priv const HIST_DELTA_SCHEMA: str = "bleedwire.quality-delta/v1"
+priv const HIST_RISK_CHURN: u64 = 100u64
+priv const HIST_RISK_COMMITS: u64 = 10u64
+priv const HIST_RISK_CALLERS: u64 = 5u64
+
+// ---------------------------------------------------------------------------------------------
+// Git command helpers
+
+/// Build a `git` command for `root` (via `-C`, omitted when `root` is empty) and `args`.
+priv fn hist_git_command(root: str, args: [str]) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("git")
+    let all: Vec<str> = Vec.with_capacity(args.len() + 2u64)
+    if root.len() > 0u64 {
+        all.push("-C")
+        all.push(root.clone())
+    }
+    for i in 0..args.len() {
+        all.push(args[i].clone())
+    }
+    cmd.args = all
+    cmd
+}
+
+/// Run `git` in `root` and return captured stdout only when the child exits zero and was spawned.
+/// A missing git executable, an invalid directory, or a nonzero exit answers `Option.None`.
+pub fn git_output(root: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = hist_git_command(root, args)
+    let out: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if out is Option.Some(o) {
+        if o.status == (std.sys.Exit.Code { code: 0 }) {
+            return Option.Some(o.stdout.clone())
+        }
+    }
+    Option.None
+}
+
+/// Whether `git` can be executed with `root` as its working directory and answers the version query.
+pub fn git_available(root: str) -> bool needs { std.sys.Process } {
+    if git_output(root, ["--version"]) is Option.Some(v) {
+        return v.trim().starts_with("git version")
+    }
+    false
+}
+
+/// The repository top-level directory containing `path`, or `Option.None` when `path` is not
+/// inside a git checkout or git is unavailable. A file path is retried through its parent.
+pub fn git_root(path: str) -> Option<str> needs { std.sys.Process } {
+    if path.len() == 0u64 {
+        return Option.None
+    }
+    let direct: Option<str> = git_output(path, ["rev-parse", "--show-toplevel"])
+    if direct is Option.Some(v) {
+        let t: str = v.trim().clone()
+        if t.len() > 0u64 {
+            return Option.Some(t)
+        }
+    }
+    let parent: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    if parent is Option.Some(p) {
+        let up: Option<str> = git_output(p, ["rev-parse", "--show-toplevel"])
+        if up is Option.Some(v2) {
+            let t2: str = v2.trim().clone()
+            if t2.len() > 0u64 {
+                return Option.Some(t2)
+            }
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared parsing / metrics
+
+priv fn hist_parse_u64_or0(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+}
+
+priv struct HistChurnRow {
+    path: str,
+    added: u64,
+    deleted: u64,
+    commits: u64,
+}
+
+priv struct HistChurnData {
+    rows: Vec<HistChurnRow>,
+    commits: u64,
+}
+
+/// Parse `git log --numstat --format=@@@%H` output into per-path churn totals plus commit count.
+priv fn hist_load_churn(root: str) -> Option<HistChurnData> needs { std.sys.Process } {
+    let args: Vec<str> = ["log", "--numstat", "--format=@@@%H", "-n", "${HIST_COMMIT_CAP}"]
+    let raw: Option<str> = git_output(root, args.view_of())
+    if raw is Option.None {
+        return Option.None
+    }
+    let text: str = raw ?? ""
+    let rows: Vec<HistChurnRow> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    let commits: u64 = 0u64
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim().clone()
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.starts_with("@@@") {
+            commits = commits + 1u64
+            continue
+        }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let path: str = parts[2].clone()
+        let added: u64 = hist_parse_u64_or0(parts[0])
+        let deleted: u64 = hist_parse_u64_or0(parts[1])
+        if index.lookup_str(path) is Option.Some(ix) {
+            rows[ix].added = rows[ix].added + added
+            rows[ix].deleted = rows[ix].deleted + deleted
+            rows[ix].commits = rows[ix].commits + 1u64
+        } else {
+            let nx: u64 = rows.len()
+            rows.push(HistChurnRow { path: path.clone(), added, deleted, commits: 1u64 })
+            index.insert(path.clone(), nx)
+        }
+    }
+    Option.Some(HistChurnData { rows, commits })
+}
+
+priv fn hist_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn hist_is_cc_word(w: str) -> bool {
+    w == "if" || w == "match" || w == "for" || w == "while" || w == "loop" || w == "catch"
+}
+
+/// Approximate cyclomatic complexity of one source line: decision keywords plus `&&` / `||`.
+/// Strings, char literals and `//` comments on the line are skipped; this is a heuristic, not a parse.
+priv fn hist_cc_line(line: str) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let cc: u64 = 0u64
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            break
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                let q: u8 = line.byte(i)
+                if q == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if q == '"' {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let q: u8 = line.byte(i)
+                if q == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if q == '\'' {
+                    break
+                }
+            }
+            continue
+        }
+        if hist_is_ident_byte(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && hist_is_ident_byte(line.byte(i)) {
+                i += 1u64
+            }
+            let w: str = line[start..i].clone()
+            if hist_is_cc_word(w) {
+                cc = cc + 1u64
+            }
+            continue
+        }
+        if b == '&' && i + 1u64 < n && line.byte(i + 1u64) == '&' {
+            cc = cc + 1u64
+            i += 2u64
+            continue
+        }
+        if b == '|' && i + 1u64 < n && line.byte(i + 1u64) == '|' {
+            cc = cc + 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    cc
+}
+
+/// Per-file prefix sums of approximate line complexity; `pref[k]` is the sum over the first k lines.
+priv fn hist_cc_prefix(idx: Index) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(idx.files.len())
+    for fi in 0..idx.files.len() {
+        let text: str = idx.files[fi].text.clone()
+        let lines: Vec<str> = text.split("\n")
+        let pref: Vec<u64> = Vec.with_capacity(lines.len() + 1u64)
+        pref.push(0u64)
+        let acc: u64 = 0u64
+        for j in 0..lines.len() {
+            acc = acc + hist_cc_line(lines[j])
+            pref.push(acc)
+        }
+        out.push(pref)
+    }
+    out
+}
+
+/// Approximate complexity over the inclusive 1-based line range `[line..end_line]` of a file.
+priv fn hist_def_cc(pref: [u64], line: u64, end_line: u64) -> u64 {
+    let n: u64 = pref.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let total: u64 = n - 1u64
+    let lo0: u64 = if line > 0u64 { line - 1u64 } else { 0u64 }
+    let lo: u64 = if lo0 > total { total } else { lo0 }
+    let hi0: u64 = if end_line < line { line } else { end_line }
+    let hi: u64 = if hi0 > total { total } else { hi0 }
+    if hi > lo {
+        pref[hi] - pref[lo]
+    } else {
+        0u64
+    }
+}
+
+priv struct HistFileStats {
+    index: Map<str, u64>,
+    defs: Vec<u64>,
+    edges: Vec<u64>,
+    max_cc: Vec<u64>,
+}
+
+/// Join index metrics per file: definition count, call-site edge count and max approx complexity.
+priv fn hist_file_stats(idx: Index) -> HistFileStats {
+    let nf: u64 = idx.files.len()
+    let index: Map<str, u64> = Map.new()
+    for fi in 0..nf {
+        index.insert(idx.files[fi].path.clone(), fi)
+    }
+    let defs: Vec<u64> = Vec.filled(nf, 0u64)
+    let edges: Vec<u64> = Vec.filled(nf, 0u64)
+    let max_cc: Vec<u64> = Vec.filled(nf, 0u64)
+    let prefix: Vec<Vec<u64>> = hist_cc_prefix(idx)
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if index.lookup_str(d.path) is Option.Some(fi) {
+            defs[fi] = defs[fi] + 1u64
+            edges[fi] = edges[fi] + idx.out_adj[i].len()
+            let cc: u64 = hist_def_cc(prefix[fi].view_of(), d.line, d.end_line)
+            if cc > max_cc[fi] {
+                max_cc[fi] = cc
+            }
+        }
+    }
+    HistFileStats { index, defs, edges, max_cc }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hotspots
+
+priv struct HistHotRow {
+    path: str,
+    added: u64,
+    deleted: u64,
+    churn: u64,
+    commits: u64,
+    defs: u64,
+    edges: u64,
+    max_cc: u64,
+}
+
+impl std.Eq for HistHotRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.path == b.path }
+}
+
+impl std.Ord for HistHotRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.churn != b.churn {
+            return if a.churn > b.churn { Ordering.Less } else { Ordering.Greater }
+        }
+        std.Ord.cmp(a.path, b.path)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn hist_hotspot_rows(idx: Index, data: HistChurnData) -> Vec<HistHotRow> {
+    let stats: HistFileStats = hist_file_stats(idx)
+    let out: Vec<HistHotRow> = Vec.with_capacity(data.rows.len())
+    for i in 0..data.rows.len() {
+        let r: HistChurnRow = data.rows[i]
+        let churn: u64 = r.added + r.deleted
+        let defs: u64 = 0u64
+        let edges: u64 = 0u64
+        let max_cc: u64 = 0u64
+        if stats.index.lookup_str(r.path) is Option.Some(fi) {
+            out.push(HistHotRow {
+                path: r.path.clone(),
+                added: r.added,
+                deleted: r.deleted,
+                churn,
+                commits: r.commits,
+                defs: stats.defs[fi],
+                edges: stats.edges[fi],
+                max_cc: stats.max_cc[fi],
+            })
+        } else {
+            out.push(HistHotRow {
+                path: r.path.clone(),
+                added: r.added,
+                deleted: r.deleted,
+                churn,
+                commits: r.commits,
+                defs,
+                edges,
+                max_cc,
+            })
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn hist_limit(limit: u64) -> u64 {
+    if limit == 0u64 { HIST_DEFAULT_LIMIT } else { limit }
+}
+
+/// File churn hotspots from the last 500 commits, joined to index definitions, call edges and
+/// approximate max complexity, ranked by churn (added + deleted) then path.
+pub fn hotspots_xml(idx: Index, root: str, limit: u64) -> str needs { std.sys.Process } {
+    if !git_available(root) {
+        return "<hotspots error='git-unavailable' count='0'/>\n"
+    }
+    let data: Option<HistChurnData> = hist_load_churn(root)
+    if data is Option.Some(cd) {
+        let rows: Vec<HistHotRow> = hist_hotspot_rows(idx, cd)
+        let lim: u64 = hist_limit(limit)
+        let shown: u64 = if lim < rows.len() { lim } else { rows.len() }
+        let out: str = ""
+        out.push("<hotspots root='${xml_escape(root)}' commits_scanned='${cd.commits}' commit_cap='${HIST_COMMIT_CAP}' count='${shown}' total='${rows.len()}' counts_floor='1'>\n")
+        for i in 0..shown {
+            let r: HistHotRow = rows[i]
+            out.push("<hot p='${xml_escape(r.path)}' added='${r.added}' deleted='${r.deleted}' churn='${r.churn}' commits='${r.commits}' defs='${r.defs}' edges='${r.edges}' max_cc='${r.max_cc}'/>\n")
+        }
+        out.push("</hotspots>\n")
+        return out
+    }
+    "<hotspots error='git-unavailable' count='0'/>\n"
+}
+
+/// JSON mirror of `hotspots_xml`.
+pub fn hotspots_json(idx: Index, root: str, limit: u64) -> str needs { std.sys.Process } {
+    if !git_available(root) {
+        return "{\"schema\":\"bleedwire.hotspots/v1\",\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let data: Option<HistChurnData> = hist_load_churn(root)
+    if data is Option.Some(cd) {
+        let rows: Vec<HistHotRow> = hist_hotspot_rows(idx, cd)
+        let lim: u64 = hist_limit(limit)
+        let shown: u64 = if lim < rows.len() { lim } else { rows.len() }
+        let out: str = "{\"schema\":\"bleedwire.hotspots/v1\",\"root\":${json_escape(root)},\"commits_scanned\":${cd.commits},\"commit_cap\":${HIST_COMMIT_CAP},\"count\":${shown},\"total\":${rows.len()},\"rows\":["
+        for i in 0..shown {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let r: HistHotRow = rows[i]
+            out.push("{\"p\":${json_escape(r.path)},\"added\":${r.added},\"deleted\":${r.deleted},\"churn\":${r.churn},\"commits\":${r.commits},\"defs\":${r.defs},\"edges\":${r.edges},\"max_cc\":${r.max_cc}}")
+        }
+        out.push("]}\n")
+        return out
+    }
+    "{\"schema\":\"bleedwire.hotspots/v1\",\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Co-change
+
+priv fn hist_parse_hash_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let lines: Vec<str> = text.split("\n")
+    for line in lines {
+        let t: str = line.trim().clone()
+        if t.starts_with("@@@") {
+            let tail: str = t[3u64..t.len()].clone()
+            let h: str = tail.trim().clone()
+            if h.len() > 0u64 {
+                out.push(h)
+            }
+        }
+    }
+    out
+}
+
+priv fn hist_files_linked(idx: Index, path: str, other: str) -> bool {
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].path != path {
+            continue
+        }
+        for t in idx.out_adj[i] {
+            if idx.defs[t].path == other {
+                return true
+            }
+        }
+        for c in idx.in_adj[i] {
+            if idx.defs[c].path == other {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv struct HistCoRow {
+    path: str,
+    count: u64,
+}
+
+impl std.Eq for HistCoRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.path == b.path }
+}
+
+impl std.Ord for HistCoRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.count != b.count {
+            return if a.count > b.count { Ordering.Less } else { Ordering.Greater }
+        }
+        std.Ord.cmp(a.path, b.path)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+/// Co-occurring files: files changed in the same last-300 commits as `path`, ranked by
+/// co-occurrence count then path, annotated with `linked` when a call edge joins the two files.
+pub fn cochange_xml(idx: Index, root: str, path: str, limit: u64) -> str needs { std.sys.Process } {
+    if path.len() == 0u64 {
+        return "<cochange path='' found='0' count='0'/>\n"
+    }
+    if !git_available(root) {
+        return "<cochange path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
+    }
+    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", path.clone()]
+    let raw: Option<str> = git_output(root, args.view_of())
+    if raw is Option.None {
+        return "<cochange path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
+    }
+    let hashes: Vec<str> = hist_parse_hash_lines(raw ?? "")
+    if hashes.len() == 0u64 {
+        return "<cochange path='${xml_escape(path)}' found='0' count='0'/>\n"
+    }
+    let dargs: Vec<str> = Vec.with_capacity(hashes.len() + 5u64)
+    dargs.push("log")
+    dargs.push("--name-only")
+    dargs.push("--format=@@@%H")
+    dargs.push("--no-walk=unsorted")
+    for i in 0..hashes.len() {
+        dargs.push(hashes[i].clone())
+    }
+    let detail: Option<str> = git_output(root, dargs.view_of())
+    if detail is Option.None {
+        return "<cochange path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
+    }
+    let counts: Map<str, u64> = Map.new()
+    let names: Vec<str> = Vec.new()
+    let values: Vec<u64> = Vec.new()
+    let lines: Vec<str> = (detail ?? "").split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if t.len() == 0u64 || t.starts_with("@@@") || t == path {
+            continue
+        }
+        if counts.lookup_str(t) is Option.Some(ix) {
+            values[ix] = values[ix] + 1u64
+        } else {
+            let nx: u64 = values.len()
+            names.push(t.clone())
+            values.push(1u64)
+            counts.insert(t.clone(), nx)
+        }
+    }
+    let rows: Vec<HistCoRow> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        rows.push(HistCoRow { path: names[i].clone(), count: values[i] })
+    }
+    rows.sort()
+    let lim: u64 = hist_limit(limit)
+    let shown: u64 = if lim < rows.len() { lim } else { rows.len() }
+    let out: str = ""
+    out.push("<cochange path='${xml_escape(path)}' root='${xml_escape(root)}' commits_scanned='${hashes.len()}' count='${shown}' total='${rows.len()}' counts_floor='1'>\n")
+    for i in 0..shown {
+        let r: HistCoRow = rows[i]
+        let linked_yes: bool = hist_files_linked(idx, path, r.path)
+        let linked: str = if linked_yes { "1" } else { "0" }
+        out.push("<co p='${xml_escape(r.path)}' count='${r.count}' linked='${linked}'/>\n")
+    }
+    out.push("</cochange>\n")
+    out
+}
+
+/// JSON mirror of `cochange_xml`.
+pub fn cochange_json(idx: Index, root: str, path: str, limit: u64) -> str needs { std.sys.Process } {
+    if path.len() == 0u64 {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":\"\",\"found\":0,\"count\":0,\"rows\":[]}\n"
+    }
+    if !git_available(root) {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", path.clone()]
+    let raw: Option<str> = git_output(root, args.view_of())
+    if raw is Option.None {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let hashes: Vec<str> = hist_parse_hash_lines(raw ?? "")
+    if hashes.len() == 0u64 {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"found\":0,\"count\":0,\"rows\":[]}\n"
+    }
+    let dargs: Vec<str> = Vec.with_capacity(hashes.len() + 5u64)
+    dargs.push("log")
+    dargs.push("--name-only")
+    dargs.push("--format=@@@%H")
+    dargs.push("--no-walk=unsorted")
+    for i in 0..hashes.len() {
+        dargs.push(hashes[i].clone())
+    }
+    let detail: Option<str> = git_output(root, dargs.view_of())
+    if detail is Option.None {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let counts: Map<str, u64> = Map.new()
+    let names: Vec<str> = Vec.new()
+    let values: Vec<u64> = Vec.new()
+    let lines: Vec<str> = (detail ?? "").split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if t.len() == 0u64 || t.starts_with("@@@") || t == path {
+            continue
+        }
+        if counts.lookup_str(t) is Option.Some(ix) {
+            values[ix] = values[ix] + 1u64
+        } else {
+            let nx: u64 = values.len()
+            names.push(t.clone())
+            values.push(1u64)
+            counts.insert(t.clone(), nx)
+        }
+    }
+    let rows: Vec<HistCoRow> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        rows.push(HistCoRow { path: names[i].clone(), count: values[i] })
+    }
+    rows.sort()
+    let lim: u64 = hist_limit(limit)
+    let shown: u64 = if lim < rows.len() { lim } else { rows.len() }
+    let out: str = "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"root\":${json_escape(root)},\"commits_scanned\":${hashes.len()},\"count\":${shown},\"total\":${rows.len()},\"rows\":["
+    for i in 0..shown {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let r: HistCoRow = rows[i]
+        let linked_yes: bool = hist_files_linked(idx, path, r.path)
+        let linked: u64 = if linked_yes { 1u64 } else { 0u64 }
+        out.push("{\"p\":${json_escape(r.path)},\"count\":${r.count},\"linked\":${linked}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Owners
+
+priv struct HistOwnerRow {
+    name: str,
+    commits: u64,
+    pct: u64,
+}
+
+impl std.Eq for HistOwnerRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.name == b.name }
+}
+
+impl std.Ord for HistOwnerRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.commits != b.commits {
+            return if a.commits > b.commits { Ordering.Less } else { Ordering.Greater }
+        }
+        std.Ord.cmp(a.name, b.name)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn hist_count_defs_at(idx: Index, path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].path == path {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn hist_owner_rows(text: str) -> Vec<HistOwnerRow> {
+    let counts: Map<str, u64> = Map.new()
+    let names: Vec<str> = Vec.new()
+    let values: Vec<u64> = Vec.new()
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let a: str = lines[i].trim().clone()
+        if a.len() == 0u64 {
+            continue
+        }
+        if counts.lookup_str(a) is Option.Some(ix) {
+            values[ix] = values[ix] + 1u64
+        } else {
+            let nx: u64 = values.len()
+            names.push(a.clone())
+            values.push(1u64)
+            counts.insert(a.clone(), nx)
+        }
+    }
+    let total: u64 = 0u64
+    for i in 0..values.len() {
+        total = total + values[i]
+    }
+    let rows: Vec<HistOwnerRow> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let pct: u64 = if total > 0u64 { (values[i] * 100u64 + total / 2u64) / total } else { 0u64 }
+        rows.push(HistOwnerRow { name: names[i].clone(), commits: values[i], pct })
+    }
+    rows.sort()
+    rows
+}
+
+priv fn hist_owner_total(rows: Vec<HistOwnerRow>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..rows.len() {
+        n = n + rows[i].commits
+    }
+    n
+}
+
+/// Author commit counts for `path` (last full history from `git log --format=%an`), top authors
+/// ranked by commits, and the top author's concentration percentage (`top_pct`).
+pub fn owners_xml(idx: Index, root: str, path: str) -> str needs { std.sys.Process } {
+    if path.len() == 0u64 {
+        return "<owners path='' found='0' count='0'/>\n"
+    }
+    if !git_available(root) {
+        return "<owners path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
+    }
+    let args: Vec<str> = ["log", "--format=%an", "--", path.clone()]
+    let raw: Option<str> = git_output(root, args.view_of())
+    if raw is Option.None {
+        return "<owners path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
+    }
+    let rows: Vec<HistOwnerRow> = hist_owner_rows(raw ?? "")
+    let total: u64 = hist_owner_total(rows)
+    if total == 0u64 {
+        return "<owners path='${xml_escape(path)}' root='${xml_escape(root)}' found='0' count='0' commits='0' authors='0'/>\n"
+    }
+    let defs: u64 = hist_count_defs_at(idx, path)
+    let shown: u64 = if HIST_OWNER_TOP < rows.len() { HIST_OWNER_TOP } else { rows.len() }
+    let top: str = rows[0].name.clone()
+    let top_count: u64 = rows[0].commits
+    let top_pct: u64 = rows[0].pct
+    let out: str = ""
+    out.push("<owners path='${xml_escape(path)}' root='${xml_escape(root)}' commits='${total}' authors='${rows.len()}' defs='${defs}' top='${xml_escape(top)}' top_count='${top_count}' top_pct='${top_pct}' count='${shown}' counts_floor='1'>\n")
+    for i in 0..shown {
+        let r: HistOwnerRow = rows[i]
+        out.push("<owner name='${xml_escape(r.name)}' commits='${r.commits}' pct='${r.pct}'/>\n")
+    }
+    out.push("</owners>\n")
+    out
+}
+
+/// JSON mirror of `owners_xml`.
+pub fn owners_json(idx: Index, root: str, path: str) -> str needs { std.sys.Process } {
+    if path.len() == 0u64 {
+        return "{\"schema\":\"bleedwire.owners/v1\",\"path\":\"\",\"found\":0,\"count\":0,\"rows\":[]}\n"
+    }
+    if !git_available(root) {
+        return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let args: Vec<str> = ["log", "--format=%an", "--", path.clone()]
+    let raw: Option<str> = git_output(root, args.view_of())
+    if raw is Option.None {
+        return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
+    }
+    let rows: Vec<HistOwnerRow> = hist_owner_rows(raw ?? "")
+    let total: u64 = hist_owner_total(rows)
+    if total == 0u64 {
+        return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"root\":${json_escape(root)},\"found\":0,\"count\":0,\"commits\":0,\"authors\":0,\"rows\":[]}\n"
+    }
+    let defs: u64 = hist_count_defs_at(idx, path)
+    let shown: u64 = if HIST_OWNER_TOP < rows.len() { HIST_OWNER_TOP } else { rows.len() }
+    let top: str = rows[0].name.clone()
+    let top_count: u64 = rows[0].commits
+    let top_pct: u64 = rows[0].pct
+    let out: str = "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"root\":${json_escape(root)},\"commits\":${total},\"authors\":${rows.len()},\"defs\":${defs},\"top\":${json_escape(top)},\"top_count\":${top_count},\"top_pct\":${top_pct},\"count\":${shown},\"rows\":["
+    for i in 0..shown {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let r: HistOwnerRow = rows[i]
+        out.push("{\"name\":${json_escape(r.name)},\"commits\":${r.commits},\"pct\":${r.pct}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR context
+
+priv fn hist_changed_files(root: str, base: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    if base.len() == 0u64 {
+        return Option.None
+    }
+    let a1: Vec<str> = ["diff", "--name-only", "${base}...HEAD"]
+    let first: Option<str> = git_output(root, a1.view_of())
+    let raw: Option<str> = if first is Option.Some(v) {
+        Option.Some(v)
+    } else {
+        let a2: Vec<str> = ["diff", "--name-only", base.clone()]
+        git_output(root, a2.view_of())
+    }
+    if raw is Option.None {
+        return Option.None
+    }
+    let out: Vec<str> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let lines: Vec<str> = (raw ?? "").split("\n")
+    for i in 0..lines.len() {
+        let p: str = lines[i].trim().clone()
+        if p.len() == 0u64 {
+            continue
+        }
+        if seen.lookup_str(p) is Option.None {
+            out.push(p.clone())
+            seen.insert(p.clone(), 1u64)
+        }
+    }
+    out.sort()
+    Option.Some(out)
+}
+
+priv fn hist_index_changed(idx: Index, changed: Vec<str>) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..changed.len() {
+        m.insert(changed[i].clone(), 1u64)
+    }
+    m
+}
+
+/// Changed-file call-graph context vs `base`: changed files with churn/risk, defs in those
+/// files, direct callers outside the changed set (blast radius), and tests reaching them.
+pub fn pr_context_xml(idx: Index, root: str, base: str) -> str needs { std.sys.Process } {
+    if !git_available(root) {
+        return "<pr-context base='${xml_escape(base)}' error='git-unavailable' changed_file_count='0' count='0'/>\n"
+    }
+    let changed_opt: Option<Vec<str>> = hist_changed_files(root, base)
+    if changed_opt is Option.None {
+        return "<pr-context base='${xml_escape(base)}' error='diff-failed' changed_file_count='0' count='0'/>\n"
+    }
+    let changed: Vec<str> = changed_opt ?? Vec.new()
+    let changed_set: Map<str, u64> = hist_index_changed(idx, changed)
+    let targets: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if changed_set.lookup_str(idx.defs[i].path) is Option.Some(_) {
+            targets.push(i)
+        }
+    }
+    let stats: HistFileStats = hist_file_stats(idx)
+    let churn_idx: Map<str, u64> = Map.new()
+    let churn_data: Option<HistChurnData> = hist_load_churn(root)
+    let mut_churn_rows: Vec<HistChurnRow> = Vec.new()
+    if churn_data is Option.Some(cd) {
+        mut_churn_rows = cd.rows
+        for i in 0..mut_churn_rows.len() {
+            churn_idx.insert(mut_churn_rows[i].path.clone(), i)
+        }
+    }
+    let callers_all: Vec<CallerRow> = caller_rows(idx, targets.clone())
+    let outside_callers: Vec<u64> = Vec.new()
+    for r in callers_all {
+        let cp: str = idx.defs[r.def_id].path.clone()
+        if changed_set.lookup_str(cp) is Option.None {
+            outside_callers.push(r.def_id)
+        }
+    }
+    // Count outside callers per caller path without relying on mutable map values.
+    let caller_counts: Map<str, u64> = Map.new()
+    for id in outside_callers {
+        let cp2: str = idx.defs[id].path.clone()
+        let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
+        caller_counts.insert(cp2, prev + 1u64)
+    }
+    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let out: str = ""
+    out.push("<pr-context base='${xml_escape(base)}' root='${xml_escape(root)}' changed_file_count='${changed.len()}' changed_defs='${targets.len()}' callers='${outside_callers.len()}' tests='${tests.len()}' counts_floor='1' risk_rule='churn&gt;=${HIST_RISK_CHURN}|commits&gt;=${HIST_RISK_COMMITS}|callers&gt;=${HIST_RISK_CALLERS}'>\n")
+    for i in 0..changed.len() {
+        let p: str = changed[i].clone()
+        let fdefs: u64 = if stats.index.lookup_str(p) is Option.Some(fi) { stats.defs[fi] } else { 0u64 }
+        let churn: u64 = 0u64
+        let commits: u64 = 0u64
+        if churn_idx.lookup_str(p) is Option.Some(ci) {
+            churn = mut_churn_rows[ci].added + mut_churn_rows[ci].deleted
+            commits = mut_churn_rows[ci].commits
+        }
+        let oc: u64 = caller_counts.lookup_str(p) ?? 0u64
+        let risk: u64 = if churn >= HIST_RISK_CHURN || commits >= HIST_RISK_COMMITS || oc >= HIST_RISK_CALLERS { 1u64 } else { 0u64 }
+        out.push("<file p='${xml_escape(p)}' defs='${fdefs}' churn='${churn}' commits='${commits}' callers='${oc}' risk='${risk}'/>\n")
+    }
+    for id in source_order(idx, targets.clone()) {
+        let d: Def = idx.defs[id]
+        let outside_n: u64 = 0u64
+        for u in idx.in_adj[id] {
+            if changed_set.lookup_str(idx.defs[u].path) is Option.None {
+                outside_n = outside_n + 1u64
+            }
+        }
+        out.push("<def t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' callers='${outside_n}'/>\n")
+    }
+    for id in source_order(idx, outside_callers) {
+        let d: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in callers_all {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !hist_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        out.push("<caller t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' sites_at='${join_lines(lines)}'/>\n")
+    }
+    for id in source_order(idx, tests) {
+        let d: Def = idx.defs[id]
+        out.push("<test t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}'/>\n")
+    }
+    out.push("</pr-context>\n")
+    out
+}
+
+priv fn hist_has_u64(v: Vec<u64>, x: u64) -> bool {
+    for e in v {
+        if e == x {
+            return true
+        }
+    }
+    false
+}
+
+/// JSON mirror of `pr_context_xml`.
+pub fn pr_context_json(idx: Index, root: str, base: str) -> str needs { std.sys.Process } {
+    if !git_available(root) {
+        return "{\"schema\":\"bleedwire.pr-context/v1\",\"base\":${json_escape(base)},\"error\":\"git-unavailable\",\"changed_file_count\":0,\"count\":0,\"files\":[],\"defs\":[],\"callers\":[],\"tests\":[]}\n"
+    }
+    let changed_opt: Option<Vec<str>> = hist_changed_files(root, base)
+    if changed_opt is Option.None {
+        return "{\"schema\":\"bleedwire.pr-context/v1\",\"base\":${json_escape(base)},\"error\":\"diff-failed\",\"changed_file_count\":0,\"count\":0,\"files\":[],\"defs\":[],\"callers\":[],\"tests\":[]}\n"
+    }
+    let changed: Vec<str> = changed_opt ?? Vec.new()
+    let changed_set: Map<str, u64> = hist_index_changed(idx, changed)
+    let targets: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if changed_set.lookup_str(idx.defs[i].path) is Option.Some(_) {
+            targets.push(i)
+        }
+    }
+    let stats: HistFileStats = hist_file_stats(idx)
+    let churn_idx: Map<str, u64> = Map.new()
+    let churn_data: Option<HistChurnData> = hist_load_churn(root)
+    let mut_churn_rows: Vec<HistChurnRow> = Vec.new()
+    if churn_data is Option.Some(cd) {
+        mut_churn_rows = cd.rows
+        for i in 0..mut_churn_rows.len() {
+            churn_idx.insert(mut_churn_rows[i].path.clone(), i)
+        }
+    }
+    let callers_all: Vec<CallerRow> = caller_rows(idx, targets.clone())
+    let outside_callers: Vec<u64> = Vec.new()
+    for r in callers_all {
+        let cp: str = idx.defs[r.def_id].path.clone()
+        if changed_set.lookup_str(cp) is Option.None {
+            outside_callers.push(r.def_id)
+        }
+    }
+    let caller_counts: Map<str, u64> = Map.new()
+    for id in outside_callers {
+        let cp2: str = idx.defs[id].path.clone()
+        let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
+        caller_counts.insert(cp2, prev + 1u64)
+    }
+    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let out: str = "{\"schema\":\"bleedwire.pr-context/v1\",\"base\":${json_escape(base)},\"root\":${json_escape(root)},\"changed_file_count\":${changed.len()},\"changed_defs\":${targets.len()},\"callers\":${outside_callers.len()},\"tests\":${tests.len()},\"risk_rule\":\"churn>=${HIST_RISK_CHURN}|commits>=${HIST_RISK_COMMITS}|callers>=${HIST_RISK_CALLERS}\",\"files\":["
+    for i in 0..changed.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let p: str = changed[i].clone()
+        let fdefs: u64 = if stats.index.lookup_str(p) is Option.Some(fi) { stats.defs[fi] } else { 0u64 }
+        let churn: u64 = 0u64
+        let commits: u64 = 0u64
+        if churn_idx.lookup_str(p) is Option.Some(ci) {
+            churn = mut_churn_rows[ci].added + mut_churn_rows[ci].deleted
+            commits = mut_churn_rows[ci].commits
+        }
+        let oc: u64 = caller_counts.lookup_str(p) ?? 0u64
+        let risk: u64 = if churn >= HIST_RISK_CHURN || commits >= HIST_RISK_COMMITS || oc >= HIST_RISK_CALLERS { 1u64 } else { 0u64 }
+        out.push("{\"p\":${json_escape(p)},\"defs\":${fdefs},\"churn\":${churn},\"commits\":${commits},\"callers\":${oc},\"risk\":${risk}}")
+    }
+    out.push("],\"defs\":[")
+    let def_ids: Vec<u64> = source_order(idx, targets.clone())
+    for i in 0..def_ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let id: u64 = def_ids[i]
+        let d: Def = idx.defs[id]
+        let outside_n: u64 = 0u64
+        for u in idx.in_adj[id] {
+            if changed_set.lookup_str(idx.defs[u].path) is Option.None {
+                outside_n = outside_n + 1u64
+            }
+        }
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"callers\":${outside_n}}")
+    }
+    out.push("],\"callers\":[")
+    let caller_ids: Vec<u64> = source_order(idx, outside_callers)
+    for i in 0..caller_ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let id: u64 = caller_ids[i]
+        let d: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in callers_all {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !hist_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        lines.sort()
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sites_at\":[")
+        for k in 0..lines.len() {
+            if k > 0u64 {
+                out.push(",")
+            }
+            out.push("${lines[k]}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"tests\":[")
+    let test_ids: Vec<u64> = source_order(idx, tests)
+    for i in 0..test_ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let d: Def = idx.defs[test_ids[i]]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quality snapshot and delta
+
+priv struct HistQualityRow {
+    key: str,
+    path: str,
+    kind: str,
+    name: str,
+    lines: u64,
+    cc: u64,
+    fan_in: u64,
+    fan_out: u64,
+    has_test: u64,
+}
+
+/// `has_test[i]` is true when definition `i` is a test or is transitively called by a test.
+priv fn hist_tested_flags(idx: Index) -> Vec<bool> {
+    let n: u64 = idx.defs.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if idx.defs[i].kind == "test" {
+            seen[i] = true
+            stack.push(i)
+        }
+    }
+    while stack.len() > 0u64 {
+        let u: u64 = stack.pop() ?? 0u64
+        for v in idx.out_adj[u] {
+            if !seen[v] {
+                seen[v] = true
+                stack.push(v)
+            }
+        }
+    }
+    seen
+}
+
+priv fn hist_quality_rows(idx: Index) -> Vec<HistQualityRow> {
+    let tested: Vec<bool> = hist_tested_flags(idx)
+    let prefix: Vec<Vec<u64>> = hist_cc_prefix(idx)
+    let fmap: Map<str, u64> = Map.new()
+    for fi in 0..idx.files.len() {
+        fmap.insert(idx.files[fi].path.clone(), fi)
+    }
+    let key_counts: Map<str, u64> = Map.new()
+    let rows: Vec<HistQualityRow> = Vec.with_capacity(idx.defs.len())
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        let base: str = "${d.path}\t${d.kind}\t${d.name}"
+        let seen_n: u64 = key_counts.lookup_str(base) ?? 0u64
+        let key: str = if seen_n == 0u64 { base.clone() } else { "${base}#${seen_n}" }
+        key_counts.insert(base.clone(), seen_n + 1u64)
+        let span: u64 = if d.end_line >= d.line { d.end_line - d.line + 1u64 } else { 1u64 }
+        let cc: u64 = 0u64
+        if fmap.lookup_str(d.path) is Option.Some(fi) {
+            cc = hist_def_cc(prefix[fi].view_of(), d.line, d.end_line)
+        }
+        let has_test: u64 = if tested[i] { 1u64 } else { 0u64 }
+        rows.push(HistQualityRow {
+            key,
+            path: d.path.clone(),
+            kind: d.kind.clone(),
+            name: d.name.clone(),
+            lines: span,
+            cc,
+            fan_in: idx.in_adj[i].len(),
+            fan_out: idx.out_adj[i].len(),
+            has_test,
+        })
+    }
+    rows
+}
+
+/// Per-definition quality baseline snapshot as valid JSON (one flat definition object per line):
+/// stable keys are `path<TAB>kind<TAB>name`, with `#N` suffixes for duplicate keys in source order.
+pub fn quality_snapshot_json(idx: Index) -> str {
+    let rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let out: str = "{\n\"schema\":\"${HIST_QUALITY_SCHEMA}\",\n\"version\":1,\n\"count\":${rows.len()},\n\"defs\":[\n"
+    for i in 0..rows.len() {
+        let r: HistQualityRow = rows[i]
+        out.push("{\"key\":${json_escape(r.key)},\"path\":${json_escape(r.path)},\"kind\":${json_escape(r.kind)},\"name\":${json_escape(r.name)},\"lines\":${r.lines},\"approx_cc\":${r.cc},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"has_test\":${r.has_test}}")
+        if i + 1u64 < rows.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn hist_find_from(line: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        Option.Some(std.text.find_from(line, needle, from)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+priv fn hist_json_string_field(line: str, field: str) -> Option<str> {
+    let needle: str = "\"${field}\":"
+    let p: Option<u64> = hist_find_from(line, needle, 0u64)
+    if p is Option.None {
+        return Option.None
+    }
+    let at: u64 = (p ?? 0u64) + needle.len()
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i = i + 1u64
+    }
+    if i >= n || line.byte(i) != '"' {
+        return Option.None
+    }
+    i = i + 1u64
+    let out: str = ""
+    let seg: u64 = i
+    let done: bool = false
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b == '"' {
+            if i > seg {
+                out.push(line[seg..i])
+            }
+            done = true
+            break
+        }
+        if b == '\\' {
+            if i + 1u64 >= n {
+                return Option.None
+            }
+            if i > seg {
+                out.push(line[seg..i])
+            }
+            let e: u8 = line.byte(i + 1u64)
+            if e == 'n' {
+                out.push("\n")
+            } else if e == 'r' {
+                out.push("\r")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == '"' {
+                out.push("\"")
+            } else if e == '\\' {
+                out.push("\\")
+            } else if e == '/' {
+                out.push("/")
+            } else {
+                return Option.None
+            }
+            i = i + 2u64
+            seg = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if !done {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+priv fn hist_json_u64_field(line: str, field: str) -> Option<u64> {
+    let needle: str = "\"${field}\":"
+    let p: Option<u64> = hist_find_from(line, needle, 0u64)
+    if p is Option.None {
+        return Option.None
+    }
+    let at: u64 = (p ?? 0u64) + needle.len()
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i = i + 1u64
+    }
+    let start: u64 = i
+    while i < n {
+        let b: u8 = line.byte(i)
+        if b >= '0' && b <= '9' {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i == start {
+        return Option.None
+    }
+    let digits: str = line[start..i].clone()
+    try {
+        Option.Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn hist_parse_quality_line(line: str) -> Option<HistQualityRow> {
+    let key_o: Option<str> = hist_json_string_field(line, "key")
+    if key_o is Option.None {
+        return Option.None
+    }
+    let path_o: Option<str> = hist_json_string_field(line, "path")
+    if path_o is Option.None {
+        return Option.None
+    }
+    let kind_o: Option<str> = hist_json_string_field(line, "kind")
+    if kind_o is Option.None {
+        return Option.None
+    }
+    let name_o: Option<str> = hist_json_string_field(line, "name")
+    if name_o is Option.None {
+        return Option.None
+    }
+    let lines_o: Option<u64> = hist_json_u64_field(line, "lines")
+    if lines_o is Option.None {
+        return Option.None
+    }
+    let cc_o: Option<u64> = hist_json_u64_field(line, "approx_cc")
+    if cc_o is Option.None {
+        return Option.None
+    }
+    let fi_o: Option<u64> = hist_json_u64_field(line, "fan_in")
+    if fi_o is Option.None {
+        return Option.None
+    }
+    let fo_o: Option<u64> = hist_json_u64_field(line, "fan_out")
+    if fo_o is Option.None {
+        return Option.None
+    }
+    let ht_o: Option<u64> = hist_json_u64_field(line, "has_test")
+    if ht_o is Option.None {
+        return Option.None
+    }
+    Option.Some(HistQualityRow {
+        key: key_o ?? "",
+        path: path_o ?? "",
+        kind: kind_o ?? "",
+        name: name_o ?? "",
+        lines: lines_o ?? 0u64,
+        cc: cc_o ?? 0u64,
+        fan_in: fi_o ?? 0u64,
+        fan_out: fo_o ?? 0u64,
+        has_test: ht_o ?? 0u64,
+    })
+}
+
+priv fn hist_parse_baseline(baseline: str) -> Option<Vec<HistQualityRow>> {
+    let schema_o: Option<str> = hist_json_string_field(baseline, "schema")
+    if schema_o is Option.None {
+        return Option.None
+    }
+    let schema: str = schema_o ?? ""
+    if schema != HIST_QUALITY_SCHEMA {
+        return Option.None
+    }
+    let version_o: Option<u64> = hist_json_u64_field(baseline, "version")
+    if version_o is Option.None {
+        return Option.None
+    }
+    if (version_o ?? 0u64) != 1u64 {
+        return Option.None
+    }
+    let count_o: Option<u64> = hist_json_u64_field(baseline, "count")
+    if count_o is Option.None {
+        return Option.None
+    }
+    let declared: u64 = count_o ?? 0u64
+    if !baseline.contains("\"defs\":") {
+        return Option.None
+    }
+    let rows: Vec<HistQualityRow> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let lines: Vec<str> = baseline.split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if !t.starts_with("{\"key\":") {
+            continue
+        }
+        let row_o: Option<HistQualityRow> = hist_parse_quality_line(t)
+        if row_o is Option.None {
+            return Option.None
+        }
+        let row: HistQualityRow = row_o ?? HistQualityRow {
+            key: "", path: "", kind: "", name: "", lines: 0u64, cc: 0u64, fan_in: 0u64, fan_out: 0u64, has_test: 0u64,
+        }
+        if seen.lookup_str(row.key) is Option.Some(_) {
+            return Option.None
+        }
+        seen.insert(row.key.clone(), 1u64)
+        rows.push(row)
+    }
+    if rows.len() != declared {
+        return Option.None
+    }
+    Option.Some(rows)
+}
+
+priv struct HistDeltaRow {
+    path: str,
+    kind: str,
+    name: str,
+    key: str,
+    d_lines: i64,
+    d_cc: i64,
+    d_fan_in: i64,
+    d_fan_out: i64,
+    d_has_test: i64,
+}
+
+impl std.Eq for HistDeltaRow {
+    @inline fn eq(a: Self, b: Self) -> bool { a.key == b.key }
+}
+
+impl std.Ord for HistDeltaRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.path != b.path {
+            return std.Ord.cmp(a.path, b.path)
+        }
+        if a.name != b.name {
+            return std.Ord.cmp(a.name, b.name)
+        }
+        if a.kind != b.kind {
+            return std.Ord.cmp(a.kind, b.kind)
+        }
+        std.Ord.cmp(a.key, b.key)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn hist_delta_u64(cur: u64, base: u64) -> i64 {
+    if cur >= base {
+        (cur - base).to_i64()
+    } else {
+        -(base - cur).to_i64()
+    }
+}
+
+priv struct HistDeltaFold {
+    rows: Vec<HistDeltaRow>,
+    new_count: u64,
+    removed_count: u64,
+}
+
+priv fn hist_compute_delta(cur_rows: Vec<HistQualityRow>, base_rows: Vec<HistQualityRow>) -> HistDeltaFold {
+    let base_ix: Map<str, u64> = Map.new()
+    for i in 0..base_rows.len() {
+        base_ix.insert(base_rows[i].key.clone(), i)
+    }
+    let cur_keys: Map<str, u64> = Map.new()
+    for i in 0..cur_rows.len() {
+        cur_keys.insert(cur_rows[i].key.clone(), i)
+    }
+    let rows: Vec<HistDeltaRow> = Vec.new()
+    let new_count: u64 = 0u64
+    for i in 0..cur_rows.len() {
+        let cur: HistQualityRow = cur_rows[i]
+        if base_ix.lookup_str(cur.key) is Option.Some(bi) {
+            let base: HistQualityRow = base_rows[bi]
+            let d_lines: i64 = hist_delta_u64(cur.lines, base.lines)
+            let d_cc: i64 = hist_delta_u64(cur.cc, base.cc)
+            let d_fan_in: i64 = hist_delta_u64(cur.fan_in, base.fan_in)
+            let d_fan_out: i64 = hist_delta_u64(cur.fan_out, base.fan_out)
+            let d_has_test: i64 = hist_delta_u64(cur.has_test, base.has_test)
+            if d_lines > 0i64 || d_cc > 0i64 || d_fan_in > 0i64 || d_fan_out > 0i64 || d_has_test < 0i64 {
+                rows.push(HistDeltaRow {
+                    path: cur.path.clone(),
+                    kind: cur.kind.clone(),
+                    name: cur.name.clone(),
+                    key: cur.key.clone(),
+                    d_lines,
+                    d_cc,
+                    d_fan_in,
+                    d_fan_out,
+                    d_has_test,
+                })
+            }
+        } else {
+            new_count = new_count + 1u64
+        }
+    }
+    rows.sort()
+    let removed_count: u64 = 0u64
+    for i in 0..base_rows.len() {
+        if cur_keys.lookup_str(base_rows[i].key) is Option.None {
+            removed_count = removed_count + 1u64
+        }
+    }
+    HistDeltaFold { rows, new_count, removed_count }
+}
+
+/// Compare the current index quality snapshot with `baseline_json` (from `quality_snapshot_json`).
+/// Reports definitions whose lines, complexity, fan-in/fan-out increased or whose test coverage
+/// regressed; new definitions are disclosed as `new_count` and never counted as debt.
+pub fn quality_delta_xml(idx: Index, baseline_json: str) -> str {
+    let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
+    if parsed is Option.None {
+        return "<quality-delta error='bad-baseline' count='0'/>\n"
+    }
+    let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
+    let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let out: str = ""
+    out.push("<quality-delta schema='${HIST_DELTA_SCHEMA}' baseline='${HIST_QUALITY_SCHEMA}' baseline_count='${base_rows.len()}' current_count='${idx.defs.len()}' new_count='${fold.new_count}' removed_count='${fold.removed_count}' count='${fold.rows.len()}' counts_floor='1'>\n")
+    for i in 0..fold.rows.len() {
+        let r: HistDeltaRow = fold.rows[i]
+        out.push("<row p='${xml_escape(r.path)}' t='${r.kind}' n='${xml_escape(r.name)}' key='${xml_escape(r.key)}' d_lines='${r.d_lines}' d_cc='${r.d_cc}' d_fan_in='${r.d_fan_in}' d_fan_out='${r.d_fan_out}' d_has_test='${r.d_has_test}'/>\n")
+    }
+    out.push("</quality-delta>\n")
+    out
+}
+
+/// JSON mirror of `quality_delta_xml`.
+pub fn quality_delta_json(idx: Index, baseline_json: str) -> str {
+    let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
+    if parsed is Option.None {
+        return "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"error\":\"bad-baseline\",\"count\":0,\"rows\":[]}\n"
+    }
+    let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
+    let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let out: str = "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"baseline\":\"${HIST_QUALITY_SCHEMA}\",\"baseline_count\":${base_rows.len()},\"current_count\":${idx.defs.len()},\"new_count\":${fold.new_count},\"removed_count\":${fold.removed_count},\"count\":${fold.rows.len()},\"rows\":["
+    for i in 0..fold.rows.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let r: HistDeltaRow = fold.rows[i]
+        out.push("{\"p\":${json_escape(r.path)},\"t\":${json_escape(r.kind)},\"n\":${json_escape(r.name)},\"key\":${json_escape(r.key)},\"d_lines\":${r.d_lines},\"d_cc\":${r.d_cc},\"d_fan_in\":${r.d_fan_in},\"d_fan_out\":${r.d_fan_out},\"d_has_test\":${r.d_has_test}}")
+    }
+    out.push("]}\n")
+    out
+}

@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Normalized function-body clone detection (`--clones`). Each `fn` body (lines inside the
+/// body braces, within `def.line..=def.end_line`) is tokenized with the shared Blood lexer;
+/// tokens are fingerprinted exactly and as an identifier-renamed Type-2 skeleton. Functions
+/// sharing a skeleton form a clone group. Pure, deterministic, XML and JSON renderers.
+namespace bleedwire
+
+const CL_DEFAULT_MIN_LINES: u64 = 4u64
+
+const CL_HEURISTIC: str = "token-skeleton-v1: body tokens only; comments/whitespace stripped; non-keyword identifiers -> v1..vN in first-use order; numbers -> N; string/char literals -> S; keywords, primitive types and operators kept"
+
+priv struct ClGroup {
+    fp: u64,
+    skel: str,
+    exact: str,
+    exact_match: bool,
+    min_body: u64,
+    saved: u64,
+    members: Vec<u64>,
+    first_path: str,
+    first_line: u64,
+    first_name: str,
+}
+
+impl std.Eq for ClGroup {
+    @inline fn eq(a: Self, b: Self) -> bool { a.skel == b.skel }
+}
+
+impl std.Ord for ClGroup {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.saved != b.saved {
+            return if a.saved > b.saved { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.first_path != b.first_path { return std.Ord.cmp(a.first_path, b.first_path) }
+        if a.first_line != b.first_line {
+            return if a.first_line < b.first_line { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.first_name != b.first_name { return std.Ord.cmp(a.first_name, b.first_name) }
+        std.Ord.cmp(a.skel, b.skel)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct ClResult {
+    threshold: u64,
+    fn_defs: u64,
+    scanned: u64,
+    groups: Vec<ClGroup>,
+    total_saved: u64,
+}
+
+priv fn cl_is_keyword(w: str) -> bool {
+    match w {
+        "namespace" | "priv" | "pub" | "fn" | "struct" | "enum" | "const" | "test" | "prop"
+        | "trait" | "service" | "layer" | "impl" | "bundle" | "type" | "extern" | "linear"
+        | "requires" | "ensures" | "view" | "mut" | "move" | "let" | "if" | "else" | "match"
+        | "loop" | "for" | "recur" | "continue" | "while" | "return" | "break" | "region"
+        | "self" | "Self" | "true" | "false" | "assert" | "fail" | "try" | "provide" | "scope"
+        | "fork" | "all" | "race" | "quote" | "race_ok" | "with_timeout" | "dyn" | "buf"
+        | "simd" | "is" | "as" | "in" | "where" | "from" | "needs" | "fails" | "catch"
+        | "default" | "copy" | "defer" | "errdefer" | "shareable" | "and" | "or" | "not"
+        | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+        | "bool" | "str" | "usize" | "isize" | "char" => true
+        _ => false
+    }
+}
+
+priv fn cl_file_index(idx: Index) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.with_capacity<str, u64>(idx.files.len())
+    for i in 0..idx.files.len() {
+        if !m.contains_str(idx.files[i].path) {
+            m.insert_str_view(idx.files[i].path, i)
+        }
+    }
+    m
+}
+
+/// FNV-1a 64-bit fingerprint of a normalized skeleton string (display id only; grouping uses
+/// the full skeleton string as the map key, so this value never decides a group).
+priv fn cl_fnv1a(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+/// Byte range of inclusive source lines `line..=end_line` in `text`.
+priv fn cl_line_span(text: str, line: u64, end_line: u64) -> (u64, u64, bool) {
+    if line == 0u64 || end_line < line { return (0u64, 0u64, false) }
+    let n: u64 = text.len()
+    let bs: [u8] = text
+    let mut_cur: u64 = 1u64
+    let mut_i: u64 = 0u64
+    let mut_lo: u64 = 0u64
+    let mut_have_lo: bool = false
+    let mut_hi: u64 = n
+    let mut_have_hi: bool = false
+    while mut_i < n {
+        if mut_cur == line && !mut_have_lo {
+            mut_lo = mut_i
+            mut_have_lo = true
+        }
+        if bs[mut_i] == 10u8 {
+            if mut_cur == end_line {
+                mut_hi = mut_i
+                mut_have_hi = true
+                break
+            }
+            mut_cur += 1u64
+        }
+        mut_i += 1u64
+    }
+    if !mut_have_lo { return (n, n, false) }
+    if !mut_have_hi { mut_hi = n }
+    (mut_lo, mut_hi, true)
+}
+
+/// Token index of the `}` matching the `{` at `open_i` (or `toks.len()` when unclosed).
+priv fn cl_match_close(toks: [Tok], open_i: u64) -> u64 {
+    let depth: u64 = 0u64
+    let i: u64 = open_i
+    while i < toks.len() {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            if t.text == "{" {
+                depth += 1u64
+            } else if t.text == "}" {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return i }
+            }
+        }
+        i += 1u64
+    }
+    toks.len()
+}
+
+/// Inner bytes of a function body inside `text[lo..hi]`. Finds the body `{` after skipping
+/// `needs`/`fails`/`ensures`/`from` clause braces, mirroring the M0 header scanner.
+/// Returns `(inner, body_open_absolute_line, ok)`; line is 1-based.
+priv fn cl_body_span(text: str, lo: u64, hi: u64, base_line: u64) -> (str, u64, bool) {
+    if hi <= lo || hi > text.len() { return ("".clone(), base_line, false) }
+    let span: str = text[lo..hi]
+    let toks: Vec<Tok> = lex(span)
+    let n: u64 = toks.len()
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let clause: bool = false
+    let open_i: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < n {
+        let t: Tok = toks[i]
+        if t.kind == TOK_PUNCT {
+            let p: str = t.text
+            if p == "(" {
+                paren += 1u64
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == ")" {
+                if paren > 0u64 { paren -= 1u64 }
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "[" {
+                bracket += 1u64
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "]" {
+                if bracket > 0u64 { bracket -= 1u64 }
+                clause = false
+                i += 1u64
+                continue
+            }
+            if p == "{" {
+                if paren > 0u64 || bracket > 0u64 || clause {
+                    let j: u64 = cl_match_close(toks.view_of(), i)
+                    if j < n { i = j + 1u64 } else { i = n }
+                    clause = false
+                    continue
+                }
+                open_i = i
+                break
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        if t.kind == TOK_IDENT {
+            if paren == 0u64 && bracket == 0u64 {
+                if t.text == "needs" || t.text == "fails" || t.text == "ensures" || t.text == "from" {
+                    clause = true
+                    i += 1u64
+                    continue
+                }
+            }
+            clause = false
+            i += 1u64
+            continue
+        }
+        clause = false
+        i += 1u64
+    }
+    if open_i == u64.MAX { return ("".clone(), base_line, false) }
+    let close_i: u64 = cl_match_close(toks.view_of(), open_i)
+    if close_i >= n { return ("".clone(), base_line, false) }
+    let open_tok: Tok = toks[open_i]
+    let close_tok: Tok = toks[close_i]
+    let body_open_line: u64 = base_line + open_tok.line - 1u64
+    let inner: str = span[open_tok.hi..close_tok.lo].clone()
+    (inner, body_open_line, true)
+}
+
+/// Count non-empty body lines, ignoring whole-line `//` comments.
+priv fn cl_body_lines(inner: str) -> u64 {
+    let lines: Vec<str> = inner.split("\n")
+    let count: u64 = 0u64
+    for ln in lines {
+        let t: str = ln.trim()
+        if t.len() > 0u64 && !t.starts_with("//") { count += 1u64 }
+    }
+    count
+}
+
+/// Normalize body token stream into `(exact, skeleton)` fingerprints.
+priv fn cl_normalize(inner: str) -> (str, str) {
+    let toks: Vec<Tok> = lex(inner)
+    let exact: str = ""
+    let skel: str = ""
+    let names: Map<str, str> = Map.new<str, str>()
+    let mut_v: u64 = 0u64
+    let mut_any: bool = false
+    for t in toks {
+        if t.kind == TOK_DOC { continue }
+        let etext: str = ""
+        let stext: str = ""
+        if t.kind == TOK_IDENT {
+            etext = t.text.clone()
+            if cl_is_keyword(t.text) {
+                stext = t.text.clone()
+            } else if names.lookup_str(t.text) is Option.Some(v) {
+                stext = v
+            } else {
+                mut_v += 1u64
+                let v: str = "v${mut_v}"
+                names.insert(t.text.clone(), v.clone())
+                stext = v
+            }
+        } else if t.kind == TOK_NUMBER {
+            etext = t.text.clone()
+            stext = "N".clone()
+        } else if t.kind == TOK_STRING {
+            etext = t.text.clone()
+            stext = "S".clone()
+        } else if t.kind == TOK_PUNCT {
+            etext = t.text.clone()
+            stext = t.text.clone()
+        } else {
+            continue
+        }
+        if mut_any {
+            exact.push(" ")
+            skel.push(" ")
+        }
+        exact.push(etext)
+        skel.push(stext)
+        mut_any = true
+    }
+    (exact, skel)
+}
+
+/// Body line count for a def (0 when the body cannot be located).
+priv fn cl_def_body_lines(idx: Index, id: u64, file_idx: Map<str, u64>) -> u64 {
+    let d: Def = idx.defs[id]
+    let fi: u64 = file_idx.lookup_str(d.path) ?? u64.MAX
+    if fi == u64.MAX || fi >= idx.files.len() { return 0u64 }
+    let text: str = idx.files[fi].text
+    let (lo, hi, lok) = cl_line_span(text, d.line, d.end_line)
+    if !lok { return 0u64 }
+    let (inner, _ol, bok) = cl_body_span(text, lo, hi, d.line)
+    if !bok { return 0u64 }
+    cl_body_lines(inner)
+}
+
+priv fn cl_find_groups(idx: Index, min_lines: u64) -> ClResult {
+    let threshold: u64 = if min_lines == 0u64 { CL_DEFAULT_MIN_LINES } else { min_lines }
+    let file_idx: Map<str, u64> = cl_file_index(idx)
+    let groups: Vec<ClGroup> = Vec.new()
+    let by_skel: Map<str, u64> = Map.new<str, u64>()
+    let mut_fn_defs: u64 = 0u64
+    let mut_scanned: u64 = 0u64
+    for id in 0..idx.defs.len() {
+        let d: Def = idx.defs[id]
+        if d.kind != "fn" { continue }
+        mut_fn_defs += 1u64
+        let fi: u64 = file_idx.lookup_str(d.path) ?? u64.MAX
+        if fi == u64.MAX || fi >= idx.files.len() { continue }
+        let text: str = idx.files[fi].text
+        let (lo, hi, lok) = cl_line_span(text, d.line, d.end_line)
+        if !lok { continue }
+        let (inner, _ol, bok) = cl_body_span(text, lo, hi, d.line)
+        if !bok { continue }
+        let bl: u64 = cl_body_lines(inner)
+        if bl < threshold { continue }
+        let (exact, skel) = cl_normalize(inner)
+        if skel.len() == 0u64 { continue }
+        mut_scanned += 1u64
+        match by_skel.lookup_str(skel) {
+            Option.Some(gi) => {
+                groups[gi].members.push(id)
+                if bl < groups[gi].min_body { groups[gi].min_body = bl }
+                if groups[gi].exact != exact { groups[gi].exact_match = false }
+            }
+            Option.None => {
+                let gi: u64 = groups.len()
+                let mem: Vec<u64> = Vec.with_capacity(2u64)
+                mem.push(id)
+                groups.push(ClGroup {
+                    fp: cl_fnv1a(skel),
+                    skel: skel.clone(),
+                    exact: exact.clone(),
+                    exact_match: true,
+                    min_body: bl,
+                    saved: 0u64,
+                    members: mem,
+                    first_path: d.path.clone(),
+                    first_line: d.line,
+                    first_name: d.name.clone(),
+                })
+                by_skel.insert(skel, gi)
+            }
+        }
+    }
+    let kept: Vec<ClGroup> = Vec.new()
+    let mut_total: u64 = 0u64
+    for g in groups {
+        if g.members.len() < 2u64 { continue }
+        let ordered: Vec<u64> = source_order(idx, g.members.clone())
+        let first_id: u64 = ordered[0]
+        let fd: Def = idx.defs[first_id]
+        let saved: u64 = (ordered.len() - 1u64) * g.min_body
+        mut_total += saved
+        kept.push(ClGroup {
+            fp: g.fp,
+            skel: g.skel.clone(),
+            exact: g.exact.clone(),
+            exact_match: g.exact_match,
+            min_body: g.min_body,
+            saved,
+            members: ordered,
+            first_path: fd.path.clone(),
+            first_line: fd.line,
+            first_name: fd.name.clone(),
+        })
+    }
+    kept.sort()
+    ClResult {
+        threshold,
+        fn_defs: mut_fn_defs,
+        scanned: mut_scanned,
+        groups: kept,
+        total_saved: mut_total,
+    }
+}
+
+/// Function-body clone groups (Type-2 normalized skeleton) as XML.
+pub fn clones_xml(idx: Index, min_lines: u64) -> str {
+    let res: ClResult = cl_find_groups(idx, min_lines)
+    let file_idx: Map<str, u64> = cl_file_index(idx)
+    let out: str = ""
+    out.push("<!-- bleedwire clones schema=bleedwire.clones/v1: normalized token-stream cloning over fn bodies (body braces inside def.line..end_line). ${CL_HEURISTIC}. exact=1 when members also share the exact normalized token stream. similarity=100 is a skeleton heuristic, not semantic equivalence. body_lines = non-empty non-comment lines inside the body braces; a group's body_lines is the minimum among members; saved_lines = (members-1)*min_body_lines (an estimate, not measured dedup savings). Groups are >=2 functions sharing a skeleton, sorted by saved_lines desc then first path/line/name. Counts are floors; a zero means none found. -->\n")
+    out.push("<clones schema='bleedwire.clones/v1' min_lines='${res.threshold}' fn_defs='${res.fn_defs}' defs_scanned='${res.scanned}' groups='${res.groups.len()}' total_groups='${res.groups.len()}' total_saved_lines='${res.total_saved}' similarity='100' counts_floor='1' norm='${xml_escape(CL_HEURISTIC)}'>\n")
+    for gi in 0..res.groups.len() {
+        let g: ClGroup = res.groups[gi]
+        let exact_attr: str = if g.exact_match { "1" } else { "0" }
+        out.push("<group id='${gi + 1u64}' fp='${g.fp}' members='${g.members.len()}' body_lines='${g.min_body}' similarity='100' exact='${exact_attr}' saved_lines='${g.saved}'>\n")
+        for mid in g.members {
+            let d: Def = idx.defs[mid]
+            let bl: u64 = cl_def_body_lines(idx, mid, file_idx)
+            out.push("<m t='fn' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' body_lines='${bl}'/>\n")
+        }
+        out.push("</group>\n")
+    }
+    out.push("</clones>\n")
+    out
+}
+
+/// Function-body clone groups (Type-2 normalized skeleton) as JSON.
+pub fn clones_json(idx: Index, min_lines: u64) -> str {
+    let res: ClResult = cl_find_groups(idx, min_lines)
+    let file_idx: Map<str, u64> = cl_file_index(idx)
+    let out: str = "{\"schema\":\"bleedwire.clones/v1\",\"min_lines\":${res.threshold},\"fn_defs\":${res.fn_defs},\"defs_scanned\":${res.scanned},\"groups\":${res.groups.len()},\"total_groups\":${res.groups.len()},\"total_saved_lines\":${res.total_saved},\"similarity\":100,\"counts_floor\":1,\"normalization\":${json_escape(CL_HEURISTIC)},\"rows\":["
+    for gi in 0..res.groups.len() {
+        if gi > 0u64 { out.push(",") }
+        let g: ClGroup = res.groups[gi]
+        let exact_num: u64 = if g.exact_match { 1u64 } else { 0u64 }
+        out.push("{\"id\":${gi + 1u64},\"fp\":${g.fp},\"members\":${g.members.len()},\"body_lines\":${g.min_body},\"similarity\":100,\"exact\":${exact_num},\"saved_lines\":${g.saved},\"rows\":[")
+        for mi in 0..g.members.len() {
+            if mi > 0u64 { out.push(",") }
+            let mid: u64 = g.members[mi]
+            let d: Def = idx.defs[mid]
+            let bl: u64 = cl_def_body_lines(idx, mid, file_idx)
+            out.push("{\"t\":\"fn\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"body_lines\":${bl}}")
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}

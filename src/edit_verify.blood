@@ -1,0 +1,741 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Phase 4 edit verification: validated edit planning (exact parse + bounded diff preview),
+/// strong edit-check facts (signature clauses, visibility, test sibling, caller breakdown and
+/// warning flags) and pre-edit safety warnings. Pure over the index; no filesystem access.
+namespace bleedwire
+
+/// Result of planning + exact-parser validation for one edit. `result` is always disclosed when
+/// planning succeeded, even if validation rejected it (`valid=false`, `error="parse-rejected"`).
+/// `diff` is a compact unified-style preview (headers, changed line range, `-`/`+` lines, capped
+/// at 80 changed diff lines with an explicit truncation line).
+pub struct EditCheck {
+    pub result: Option<EditResult>,
+    pub valid: bool,
+    pub error: str,
+    pub diff: str,
+}
+
+pub const EV_DIFF_MAX_LINES: u64 = 80u64
+
+priv fn ev_is_word_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ev_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ev_skip_quoted(sig: str, at: u64) -> u64 {
+    let k: u64 = at + 1u64
+    while k < sig.len() {
+        let b: u8 = sig.byte(k)
+        if b == '\\' {
+            k = k + 2u64
+            continue
+        }
+        if b == '"' {
+            return k + 1u64
+        }
+        k = k + 1u64
+    }
+    sig.len()
+}
+
+/// Textual slice of a top-level signature clause (`needs { ... }`, `fails { ... }`, ...), trimmed;
+/// empty when the signature does not contain the clause. Braces/parens/brackets/quotes/comments
+/// are skipped so default values cannot spoof clause keywords.
+priv fn ev_clause_slice(sig: str, want: str) -> str {
+    let n: u64 = sig.len()
+    let i: u64 = 0u64
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let brace: u64 = 0u64
+    let found: bool = false
+    let closed: bool = false
+    let start: u64 = 0u64
+    let stop: u64 = n
+    while i < n {
+        let b: u8 = sig.byte(i)
+        if b == '"' {
+            i = ev_skip_quoted(sig, i)
+            continue
+        }
+        if b == '/' && i + 1u64 < n && sig.byte(i + 1u64) == '/' {
+            while i < n && sig.byte(i) != '\n' {
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == '(' {
+            paren = paren + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == ')' {
+            if paren > 0u64 { paren = paren - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if b == '[' {
+            bracket = bracket + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == ']' {
+            if bracket > 0u64 { bracket = bracket - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if b == '{' {
+            brace = brace + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == '}' {
+            if brace > 0u64 { brace = brace - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if paren == 0u64 && bracket == 0u64 && brace == 0u64 && ev_is_word_start(b) {
+            let j: u64 = i + 1u64
+            while j < n && ev_is_word_byte(sig.byte(j)) {
+                j = j + 1u64
+            }
+            let w: str = sig[i..j].clone()
+            if w == "needs" || w == "fails" || w == "requires" || w == "ensures" || w == "from" {
+                if !found && w == want {
+                    found = true
+                    start = i
+                } else if found && !closed {
+                    stop = i
+                    closed = true
+                }
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return ""
+    }
+    sig[start..stop].trim().clone()
+}
+
+/// Find the body `{` of an item in source starting at `start` (skipping attribute lines,
+/// visibility markers, parameter brackets, and clause braces after needs/fails/requires/ensures/
+/// from). Returns `hi` when bodyless.
+priv fn ev_body_brace_at(src: str, start: u64, hi: u64) -> u64 {
+    let i: u64 = start
+    let n: u64 = if hi > src.len() { src.len() } else { hi }
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let clause: bool = false
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i = i + 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == '"' {
+            i = ev_skip_quoted(src, i)
+            continue
+        }
+        if b == '\'' {
+            if i + 2u64 < n && src.byte(i + 2u64) == '\'' {
+                i = i + 3u64
+                continue
+            }
+            if i + 3u64 < n && src.byte(i + 1u64) == '\\' && src.byte(i + 3u64) == '\'' {
+                i = i + 4u64
+                continue
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == '(' {
+            paren = paren + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == ')' {
+            if paren > 0u64 { paren = paren - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if b == '[' {
+            bracket = bracket + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == ']' {
+            if bracket > 0u64 { bracket = bracket - 1u64 }
+            i = i + 1u64
+            continue
+        }
+        if b == '{' {
+            if paren > 0u64 || bracket > 0u64 || clause {
+                let depth: u64 = 1u64
+                i = i + 1u64
+                while i < n && depth > 0u64 {
+                    let c: u8 = src.byte(i)
+                    if c == '{' {
+                        depth = depth + 1u64
+                    } else if c == '}' {
+                        depth = depth - 1u64
+                    } else if c == '"' {
+                        i = ev_skip_quoted(src, i)
+                        continue
+                    }
+                    i = i + 1u64
+                }
+                clause = false
+                continue
+            }
+            return i
+        }
+        if b == '}' {
+            return n
+        }
+        if ev_is_word_start(b) {
+            let j: u64 = i + 1u64
+            while j < n && ev_is_word_byte(src.byte(j)) {
+                j = j + 1u64
+            }
+            let w: str = src[i..j].clone()
+            if w == "needs" || w == "fails" || w == "ensures" || w == "requires" || w == "from" {
+                clause = true
+            } else {
+                clause = false
+            }
+            i = j
+            continue
+        }
+        clause = false
+        i = i + 1u64
+    }
+    n
+}
+
+/// Reconstruct the full signature text for a target from the indexed source bytes when an exact
+/// span is available (the adapter's `Def.sig` may stop at a clause keyword); falls back to
+/// `d.sig` when the source is unavailable or the span is invalid.
+priv fn ev_full_sig(idx: Index, d: Def) -> str {
+    if d.span_lo == 0u64 || d.span_hi <= d.span_lo || d.span_hi > d.span_lo + 1000000u64 {
+        return d.sig.clone()
+    }
+    for f in idx.files {
+        if f.path == d.path {
+            let src: str = f.text
+            if d.span_hi > src.len() {
+                return d.sig.clone()
+            }
+            let lo: u64 = d.span_lo
+            let hi: u64 = d.span_hi
+            let mut_i: u64 = lo
+            // Skip leading whitespace and attribute lines before the declaration head.
+            let mut_head: bool = true
+            while mut_head && mut_i < hi {
+                let b: u8 = src.byte(mut_i)
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                    mut_i = mut_i + 1u64
+                    continue
+                }
+                if b == '@' {
+                    while mut_i < hi && src.byte(mut_i) != '\n' {
+                        mut_i = mut_i + 1u64
+                    }
+                    continue
+                }
+                if b == '/' && mut_i + 1u64 < hi && src.byte(mut_i + 1u64) == '/' {
+                    while mut_i < hi && src.byte(mut_i) != '\n' {
+                        mut_i = mut_i + 1u64
+                    }
+                    continue
+                }
+                mut_head = false
+            }
+            // Skip written visibility/ownership modifiers (matches `Def.sig` starting at keyword).
+            let mut_skip: bool = true
+            while mut_skip && mut_i < hi {
+                let mut_j: u64 = mut_i
+                while mut_j < hi && ev_is_word_byte(src.byte(mut_j)) {
+                    mut_j = mut_j + 1u64
+                }
+                if mut_j > mut_i {
+                    let w: str = src[mut_i..mut_j].clone()
+                    if w == "pub" || w == "priv" || w == "linear" || w == "extern" || w == "shareable" {
+                        mut_i = mut_j
+                        while mut_i < hi && (src.byte(mut_i) == ' ' || src.byte(mut_i) == '\t') {
+                            mut_i = mut_i + 1u64
+                        }
+                        continue
+                    }
+                }
+                mut_skip = false
+            }
+            if mut_i >= hi {
+                return d.sig.clone()
+            }
+            let body: u64 = ev_body_brace_at(src, mut_i, hi)
+            let end: u64 = if body < hi { body } else { hi }
+            let full: str = src[mut_i..end].trim().clone()
+            if full.len() > 0u64 {
+                return full
+            }
+            return d.sig.clone()
+        }
+    }
+    d.sig.clone()
+}
+
+/// Count parameters in the first parenthesized list of a signature (heuristic; matches the
+/// existing `edit_check` scanner).
+priv fn ev_param_scan(sig: str) -> (u64, bool) {
+    let n: u64 = sig.len()
+    let open: u64 = 0u64
+    let found_open: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if sig.byte(i) == '(' {
+            open = i
+            found_open = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found_open {
+        return (0u64, false)
+    }
+    let start: u64 = open + 1u64
+    let depth: u64 = 0u64
+    let angle: u64 = 0u64
+    let commas: u64 = 0u64
+    let nonspace: bool = false
+    let j: u64 = start
+    while j < n {
+        let b: u8 = sig.byte(j)
+        if b == ')' && depth == 0u64 && angle == 0u64 {
+            if nonspace {
+                return (commas + 1u64, true)
+            }
+            return (0u64, true)
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth = depth + 1u64
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if depth > 0u64 { depth = depth - 1u64 }
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == '<' {
+            angle = angle + 1u64
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == '>' {
+            if angle > 0u64 { angle = angle - 1u64 }
+            nonspace = true
+            j = j + 1u64
+            continue
+        }
+        if b == ',' && depth == 0u64 && angle == 0u64 {
+            commas = commas + 1u64
+            j = j + 1u64
+            continue
+        }
+        if !(b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            nonspace = true
+        }
+        j = j + 1u64
+    }
+    (0u64, false)
+}
+
+priv fn ev_is_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.ends_with("_test.blood")
+}
+
+priv fn ev_dir_of(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            last = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    if !found { return "" }
+    path[0u64..last].clone()
+}
+
+/// Test-sibling status for a file: `foo.blood` has sibling `foo_tests.blood` (or `foo_test.blood`)
+/// present in the indexed files. Files that are themselves test files are reported as having a
+/// test file (the file itself), so `test_sibling` means "a sibling test file is available" for
+/// non-test files and "this is a test file" for test files.
+priv fn ev_has_test_sibling(idx: Index, path: str) -> bool {
+    if ev_is_test_file(path) {
+        return true
+    }
+    let stem: str = if path.ends_with(".blood") {
+        path[0u64..path.len() - 6u64].clone()
+    } else {
+        path.clone()
+    }
+    let want1: str = "${stem}_tests.blood"
+    let want2: str = "${stem}_test.blood"
+    for f in idx.files {
+        if f.path == want1 || f.path == want2 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ev_has_u64(v: Vec<u64>, x: u64) -> bool {
+    for e in v {
+        if e == x { return true }
+    }
+    false
+}
+
+priv fn ev_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = text.split("\n")
+    let has_nl: bool = text.ends_with("\n")
+    let take: u64 = if has_nl && parts.len() > 0u64 { parts.len() - 1u64 } else { parts.len() }
+    for i in 0..take {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// Compact unified-ish diff preview: headers, one hunk range header, then changed `-`/`+` lines
+/// (common prefix/suffix trimmed) capped at `EV_DIFF_MAX_LINES` with an explicit omission line.
+priv fn ev_diff_preview(path: str, old_text: str, new_text: str) -> str {
+    let a: Vec<str> = ev_split_lines(old_text)
+    let b: Vec<str> = ev_split_lines(new_text)
+    let a_len: u64 = a.len()
+    let b_len: u64 = b.len()
+    let prefix: u64 = 0u64
+    while prefix < a_len && prefix < b_len && a[prefix] == b[prefix] {
+        prefix = prefix + 1u64
+    }
+    let suffix: u64 = 0u64
+    while suffix < a_len - prefix && suffix < b_len - prefix && a[a_len - 1u64 - suffix] == b[b_len - 1u64 - suffix] {
+        suffix = suffix + 1u64
+    }
+    let a_lo: u64 = prefix
+    let a_hi: u64 = a_len - suffix
+    let b_lo: u64 = prefix
+    let b_hi: u64 = b_len - suffix
+    let a_cnt: u64 = a_hi - a_lo
+    let b_cnt: u64 = b_hi - b_lo
+    let a_start: u64 = if a_cnt > 0u64 { a_lo + 1u64 } else { a_lo }
+    let b_start: u64 = if b_cnt > 0u64 { b_lo + 1u64 } else { b_lo }
+    let total: u64 = a_cnt + b_cnt
+    let out: str = ""
+    out.push("--- ${path}\n")
+    out.push("+++ ${path}\n")
+    out.push("@@ -${a_start},${a_cnt} +${b_start},${b_cnt} @@\n")
+    let shown: u64 = 0u64
+    let ai: u64 = a_lo
+    while ai < a_hi && shown < EV_DIFF_MAX_LINES {
+        out.push("-${a[ai]}\n")
+        shown = shown + 1u64
+        ai = ai + 1u64
+    }
+    let bi: u64 = b_lo
+    while bi < b_hi && shown < EV_DIFF_MAX_LINES {
+        out.push("+${b[bi]}\n")
+        shown = shown + 1u64
+        bi = bi + 1u64
+    }
+    if total > shown {
+        out.push("... truncated: ${total - shown} diff lines omitted\n")
+    }
+    out
+}
+
+priv fn ev_plan_mode(idx: Index, file_text: str, target_id: u64, payload: str, mode: str) -> Option<EditResult> {
+    if mode == "replace" {
+        return edit_replace_body(idx, file_text, target_id, payload)
+    }
+    if mode == "insert-before" {
+        return edit_insert_before(idx, file_text, target_id, payload)
+    }
+    if mode == "insert-after" {
+        return edit_insert_after(idx, file_text, target_id, payload)
+    }
+    if mode == "delete" {
+        return edit_delete_symbol(idx, file_text, target_id)
+    }
+    Option.None
+}
+
+/// Plan one edit and validate the resulting file text with the exact Blood parser. Planning
+/// failure -> `result=None, valid=false, error="plan-failed", diff=""`. Exact parse rejection ->
+/// `valid=false, error="parse-rejected"` with the planned result disclosed. Accepted source ->
+/// `valid=true, error=""`. A diff preview is always computed when planning succeeded.
+pub fn edit_plan_validated(idx: Index, file_text: str, target_id: u64, payload: str, mode: str) -> EditCheck {
+    let planned: Option<EditResult> = ev_plan_mode(idx, file_text, target_id, payload, mode)
+    if planned is Option.None {
+        return EditCheck { result: Option.None, valid: false, error: "plan-failed", diff: "" }
+    }
+    let r: EditResult = planned ?? EditResult { path: "", start_line: 0u64, end_line: 0u64, old_lines: 0u64, new_lines: 0u64, new_text: "" }
+    let diff: str = ev_diff_preview(r.path, file_text, r.new_text)
+    let parsed: Option<Parsed> = parse_source_exact(r.path, r.new_text)
+    if parsed is Option.None {
+        return EditCheck {
+            result: Option.Some(r),
+            valid: false,
+            error: "parse-rejected",
+            diff,
+        }
+    }
+    EditCheck {
+        result: Option.Some(r),
+        valid: true,
+        error: "",
+        diff,
+    }
+}
+
+priv fn ev_warn_append(warnings: str, name: str) -> str {
+    if warnings.len() == 0u64 {
+        return name.clone()
+    }
+    "${warnings},${name}"
+}
+
+/// Stronger edit-check XML: signature parameter count, textual `needs`/`fails` clauses,
+/// `requires`/`ensures` flags, visibility, test-sibling status, direct caller breakdown with
+/// sites, and heuristic warning flags (`pub_changed` = target is `pub`, `no_callers` = no direct
+/// callers, `callers_outside_package` = some direct caller's directory differs from target's).
+pub fn edit_check_strong_xml(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "<edit-check-strong error='unknown-target' count='0' counts_floor='1'/>\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let sig: str = ev_full_sig(idx, d)
+    let scan: (u64, bool) = ev_param_scan(sig)
+    let params: u64 = scan.0
+    let params_known: bool = scan.1
+    let pk: str = if params_known { "1" } else { "0" }
+    let needs_txt: str = ev_clause_slice(sig, "needs")
+    let fails_txt: str = ev_clause_slice(sig, "fails")
+    let has_needs: u64 = if needs_txt.len() > 0u64 { 1u64 } else { 0u64 }
+    let has_fails: u64 = if fails_txt.len() > 0u64 { 1u64 } else { 0u64 }
+    let req_flag: u64 = if ev_clause_slice(sig, "requires").len() > 0u64 { 1u64 } else { 0u64 }
+    let ens_flag: u64 = if ev_clause_slice(sig, "ensures").len() > 0u64 { 1u64 } else { 0u64 }
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let rows: Vec<CallerRow> = caller_rows(idx, targets)
+    let ids: Vec<u64> = Vec.new()
+    for r in rows {
+        ids.push(r.def_id)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    let target_dir: str = ev_dir_of(d.path)
+    let test_callers: u64 = 0u64
+    let other_file_callers: u64 = 0u64
+    let outside_pkg: bool = false
+    for id in ordered {
+        let cd: Def = idx.defs[id]
+        if ev_is_test_file(cd.path) {
+            test_callers = test_callers + 1u64
+        }
+        if cd.path != d.path {
+            other_file_callers = other_file_callers + 1u64
+        }
+        if ev_dir_of(cd.path) != target_dir {
+            outside_pkg = true
+        }
+    }
+    let is_pub: bool = d.vis == "pub"
+    let no_callers: bool = ordered.len() == 0u64
+    let pub_changed: u64 = if is_pub { 1u64 } else { 0u64 }
+    let no_callers_u: u64 = if no_callers { 1u64 } else { 0u64 }
+    let outside_u: u64 = if outside_pkg { 1u64 } else { 0u64 }
+    let mut_warnings: str = ""
+    if is_pub {
+        mut_warnings = ev_warn_append(mut_warnings, "pub_changed")
+    }
+    if no_callers {
+        mut_warnings = ev_warn_append(mut_warnings, "no_callers")
+    }
+    if outside_pkg {
+        mut_warnings = ev_warn_append(mut_warnings, "callers_outside_package")
+    }
+    let test_sibling: u64 = if ev_has_test_sibling(idx, d.path) { 1u64 } else { 0u64 }
+    let out: str = ""
+    out.push("<edit-check-strong of='${xml_escape(d.name)}' t='${xml_escape(d.kind)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' vis='${d.vis}' sig='${xml_escape(sig)}' params='${params}' params_known='${pk}' needs='${xml_escape(needs_txt)}' fails='${xml_escape(fails_txt)}' has_needs='${has_needs}' has_fails='${has_fails}' requires='${req_flag}' ensures='${ens_flag}' test_sibling='${test_sibling}' callers='${ordered.len()}' test_callers='${test_callers}' other_file_callers='${other_file_callers}' pub_changed='${pub_changed}' no_callers='${no_callers_u}' callers_outside_package='${outside_u}' warnings='${xml_escape(mut_warnings)}' count='${ordered.len()}' counts_floor='1' package_heuristic='dir'>\n")
+    for id in ordered {
+        let cd: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in rows {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !ev_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        lines.sort()
+        let in_test: str = if ev_is_test_file(cd.path) { "1" } else { "0" }
+        let other_file: str = if cd.path != d.path { "1" } else { "0" }
+        out.push("<caller t='${cd.kind}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}' line='${cd.line}' sites_at='${join_lines(lines)}' in_test_file='${in_test}' other_file='${other_file}'/>\n")
+    }
+    out.push("</edit-check-strong>\n")
+    out
+}
+
+/// JSON mirror of `edit_check_strong_xml`.
+pub fn edit_check_strong_json(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "{\"error\":\"unknown-target\",\"count\":0,\"counts_floor\":1}\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let sig: str = ev_full_sig(idx, d)
+    let scan: (u64, bool) = ev_param_scan(sig)
+    let params: u64 = scan.0
+    let params_known: u64 = if scan.1 { 1u64 } else { 0u64 }
+    let needs_txt: str = ev_clause_slice(sig, "needs")
+    let fails_txt: str = ev_clause_slice(sig, "fails")
+    let has_needs: u64 = if needs_txt.len() > 0u64 { 1u64 } else { 0u64 }
+    let has_fails: u64 = if fails_txt.len() > 0u64 { 1u64 } else { 0u64 }
+    let req_flag: u64 = if ev_clause_slice(sig, "requires").len() > 0u64 { 1u64 } else { 0u64 }
+    let ens_flag: u64 = if ev_clause_slice(sig, "ensures").len() > 0u64 { 1u64 } else { 0u64 }
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let rows: Vec<CallerRow> = caller_rows(idx, targets)
+    let ids: Vec<u64> = Vec.new()
+    for r in rows {
+        ids.push(r.def_id)
+    }
+    let ordered: Vec<u64> = source_order(idx, ids)
+    let target_dir: str = ev_dir_of(d.path)
+    let test_callers: u64 = 0u64
+    let other_file_callers: u64 = 0u64
+    let outside_pkg: bool = false
+    for id in ordered {
+        let cd: Def = idx.defs[id]
+        if ev_is_test_file(cd.path) {
+            test_callers = test_callers + 1u64
+        }
+        if cd.path != d.path {
+            other_file_callers = other_file_callers + 1u64
+        }
+        if ev_dir_of(cd.path) != target_dir {
+            outside_pkg = true
+        }
+    }
+    let is_pub: bool = d.vis == "pub"
+    let no_callers: bool = ordered.len() == 0u64
+    let pub_changed: u64 = if is_pub { 1u64 } else { 0u64 }
+    let no_callers_u: u64 = if no_callers { 1u64 } else { 0u64 }
+    let outside_u: u64 = if outside_pkg { 1u64 } else { 0u64 }
+    let mut_warnings: str = ""
+    if is_pub {
+        mut_warnings = ev_warn_append(mut_warnings, "pub_changed")
+    }
+    if no_callers {
+        mut_warnings = ev_warn_append(mut_warnings, "no_callers")
+    }
+    if outside_pkg {
+        mut_warnings = ev_warn_append(mut_warnings, "callers_outside_package")
+    }
+    let test_sibling: u64 = if ev_has_test_sibling(idx, d.path) { 1u64 } else { 0u64 }
+    let out: str = "{\"of\":${json_escape(d.name)},\"t\":${json_escape(d.kind)},\"path\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"vis\":${json_escape(d.vis)},\"sig\":${json_escape(sig)},\"params\":${params},\"params_known\":${params_known},\"needs\":${json_escape(needs_txt)},\"fails\":${json_escape(fails_txt)},\"has_needs\":${has_needs},\"has_fails\":${has_fails},\"requires\":${req_flag},\"ensures\":${ens_flag},\"test_sibling\":${test_sibling},\"callers\":${ordered.len()},\"test_callers\":${test_callers},\"other_file_callers\":${other_file_callers},\"pub_changed\":${pub_changed},\"no_callers\":${no_callers_u},\"callers_outside_package\":${outside_u},\"warnings\":${json_escape(mut_warnings)},\"count\":${ordered.len()},\"counts_floor\":1,\"package_heuristic\":\"dir\",\"rows\":["
+    for oi in 0..ordered.len() {
+        if oi > 0u64 {
+            out.push(",")
+        }
+        let id: u64 = ordered[oi]
+        let cd: Def = idx.defs[id]
+        let lines: Vec<u64> = Vec.new()
+        for r in rows {
+            if r.def_id == id {
+                for ln in r.lines {
+                    if !ev_has_u64(lines, ln) {
+                        lines.push(ln)
+                    }
+                }
+            }
+        }
+        lines.sort()
+        let in_test: u64 = if ev_is_test_file(cd.path) { 1u64 } else { 0u64 }
+        let other_file: u64 = if cd.path != d.path { 1u64 } else { 0u64 }
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":[")
+        for k in 0..lines.len() {
+            if k > 0u64 {
+                out.push(",")
+            }
+            out.push("${lines[k]}")
+        }
+        out.push("],\"in_test_file\":${in_test},\"other_file\":${other_file}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn ev_dead_candidate(idx: Index, target_id: u64) -> bool {
+    let ids: Vec<u64> = dead_defs(idx)
+    for id in ids {
+        if id == target_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Pre-edit safety warnings for delete/replace: direct caller count, public visibility, number of
+/// reaching tests, and whether the target matches the dead-code candidate heuristic. Heuristic
+/// counts are floors (`counts_floor='1'`).
+pub fn edit_safety_xml(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "<edit-safety error='unknown-target' count='0' counts_floor='1'/>\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let has_callers: u64 = caller_rows(idx, targets).len()
+    let tested_by: u64 = reaching_tests(idx, targets).len()
+    let is_pub: u64 = if d.vis == "pub" { 1u64 } else { 0u64 }
+    let dead: u64 = if ev_dead_candidate(idx, target_id) { 1u64 } else { 0u64 }
+    "<edit-safety of='${xml_escape(d.name)}' t='${xml_escape(d.kind)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' has_callers='${has_callers}' is_pub='${is_pub}' tested_by='${tested_by}' dead_candidate='${dead}' count='1' counts_floor='1'/>\n"
+}
+
+/// JSON mirror of `edit_safety_xml`.
+pub fn edit_safety_json(idx: Index, target_id: u64) -> str {
+    if target_id >= idx.defs.len() {
+        return "{\"error\":\"unknown-target\",\"count\":0,\"counts_floor\":1}\n"
+    }
+    let d: Def = idx.defs[target_id]
+    let targets: Vec<u64> = Vec.new()
+    targets.push(target_id)
+    let has_callers: u64 = caller_rows(idx, targets).len()
+    let tested_by: u64 = reaching_tests(idx, targets).len()
+    let is_pub: u64 = if d.vis == "pub" { 1u64 } else { 0u64 }
+    let dead: u64 = if ev_dead_candidate(idx, target_id) { 1u64 } else { 0u64 }
+    "{\"of\":${json_escape(d.name)},\"t\":${json_escape(d.kind)},\"path\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"has_callers\":${has_callers},\"is_pub\":${is_pub},\"tested_by\":${tested_by},\"dead_candidate\":${dead},\"count\":1,\"counts_floor\":1}\n"
+}

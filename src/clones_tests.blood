@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for normalized function-body clone detection in `clones.blood`.
+namespace bleedwire
+
+priv fn cl_tests_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn cl_tests_corpus() -> Index {
+    let a_text: str = "namespace demo.a\n/// sum helper\npub fn sum_a(xs: Vec<u64>) -> u64 {\n    let total = 0u64\n    for x in xs {\n        total = total + x\n    }\n    total\n}\npub fn sum_b(values: Vec<u64>) -> u64 {\n    // renamed locals and different constants\n    let acc = 1u64\n    for v in values {\n        acc = acc + v\n    }\n    acc\n}\npub fn alpha(a: u64) -> u64 {\n    let b = a + 1u64\n    let c = b * 2u64\n    let d = c + b\n    return d\n}\npub fn tiny_a(x: u64) -> u64 { x + 1u64 }\n"
+    let b_text: str = "namespace demo.b\npub fn beta(a: u64) -> u64 {\n    // comments do not affect the normalized token stream\n    let b = a + 1u64\n    let c = b * 2u64\n    let d = c + b\n    return d\n}\npub fn product(n: u64) -> u64 {\n    let p = 1u64\n    let q = n * 2u64\n    let r = q - 3u64\n    return r\n}\npub fn tiny_b(y: u64) -> u64 { y + 2u64 }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/a.blood", text: a_text })
+    files.push(SourceFile { path: "pkg/b.blood", text: b_text })
+    build(files)
+}
+
+test "clones detects identical and renamed function bodies" {
+    let idx: Index = cl_tests_corpus()
+    let x: str = clones_xml(idx, 0u64)
+    assert x.contains("<clones schema='bleedwire.clones/v1'")
+    assert x.contains("min_lines='4'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("similarity='100'")
+    assert x.contains("n='sum_a'") && x.contains("n='sum_b'")
+    assert x.contains("n='alpha'") && x.contains("n='beta'")
+    assert !x.contains("n='product'")
+    assert !x.contains("n='tiny_a'")
+    assert !x.contains("n='tiny_b'")
+    assert x.contains("groups='2'") && x.contains("total_groups='2'")
+    // sum group: min body_lines 5, saved (2-1)*5 = 5; alpha/beta: 4 lines, saved 4.
+    assert x.contains("total_saved_lines='9'")
+    assert x.contains("exact='1'")
+    assert x.contains("exact='0'")
+    // sorting: larger saved_lines group first.
+    let ia: u64 = x.find("n='sum_a'") ?? 0u64
+    let ib: u64 = x.find("n='alpha'") ?? 0u64
+    assert ia > 0u64 && ib > ia
+    // Lower min_lines includes the one-line functions.
+    let m: str = clones_xml(idx, 1u64)
+    assert m.contains("min_lines='1'")
+    assert m.contains("n='tiny_a'") && m.contains("n='tiny_b'")
+    assert m.contains("total_groups='3'")
+    // Higher threshold excludes every function in this corpus.
+    let hi: str = clones_xml(idx, 6u64)
+    assert hi.contains("min_lines='6'")
+    assert hi.contains("groups='0'") && hi.contains("total_saved_lines='0'")
+    assert hi.contains("defs_scanned='0'")
+    let j: str = clones_json(idx, 0u64)
+    assert cl_tests_json_balanced(j)
+    assert j.contains("\"total_groups\":2")
+    assert j.contains("\"total_saved_lines\":9")
+    assert j.contains("\"groups\":2")
+    assert j.contains("\"n\":\"sum_a\"")
+    assert j.contains("\"normalization\":")
+    let jm: str = clones_json(idx, 1u64)
+    assert cl_tests_json_balanced(jm)
+    assert jm.contains("\"total_groups\":3")
+    assert jm.contains("\"n\":\"tiny_b\"")
+    assert clones_xml(idx, 0u64) == x
+    assert clones_json(idx, 0u64) == j
+}
+
+test "clones handles empty and short corpora deterministically" {
+    let empty_files: Vec<SourceFile> = Vec.new()
+    let empty: Index = build(empty_files)
+    let ex: str = clones_xml(empty, 0u64)
+    assert ex.contains("<clones ")
+    assert ex.contains("min_lines='4'")
+    assert ex.contains("groups='0'")
+    assert ex.contains("total_groups='0'")
+    assert ex.contains("total_saved_lines='0'")
+    assert ex.contains("counts_floor='1'")
+    let ej: str = clones_json(empty, 0u64)
+    assert cl_tests_json_balanced(ej)
+    assert ej.contains("\"groups\":0")
+    assert ej.contains("\"total_groups\":0")
+    assert ej.contains("\"total_saved_lines\":0")
+    assert clones_xml(empty, 0u64) == ex
+    assert clones_json(empty, 0u64) == ej
+
+    let short_text: str = "namespace demo.short\npub fn only(x: u64) -> u64 {\n    let a = x + 1u64\n    let b = a + 2u64\n    let c = b + 3u64\n    return c\n}\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "short.blood", text: short_text })
+    let idx: Index = build(files)
+    let sx: str = clones_xml(idx, 0u64)
+    assert sx.contains("fn_defs='1'")
+    assert sx.contains("defs_scanned='1'")
+    assert sx.contains("groups='0'")
+    assert !sx.contains("<group ")
+    let sj: str = clones_json(idx, 0u64)
+    assert cl_tests_json_balanced(sj)
+    assert sj.contains("\"fn_defs\":1") && sj.contains("\"defs_scanned\":1")
+}

@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for the `--lego` trait/service implementation checklist.
+namespace bleedwire
+
+priv fn lgt_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn lgt_trait_corpus() -> Index {
+    let src: str = "namespace demo\n/// Shape trait.\npub trait Shape {\n    fn area(x: Self) -> u64\n    fn label(x: Self) -> str\n}\n/// Square shape.\npub struct Square { pub side: u64 }\nimpl Shape for Square {\n    fn area(x: Self) -> u64 { x.side }\n}\n/// Circle shape.\npub struct Circle { pub r: u64 }\nimpl Shape for Circle {\n    fn label(x: Self) -> str { \"circle\" }\n}\n/// Lonely trait.\npub trait Lonely {\n    fn only(x: Self) -> u64\n}\n"
+    build([SourceFile { path: "shape.blood", text: src }])
+}
+
+priv fn lgt_service_corpus() -> Index {
+    let src: str = "namespace demo\n/// Clock service.\npub service Clock {\n    fn now() -> u64\n    fn sleep(ms: u64) -> u64\n}\nlayer AClock: Clock {\n    fn now() -> u64 { 1u64 }\n}\nlayer ZClock: Clock {\n    fn sleep(ms: u64) -> u64 { ms }\n}\nservice Logger {\n    fn log(msg: str) -> u64\n}\nlayer SysLog: Logger {\n    fn log(msg: str) -> u64 { 1u64 }\n}\n"
+    build([SourceFile { path: "clock.blood", text: src }])
+}
+
+test "lego trait lists ops, providers and missing checklist rows" {
+    let idx: Index = lgt_trait_corpus()
+    let x: str = lego_xml(idx, "Shape", 10u64)
+    assert x.contains("<lego of='Shape' kind='trait' found='1'")
+    assert x.contains("ops='2'")
+    assert x.contains("done='2'")
+    assert x.contains("missing='0'")
+    assert x.contains("implementors='2'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("<op name='area' done='1' impl_by='Square'")
+    assert x.contains("<op name='label' done='1' impl_by='Circle'")
+    assert x.contains("<impl kind='impl' by='Square'")
+    assert x.contains("display='impl Shape for Square'")
+    assert x.contains("<member op='area' by='Square'")
+    assert x.contains("<member op='label' by='Circle'")
+    assert lego_xml(idx, "Shape", 10u64) == x
+    let j: str = lego_json(idx, "Shape", 10u64)
+    assert lgt_json_balanced(j)
+    assert j.contains("\"kind\":\"trait\"")
+    assert j.contains("\"done\":2")
+    assert j.contains("\"missing\":0")
+    assert j.contains("\"impl_by\":[\"Square\"]")
+    assert lego_json(idx, "Shape", 10u64) == j
+}
+
+test "lego trait reports missing member and no-implementor cases" {
+    let src: str = "namespace demo\ntrait Two {\n    fn first(x: Self) -> u64\n    fn second(x: Self) -> u64\n}\nstruct One { pub n: u64 }\nimpl Two for One {\n    fn first(x: Self) -> u64 { x.n }\n}\ntrait Lonely {\n    fn only(x: Self) -> u64\n}\n"
+    let idx: Index = build([SourceFile { path: "t.blood", text: src }])
+    let x: str = lego_xml(idx, "Two", 10u64)
+    assert x.contains("ops='2' done='1' missing='1' implementors='1'")
+    assert x.contains("<op name='first' done='1' impl_by='One'")
+    assert x.contains("<op name='second' done='0' impl_by=''")
+    let l: str = lego_xml(idx, "Lonely", 10u64)
+    assert l.contains("found='1'")
+    assert l.contains("ops='1' done='0' missing='1' implementors='0'")
+    assert l.contains("<op name='only' done='0' impl_by=''")
+    let lj: str = lego_json(idx, "Lonely", 10u64)
+    assert lgt_json_balanced(lj) && lj.contains("\"implementors\":0")
+}
+
+test "lego service matches layers and computes done across hidden implementors with k cap" {
+    let idx: Index = lgt_service_corpus()
+    let x: str = lego_xml(idx, "Clock", 10u64)
+    assert x.contains("<lego of='Clock' kind='service' found='1'")
+    assert x.contains("ops='2' done='2' missing='0' implementors='2'")
+    assert x.contains("<op name='now' done='1' impl_by='AClock'")
+    assert x.contains("<op name='sleep' done='1' impl_by='ZClock'")
+    assert x.contains("<impl kind='layer' by='AClock'")
+    assert x.contains("<impl kind='layer' by='ZClock'")
+    assert x.contains("<member op='now' by='AClock'")
+    assert x.contains("<member op='sleep' by='ZClock'")
+    let capped: str = lego_xml(idx, "Clock", 1u64)
+    assert capped.contains("shown='1' capped='1'")
+    // sleep is provided by the hidden second layer; done must still be 1.
+    assert capped.contains("<op name='sleep' done='1' impl_by='ZClock'")
+    let j: str = lego_json(idx, "Clock", 10u64)
+    assert lgt_json_balanced(j)
+    assert j.contains("\"kind\":\"service\"")
+    assert j.contains("\"by\":\"AClock\"")
+    assert j.contains("\"by\":\"ZClock\"")
+    let logger: str = lego_xml(idx, "Logger", 0u64)
+    assert logger.contains("kind='service' found='1'")
+    assert logger.contains("<op name='log' done='1' impl_by='SysLog'")
+}
+
+test "lego unknown and non-trait/service targets disclose kind and error" {
+    let idx: Index = lgt_trait_corpus()
+    let miss: str = lego_xml(idx, "DoesNotExist", 10u64)
+    assert miss.contains("found='0'")
+    assert miss.contains("error='not-found'")
+    assert miss.contains("kind=''")
+    let missj: str = lego_json(idx, "DoesNotExist", 10u64)
+    assert lgt_json_balanced(missj) && missj.contains("\"error\":\"not-found\"")
+    let st: str = lego_xml(idx, "Square", 10u64)
+    assert st.contains("found='0'")
+    assert st.contains("error='not-trait-or-service'")
+    assert st.contains("kind='struct'")
+    assert st.contains("target='Square'")
+    let stj: str = lego_json(idx, "Square", 10u64)
+    assert lgt_json_balanced(stj)
+    assert stj.contains("\"error\":\"not-trait-or-service\"")
+    assert stj.contains("\"kind\":\"struct\"")
+    let empty: str = lego_xml(idx, "", 0u64)
+    assert empty.contains("error='not-found'") && empty.contains("found='0'")
+}

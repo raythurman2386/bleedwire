@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for architecture layering rules in `arch.blood`.
+namespace bleedwire
+
+priv fn ar_tests_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn ar_tests_corpus() -> Index {
+    let a: str = "namespace app.api\npub fn handler() -> u64 { store() }\n"
+    let b: str = "namespace app.db\npub fn store() -> u64 { 1u64 }\n"
+    let c: str = "namespace app.api\npub fn local_helper() -> u64 { 2u64 }\npub fn use_local() -> u64 { local_helper() }\n"
+    let c2: str = "namespace app.api\npub fn other() -> u64 { local_helper() }\n"
+    let d: str = "namespace app.util\npub fn fmt() -> u64 { 3u64 }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "src/api/a.blood", text: a })
+    files.push(SourceFile { path: "src/db/b.blood", text: b })
+    files.push(SourceFile { path: "src/api/c.blood", text: c })
+    files.push(SourceFile { path: "src/api/c2.blood", text: c2 })
+    files.push(SourceFile { path: "src/util/d.blood", text: d })
+    build(files)
+}
+
+test "arch detects deny violations and records allow rules" {
+    let idx: Index = ar_tests_corpus()
+    let rules: str = "# layering rules\ndeny src/api/* -> src/db/*\n// informational\nallow src/util/* -> src/*\n"
+    let x: str = arch_xml(idx, rules)
+    assert x.contains("<arch schema='bleedwire.arch/v1'")
+    assert x.contains("violations='1'")
+    assert x.contains("violation_rules='1'")
+    assert x.contains("gate='1'")
+    assert x.contains("rules_checked='2'")
+    assert x.contains("denies='1'")
+    assert x.contains("allows='1'")
+    assert x.contains("warnings='0'")
+    assert x.contains("samples='1'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("<violation rule='deny src/api/* -&gt; src/db/*' from='src/api/*' to='src/db/*' count='1' line='2'/>")
+    assert x.contains("<sample rule='deny src/api/* -&gt; src/db/*' caller='handler' caller_p='src/api/a.blood' callee='store' callee_p='src/db/b.blood'/>")
+    assert x.contains("<allow rule='allow src/util/* -&gt; src/*'")
+    let j: str = arch_json(idx, rules)
+    assert ar_tests_json_balanced(j)
+    assert j.contains("\"violations\":1")
+    assert j.contains("\"gate\":1")
+    assert j.contains("\"rules_checked\":2")
+    assert j.contains("\"denies\":1")
+    assert j.contains("\"allows\":1")
+    assert j.contains("\"caller\":\"handler\"")
+    assert j.contains("\"callee\":\"store\"")
+    assert j.contains("\"allowed_rows\":[")
+    assert arch_xml(idx, rules) == x
+    assert arch_json(idx, rules) == j
+}
+
+test "arch passes with allow only, no rule, empty rules and non-matching rules" {
+    let idx: Index = ar_tests_corpus()
+    let allow_only: str = "allow src/api/* -> src/db/*\n"
+    let ax: str = arch_xml(idx, allow_only)
+    assert ax.contains("violations='0'")
+    assert ax.contains("gate='0'")
+    assert ax.contains("rules_checked='1'")
+    assert ax.contains("allows='1'")
+    assert ax.contains("denies='0'")
+    assert ax.contains("<allow ")
+    let aj: str = arch_json(idx, allow_only)
+    assert ar_tests_json_balanced(aj)
+    assert aj.contains("\"gate\":0") && aj.contains("\"violations\":0")
+
+    let no_rule: str = "deny src/web/* -> src/db/*\n"
+    let nx: str = arch_xml(idx, no_rule)
+    assert nx.contains("violations='0'") && nx.contains("gate='0'")
+    assert !nx.contains("<violation ")
+    assert !nx.contains("<sample ")
+
+    let empty: str = ""
+    let ex: str = arch_xml(idx, empty)
+    assert ex.contains("violations='0'")
+    assert ex.contains("gate='0'")
+    assert ex.contains("rules_checked='0'")
+    assert ex.contains("warnings='0'")
+    let ej: str = arch_json(idx, empty)
+    assert ar_tests_json_balanced(ej)
+    assert ej.contains("\"gate\":0") && ej.contains("\"rules_checked\":0")
+
+    let comments: str = "  # just a comment\n\n   // another\n"
+    let cx: str = arch_xml(idx, comments)
+    assert cx.contains("rules_checked='0'") && cx.contains("warnings='0'")
+    assert cx.contains("gate='0'")
+}
+
+test "arch globs match paths, namespaces and children" {
+    let idx: Index = ar_tests_corpus()
+    let ns_exact: str = arch_xml(idx, "deny app.api -> app.db\n")
+    assert ns_exact.contains("violations='1'")
+    assert ns_exact.contains("gate='1'")
+    assert ns_exact.contains("caller='handler'")
+    let ns_prefix: str = arch_xml(idx, "deny app -> app.db\n")
+    assert ns_prefix.contains("violations='1'")
+    let sub: str = arch_xml(idx, "deny *api* -> *db*\n")
+    assert sub.contains("violations='1'")
+    let mid: str = arch_xml(idx, "deny src/*/a.blood -> src/*/b.blood\n")
+    assert mid.contains("violations='1'")
+    let inline: str = arch_xml(idx, "deny src/api/* -> src/db/* # comment after rule\n")
+    assert inline.contains("violations='1'")
+    assert inline.contains("warnings='0'")
+    assert inline.contains("rules_checked='1'")
+}
+
+test "arch skips same-file edges and warns on malformed lines" {
+    let idx: Index = ar_tests_corpus()
+    // src/api -> src/api crosses files via other() -> local_helper(); use_local() -> local_helper()
+    // is same-file and must be skipped.
+    let same: str = "deny src/api/* -> src/api/*\n"
+    let sx: str = arch_xml(idx, same)
+    assert sx.contains("violations='1'")
+    assert sx.contains("gate='1'")
+    assert sx.contains("caller='other'")
+    assert sx.contains("callee='local_helper'")
+    assert !sx.contains("caller='use_local'")
+    let sj: str = arch_json(idx, same)
+    assert ar_tests_json_balanced(sj)
+    assert sj.contains("\"violations\":1")
+    assert sj.contains("\"caller\":\"other\"")
+
+    let mixed: str = "deny only_from\ndeny src/api/* -> src/db/*\nbogus a -> b\n"
+    let mx: str = arch_xml(idx, mixed)
+    assert mx.contains("violations='1'")
+    assert mx.contains("gate='1'")
+    assert mx.contains("rules_checked='1'")
+    assert mx.contains("denies='1'")
+    assert mx.contains("warnings='2'")
+    assert mx.contains("<warning line='1' text='deny only_from'/>")
+    assert mx.contains("<warning line='3' text='bogus a -&gt; b'/>")
+    let mj: str = arch_json(idx, mixed)
+    assert ar_tests_json_balanced(mj)
+    assert mj.contains("\"warnings\":2")
+    assert mj.contains("\"line\":1") && mj.contains("\"line\":3")
+    assert mj.contains("\"violations\":1")
+    assert arch_xml(idx, mixed) == mx
+    assert arch_json(idx, mixed) == mj
+}

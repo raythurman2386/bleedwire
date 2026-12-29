@@ -1,0 +1,30 @@
+# Build output
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Local caches (bleedwire itself has no cache yet; reserve names for future/local use)
+.bleedwire-cache/
+.bleedwire/
+.blood/
+.cache/
+*.cache
+
+# Generated snapshots, traces, logs
+*.jsonl
+*.quality.json
+*.snap
+*.tmp
+
+# Editor and OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.swn
+*~
+.idea/
+.vscode/

@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for approximate variable slicing in `slice.blood`.
+namespace bleedwire
+
+priv fn sl_tests_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn sl_tests_corpus() -> Index {
+    let src: str = "namespace demo.slice\npub fn helper(x: u64) -> u64 { x + 1u64 }\npub fn compute(items: Vec<u64>, base: u64) -> u64 {\n    let total = base\n    let doubled = base * 2u64\n    total = total + doubled\n    if total > 10u64 {\n        total += helper(total)\n    }\n    let shown = helper(total)\n    for it in items {\n        total = total + it\n    }\n    return total\n}\npub fn mutate(x: u64) -> u64 {\n    x = x + 1u64\n    return x\n}\npub fn utf(x: u64) -> u64 {\n    let msg = \"y inside string is not a mention\"\n    let y = x + 1u64 // héllo\n    return y\n}\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/slice.blood", text: src })
+    build(files)
+}
+
+test "slice classifies defs uses calls controls returns and callees" {
+    let idx: Index = sl_tests_corpus()
+    let x: str = slice_xml(idx, "compute total")
+    assert x.contains("<slice schema='bleedwire.slice/v1'")
+    assert x.contains("func='compute'")
+    assert x.contains("var='total'")
+    assert x.contains("found='1'")
+    assert x.contains("ambiguous='0'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("callees='helper'")
+    assert x.contains("defs='4'")
+    assert x.contains("calls='1'")
+    assert x.contains("controls='1'")
+    assert x.contains("returns='1'")
+    assert x.contains("<line n='4' role='def' text='let total = base'")
+    assert x.contains("<line n='6' role='def' text='total = total + doubled'")
+    assert x.contains("<line n='7' role='control' text='if total &gt; 10u64 {'")
+    assert x.contains("<line n='8' role='def' text='total += helper(total)'")
+    assert x.contains("callee='helper'")
+    assert x.contains("ctrl='if'")
+    assert x.contains("<line n='10' role='call' text='let shown = helper(total)'")
+    assert x.contains("<line n='12' role='def' text='total = total + it'")
+    assert x.contains("ctrl='for'")
+    assert x.contains("<line n='14' role='return' text='return total'")
+    assert x.contains("truncated='0'")
+    // Colon and space specs are equivalent.
+    assert slice_xml(idx, "compute:total") == x
+    let j: str = slice_json(idx, "compute total")
+    assert sl_tests_json_balanced(j)
+    assert j.contains("\"func\":\"compute\"")
+    assert j.contains("\"var\":\"total\"")
+    assert j.contains("\"found\":1")
+    assert j.contains("\"callees\":[\"helper\"]")
+    assert j.contains("\"role\":\"return\"")
+    assert j.contains("\"truncated\":0")
+    assert slice_json(idx, "compute total") == j
+}
+
+test "slice handles mutation, no occurrences, missing func and bad spec" {
+    let idx: Index = sl_tests_corpus()
+    let m: str = slice_xml(idx, "mutate x")
+    assert m.contains("found='1'")
+    assert m.contains("<line n='17' role='def' text='x = x + 1u64'")
+    assert m.contains("<line n='18' role='return' text='return x'")
+    assert m.contains("defs='1'")
+    assert m.contains("callees=''")
+    let none: str = slice_xml(idx, "compute not_present")
+    assert none.contains("found='1'")
+    assert none.contains("count='0'")
+    assert none.contains("shown='0'")
+    assert none.contains("callees=''")
+    assert !none.contains("<line ")
+    let nj: str = slice_json(idx, "compute not_present")
+    assert sl_tests_json_balanced(nj)
+    assert nj.contains("\"found\":1") && nj.contains("\"count\":0")
+    let miss: str = slice_xml(idx, "no_such_fn x")
+    assert miss.contains("found='0'")
+    assert miss.contains("reason='missing-func'")
+    assert miss.contains("count='0'")
+    let missj: str = slice_json(idx, "no_such_fn x")
+    assert sl_tests_json_balanced(missj)
+    assert missj.contains("\"found\":0") && missj.contains("\"reason\":\"missing-func\"")
+    let bad: str = slice_xml(idx, "compute")
+    assert bad.contains("found='0'")
+    assert bad.contains("reason='bad-spec'")
+    let badj: str = slice_json(idx, "compute")
+    assert sl_tests_json_balanced(badj)
+    assert badj.contains("\"reason\":\"bad-spec\"")
+}
+
+test "slice handles UTF-8 safely and ignores string contents" {
+    let idx: Index = sl_tests_corpus()
+    let x: str = slice_xml(idx, "utf y")
+    assert x.contains("found='1'")
+    assert x.contains("count='2'")
+    // The string-literal line mentions y only inside quotes and must not be a row.
+    assert !x.contains("role='def' text='let msg =")
+    assert x.contains("n='22' role='def'")
+    assert x.contains("héllo")
+    assert x.contains("n='23' role='return'")
+    let j: str = slice_json(idx, "utf y")
+    assert sl_tests_json_balanced(j)
+    assert j.contains("héllo")
+    assert slice_xml(idx, "utf y") == x
+    assert slice_json(idx, "utf y") == j
+}
+
+test "slice discloses ambiguous function matches and truncates over 120 lines" {
+    let du_a: str = "namespace dup\npub fn dup(x: u64) -> u64 {\n    let a = x + 1u64\n    return a\n}\n"
+    let du_b: str = "namespace dup2\npub fn dup(x: u64) -> u64 {\n    let b = x + 2u64\n    return b\n}\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "a.blood", text: du_a })
+    files.push(SourceFile { path: "b.blood", text: du_b })
+    let didx: Index = build(files)
+    let dx: str = slice_xml(didx, "dup a")
+    assert dx.contains("found='1'")
+    assert dx.contains("matches='2'")
+    assert dx.contains("ambiguous='1'")
+    assert dx.contains("p='a.blood'")
+    let dj: str = slice_json(didx, "dup a")
+    assert sl_tests_json_balanced(dj)
+    assert dj.contains("\"matches\":2") && dj.contains("\"ambiguous\":1")
+
+    let body: str = "namespace many\npub fn many(seed: u64) -> u64 {\n    let acc = seed\n"
+    for _i in 0..130u64 {
+        body.push("    acc = acc + 1u64\n")
+    }
+    body.push("    return acc\n}\n")
+    let mfiles: Vec<SourceFile> = Vec.new()
+    mfiles.push(SourceFile { path: "many.blood", text: body })
+    let midx: Index = build(mfiles)
+    let mx: str = slice_xml(midx, "many acc")
+    assert mx.contains("found='1'")
+    assert mx.contains("truncated='1'")
+    assert mx.contains("shown='120'")
+    assert mx.contains("count='132'")
+    assert mx.contains("max_lines='120'")
+    let mj: str = slice_json(midx, "many acc")
+    assert sl_tests_json_balanced(mj)
+    assert mj.contains("\"truncated\":1") && mj.contains("\"shown\":120")
+}

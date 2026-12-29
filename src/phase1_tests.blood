@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Phase 1 accuracy tests: qualified refs, external vs unresolved, manifests, provenance,
+/// weighted ambiguity, and the Blood-style test planner.
+namespace bleedwire
+
+priv fn p1_find(idx: Index, name: str) -> u64 {
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].name == name { return i }
+    }
+    u64.MAX
+}
+
+priv fn p1_find_path(idx: Index, name: str, path: str) -> u64 {
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].name == name && idx.defs[i].path == path { return i }
+    }
+    u64.MAX
+}
+
+priv fn p1_has(refs: Vec<Ref>, name: str, kind: str, qual: str) -> bool {
+    for r in refs {
+        if r.name == name && r.kind == kind && r.qual == qual { return true }
+    }
+    false
+}
+
+test "phase1 exact and M0 refs capture qualified call paths" {
+    let src: str = "namespace demo.q\npub fn helper() -> u64 { 1u64 }\npub fn run() -> u64 {\n    let a = std.sys.Fs.read_text(\"x\");\n    let b = pkg.http.get(\"y\");\n    helper()\n}\n"
+    let Option.Some(p) = parse_source_exact("q.blood", src) else { assert false; return }
+    assert p.exact
+    assert p1_has(p.refs, "read_text", "dot", "std.sys.Fs.read_text")
+    assert p1_has(p.refs, "get", "dot", "pkg.http.get")
+    assert p1_has(p.refs, "helper", "call", "helper")
+    let scan: Parsed = parse_source_scan("q.blood", src)
+    assert p1_has(scan.refs, "read_text", "dot", "std.sys.Fs.read_text")
+    assert p1_has(scan.refs, "get", "dot", "pkg.http.get")
+    assert p1_has(scan.refs, "helper", "call", "helper")
+}
+
+test "phase1 external vs unresolved vs ambiguous counts and disclosure" {
+    let pkg: SourceFile = SourceFile { path: "package.blood", text: "Package {\n    name: \"app\"\n    src: \"src\"\n    deps: [Dep { name: \"http\" }]\n}\n" }
+    let caller: SourceFile = SourceFile { path: "src/a.blood", text: "namespace app.core\npub fn caller() -> u64 {\n    let n: u64 = 1u64;\n    std.sys.Fs.read_text(\"x\");\n    pkg.http.get(\"y\");\n    http.get(\"z\");\n    Vec.with_capacity(4u64);\n    n.to_str();\n    missing_thing();\n    dup();\n    0u64\n}\n" }
+    let b: SourceFile = SourceFile { path: "src/b.blood", text: "namespace app.core\npub fn dup() -> u64 { 1u64 }\n" }
+    let c: SourceFile = SourceFile { path: "src/c.blood", text: "namespace app.core\npub fn dup() -> u64 { 2u64 }\n" }
+    let idx: Index = build([pkg, caller, b, c])
+    assert idx.external == 5u64
+    assert idx.unresolved == 1u64
+    assert idx.ambiguous == 1u64
+    assert idx.capped == 0u64
+    let xml: str = render_map(idx, idx.rank.clone(), 200u64, true)
+    assert xml.contains("external='5'")
+    assert xml.contains("unresolved='1'")
+    assert xml.contains("ambiguous='1'")
+    let js: str = render_map_json(idx, idx.rank.clone(), 200u64)
+    assert js.contains("\"external\":5")
+    assert js.contains("\"unresolved\":1")
+    let ac: Vec<u64> = amb_counts(idx)
+    let b_id: u64 = p1_find_path(idx, "dup", "src/b.blood")
+    let c_id: u64 = p1_find_path(idx, "dup", "src/c.blood")
+    assert ac[b_id] == 1u64 && ac[c_id] == 1u64
+    assert idx.def_amb[b_id] == 1u64 && idx.def_amb[c_id] == 1u64
+    assert xml.contains("amb='1'")
+    assert js.contains("\"amb\":1")
+    let caller_id: u64 = p1_find(idx, "caller")
+    let saw_split: bool = false
+    for s in idx.sites {
+        if s.from == caller_id && s.prov == "split" { saw_split = true }
+    }
+    assert saw_split
+    assert idx.out_w[caller_id].len() == 2u64
+    for k in 0..idx.out_w[caller_id].len() {
+        let w: f64 = idx.out_w[caller_id][k]
+        assert w > 0.49f64 && w < 0.51f64
+    }
+}
+
+test "phase1 capped ambiguous refs still count and split weights" {
+    let mut_src: str = ""
+    for _ in 0..24u64 {
+        mut_src.push("fn shared() -> u64 { 1u64 }\n")
+    }
+    mut_src.push("fn caller() -> u64 { shared(); std.sys.Fs.read_text(\"x\"); nope() }\n")
+    let idx: Index = build([SourceFile { path: "cap.blood", text: mut_src }])
+    let caller: u64 = p1_find(idx, "caller")
+    assert idx.capped == 1u64
+    assert idx.ambiguous == 1u64
+    assert idx.external == 1u64
+    assert idx.unresolved == 1u64
+    assert idx.out_adj[caller].len() == MAX_FANOUT
+    let sum: f64 = 0.0f64
+    for w in idx.out_w[caller] { sum = sum + w }
+    assert sum > 0.999f64 && sum < 1.001f64
+    let rank2: Vec<f64> = pagerank_uniform(idx, idx.defs.len())
+    let rank3: Vec<f64> = pagerank_uniform(idx, idx.defs.len())
+    for i in 0..rank2.len() { assert rank2[i] == rank3[i] }
+}
+
+test "phase1 edge provenance distinguishes call dot final-segment and impl" {
+    let src: str = "struct Line { pub n: u64 }\ntrait Draw { fn draw(x: Self) -> u64 }\nimpl Draw for Line { fn draw(x: Self) -> u64 { 1u64 } }\nfn Line.total(l: Line) -> u64 { 1u64 }\nfn Line.go(l: Line) -> u64 { l.draw(); l.total() }\nfn plain_target() -> u64 { 1u64 }\nfn plain_caller() -> u64 { plain_target() }\nfn unknown_recv(u) -> u64 { u.total() }\n"
+    let idx: Index = build([SourceFile { path: "prov.blood", text: src }])
+    let go: u64 = p1_find(idx, "Line.go")
+    let unknown: u64 = p1_find(idx, "unknown_recv")
+    let free: u64 = p1_find(idx, "plain_caller")
+    let saw_draw_impl: bool = false
+    let saw_dot: bool = false
+    let saw_call: bool = false
+    let saw_final: bool = false
+    for s in idx.sites {
+        if s.from == go && s.kind == "dot" && s.prov == "impl" { saw_draw_impl = true }
+        if s.from == go && s.kind == "dot" && s.prov == "dot" { saw_dot = true }
+        if s.from == free && s.prov == "call" { saw_call = true }
+        if s.from == unknown && s.prov == "final-segment" { saw_final = true }
+    }
+    assert saw_draw_impl && saw_dot && saw_call && saw_final
+}
+
+test "phase1 manifest parsing extracts packages entries deps and workspace members" {
+    let ws: SourceFile = SourceFile { path: "workspace.blood", text: "/// workspace\nWorkspace {\n    members: [\"pkg/**\", \"apps/*\", \"std\", \"pkg/**\"]\n}\n" }
+    let p1: SourceFile = SourceFile { path: "package.blood", text: "/// doc\nPackage {\n    name: \"beta\"\n    entry: \"beta.main\"\n    src: \"src\"\n    caps: [.Fs]\n    deps: [Dep { name: \"zeta\", caps: [.Fs] }, Dep { name: \"alpha\" }]\n    test_deps: [Dep { name: \"zeta\" }]\n    batches: [Batch { name: \"not-a-package\" }]\n}\n" }
+    let p2: SourceFile = SourceFile { path: "lib/package.blood", text: "Package {\n    name: \"alpha\"\n    entry: \"alpha.main\"\n    src: \"src\"\n    deps: [Dep { name: \"beta\" }]\n}\n" }
+    let code: SourceFile = SourceFile { path: "lib/src/a.blood", text: "pub fn one() -> u64 { 1u64 }\n" }
+    let idx: Index = build([ws, p1, p2, code])
+    let info: ManifestInfo = manifest_info(idx)
+    assert info.packages.len() == 2u64
+    assert info.names.len() == 2u64 && info.names[0] == "alpha" && info.names[1] == "beta"
+    assert info.entries.len() == 2u64 && info.entries[0] == "alpha.main" && info.entries[1] == "beta.main"
+    assert info.deps.len() == 3u64 && info.deps[0] == "alpha" && info.deps[1] == "beta" && info.deps[2] == "zeta"
+    assert info.members.len() == 3u64 && info.members[0] == "apps/*" && info.members[1] == "pkg/**" && info.members[2] == "std"
+    let entries: Vec<str> = entry_names(idx)
+    assert entries.len() == 2u64 && entries[1] == "beta.main"
+    assert idx.defs.len() == 1u64 && idx.defs[0].name == "one"
+}
+
+test "phase1 manifests classify dependency calls external and prefer same-package duplicates" {
+    let pa: SourceFile = SourceFile { path: "a/package.blood", text: "Package {\n    name: \"pkg_a\"\n    src: \"src\"\n    deps: [Dep { name: \"http\" }]\n}\n" }
+    let pb: SourceFile = SourceFile { path: "b/package.blood", text: "Package {\n    name: \"pkg_b\"\n    src: \"src\"\n}\n" }
+    let a_shared: SourceFile = SourceFile { path: "a/src/shared.blood", text: "namespace pkg_a.shared\npub fn shared() -> u64 { 1u64 }\n" }
+    let a_call: SourceFile = SourceFile { path: "a/src/call.blood", text: "namespace pkg_a.call\npub fn caller() -> u64 {\n    shared();\n    http.fetch();\n    pkg_b.unique_remote();\n    mystery()\n}\n" }
+    let b_shared: SourceFile = SourceFile { path: "b/src/shared.blood", text: "namespace pkg_b.shared\npub fn shared() -> u64 { 2u64 }\n" }
+    let idx: Index = build([pa, pb, a_shared, a_call, b_shared])
+    let caller: u64 = p1_find_path(idx, "caller", "a/src/call.blood")
+    let a_id: u64 = p1_find_path(idx, "shared", "a/src/shared.blood")
+    let b_id: u64 = p1_find_path(idx, "shared", "b/src/shared.blood")
+    assert idx.out_adj[caller].len() == 1u64
+    assert idx.out_adj[caller][0] == a_id
+    assert !idx.out_adj[caller].contains(b_id)
+    assert idx.external == 2u64
+    assert idx.unresolved == 1u64
+    assert idx.ambiguous == 0u64
+}
+
+test "phase1 blood test planner sibling naming inline tests and all_reaching" {
+    let lib: SourceFile = SourceFile { path: "src/lib.blood", text: "namespace demo.lib\npub fn leaf() -> u64 { 1u64 }\npub fn mid() -> u64 { leaf() }\ntest \"inline direct leaf\" { leaf() }\ntest \"inline indirect leaf\" { mid() }\ntest \"inline not reaching\" { 1u64 }\n" }
+    let sib: SourceFile = SourceFile { path: "src/lib_tests.blood", text: "namespace demo.lib\n test \"sibling no call\" { 1u64 }\ntest \"sibling calls leaf\" { leaf() }\n" }
+    let sib2: SourceFile = SourceFile { path: "src/lib_test.blood", text: "namespace demo.lib\ntest \"alt sibling\" { 1u64 }\n" }
+    let cross: SourceFile = SourceFile { path: "src/other_tests.blood", text: "namespace demo.other\ntest \"cross file\" { demo.lib.mid() }\n" }
+    let idx: Index = build([lib, sib, sib2, cross])
+    let leaf: u64 = p1_find(idx, "leaf")
+    let mid: u64 = p1_find(idx, "mid")
+    let local: Vec<u64> = blood_test_plan(idx, [leaf], false)
+    let all: Vec<u64> = blood_test_plan(idx, [leaf], true)
+    let local_names: Vec<str> = Vec.new()
+    for id in local { local_names.push(idx.defs[id].name.clone()) }
+    assert local_names.contains("inline direct leaf")
+    assert local_names.contains("sibling no call")
+    assert local_names.contains("sibling calls leaf")
+    assert local_names.contains("alt sibling")
+    assert !local_names.contains("inline indirect leaf")
+    assert !local_names.contains("inline not reaching")
+    assert !local_names.contains("cross file")
+    let all_names: Vec<str> = Vec.new()
+    for id in all { all_names.push(idx.defs[id].name.clone()) }
+    assert all_names.contains("inline direct leaf")
+    assert all_names.contains("inline indirect leaf")
+    assert all_names.contains("sibling no call")
+    assert all_names.contains("sibling calls leaf")
+    assert all_names.contains("alt sibling")
+    assert all_names.contains("cross file")
+    assert !all_names.contains("inline not reaching")
+    assert all.len() >= local.len()
+    // A target that is itself a test is selected; a target function reached directly by an
+    // inline test is selected through the 1-hop rule.
+    let mid_tests_local: Vec<u64> = blood_test_plan(idx, [mid], false)
+    let saw_inline_indirect_via_mid: bool = false
+    for id in mid_tests_local {
+        if idx.defs[id].name == "inline indirect leaf" { saw_inline_indirect_via_mid = true }
+    }
+    assert saw_inline_indirect_via_mid
+    let direct_test: u64 = p1_find(idx, "inline not reaching")
+    let only: Vec<u64> = blood_test_plan(idx, [direct_test], false)
+    let saw_direct_test: bool = false
+    let saw_indirect_again: bool = false
+    for id in only {
+        if id == direct_test { saw_direct_test = true }
+        if idx.defs[id].name == "inline indirect leaf" { saw_indirect_again = true }
+    }
+    assert saw_direct_test
+    assert !saw_indirect_again
+    assert blood_test_plan_note(false).contains("1-hop")
+    assert blood_test_plan_note(true).contains("transitively")
+}
+

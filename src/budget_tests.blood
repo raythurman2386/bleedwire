@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for budgeted shaping, signature packs, detail, explain-rank and quota packs.
+namespace bleedwire
+
+priv fn bt_find_from(s: str, needle: str, from: u64) -> u64 {
+    let n: u64 = needle.len()
+    if n == 0u64 { return from }
+    let mut_i: u64 = from
+    while mut_i + n <= s.len() {
+        if s[mut_i..mut_i + n] == needle { return mut_i }
+        mut_i += 1u64
+    }
+    u64.MAX
+}
+
+priv fn bt_count_sub(s: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let at: u64 = bt_find_from(s, needle, pos)
+        if at == u64.MAX { break }
+        count += 1u64
+        pos = at + needle.len()
+    }
+    count
+}
+
+priv fn bt_attr_u64(s: str, name: str) -> u64 {
+    let key: str = "${name}='"
+    let p: u64 = bt_find_from(s, key, 0u64)
+    if p == u64.MAX { return u64.MAX }
+    let start: u64 = p + key.len()
+    let mut_end: u64 = start
+    while mut_end < s.len() && s.byte(mut_end) != '\'' { mut_end += 1u64 }
+    let raw: str = s[start..mut_end].clone()
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => u64.MAX
+    }
+}
+
+priv fn bt_json_u64(s: str, key: str) -> u64 {
+    let k: str = "\"${key}\":"
+    let p: u64 = bt_find_from(s, k, 0u64)
+    if p == u64.MAX { return u64.MAX }
+    let mut_start: u64 = p + k.len()
+    let mut_end: u64 = mut_start
+    while mut_end < s.len() && s.byte(mut_end) >= '0' && s.byte(mut_end) <= '9' {
+        mut_end += 1u64
+    }
+    let raw: str = s[mut_start..mut_end].clone()
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => u64.MAX
+    }
+}
+
+priv fn bt_corpus() -> Index {
+    let a_text: str = "namespace demo.app\n/// Widget holds counts.\npub struct Widget {\n    pub count: u64,\n    label: str,\n}\nenum Mode { Fast, Slow }\n/// Adds one to helper.\npub fn helper(x: u64) -> u64 { x + 1u64 }\n/// Renders widget using helper.\nfn Widget.render(w: Widget) -> u64 {\n    let a: u64 = helper(w.count)\n    let b: u64 = a + 2u64\n    let c: u64 = b + 3u64\n    let d: u64 = c + 4u64\n    d\n}\n/// Computes total.\npub fn compute(a: u64) -> u64 { helper(a) }\npriv fn dead_fn() -> u64 { 9u64 }\npriv fn type_user(m: Mode) -> u64 { compute(3u64) }\n/// Long worker with a body.\npub fn long_worker(x: u64) -> u64 {\n    let a: u64 = x + 1u64\n    let b: u64 = a + 1u64\n    let c: u64 = b + 1u64\n    let d: u64 = c + 1u64\n    let e: u64 = d + 1u64\n    let f: u64 = e + 1u64\n    let g: u64 = f + 1u64\n    let h: u64 = g + 1u64\n    let i: u64 = h + 1u64\n    let j: u64 = i + 1u64\n    let k: u64 = j + 1u64\n    let l: u64 = k + 1u64\n    l\n}\n"
+    let b_text: str = "// helper note; Widget is used by run\nnamespace demo.app\n/// Runs the app with Widget and compute.\npub fn run(w: Widget) -> u64 { w.render() + compute(2u64) }\n"
+    let c_text: str = "namespace demo.app\n/// Alpha helper for parse task.\npub fn alpha(x: u64) -> u64 { helper(x) }\n/// Beta helper for render task.\npub fn beta(x: u64) -> u64 { alpha(x) }\n/// Gamma helper for tests.\npub fn gamma(x: u64) -> u64 { beta(x) }\n"
+    let t_text: str = "namespace demo.app\ntest \"render works\" { let w = Widget { count: 1u64, label: \"x\" }; assert run(w) == 4u64 }\n"
+    let r_text: str = "namespace rootpkg\npub fn entry() -> u64 { 1u64 }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/a.blood", text: a_text })
+    files.push(SourceFile { path: "pkg/b.blood", text: b_text })
+    files.push(SourceFile { path: "pkg/c.blood", text: c_text })
+    files.push(SourceFile { path: "pkg/a_tests.blood", text: t_text })
+    files.push(SourceFile { path: "root.blood", text: r_text })
+    build(files)
+}
+
+test "budget shape_map omits rows whole within token ceiling" {
+    let idx: Index = bt_corpus()
+    assert shape_map_xml(idx, idx.rank, 200u64, 0u64) == render_map(idx, idx.rank, 200u64, true)
+    assert shape_map_json(idx, idx.rank, 200u64, 0u64) == render_map_json(idx, idx.rank, 200u64)
+    let x: str = shape_map_xml(idx, idx.rank, 200u64, 300u64)
+    assert x.ends_with("</r>\n")
+    assert x.contains("over_ceiling='0'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("max_tokens='300'")
+    assert x.contains("fit_bytes='690'")
+    assert x.contains("est_tokens='")
+    assert estimate_tokens(x) <= 300u64
+    assert x.len() <= 690u64
+    let shown: u64 = bt_attr_u64(x, "shown")
+    let withheld: u64 = bt_attr_u64(x, "withheld")
+    let total: u64 = bt_attr_u64(x, "total")
+    assert shown > 0u64 && withheld > 0u64 && shown + withheld == total
+    assert bt_count_sub(x, "<s ") == shown
+    assert shape_map_xml(idx, idx.rank, 200u64, 300u64) == x
+    let j: str = shape_map_json(idx, idx.rank, 200u64, 300u64)
+    assert estimate_tokens(j) <= 300u64
+    assert j.len() <= 690u64
+    assert j.ends_with("\n")
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("over_ceiling")? == std.json.decode<std.json.Value>("0")?
+    assert v.get("max_tokens")? == std.json.decode<std.json.Value>("300")?
+    assert bt_json_u64(j, "shown") + bt_json_u64(j, "withheld") == bt_json_u64(j, "total")
+    assert bt_json_u64(j, "shown") > 0u64 && bt_json_u64(j, "withheld") > 0u64
+    assert shape_map_json(idx, idx.rank, 200u64, 300u64) == j
+    let tiny: str = shape_map_xml(idx, idx.rank, 200u64, 10u64)
+    assert tiny.contains("over_ceiling='1'")
+    assert tiny.contains("shown='0'")
+    assert bt_attr_u64(tiny, "withheld") == bt_attr_u64(tiny, "total")
+    assert tiny.ends_with("</r>\n")
+    let tj: str = shape_map_json(idx, idx.rank, 200u64, 10u64)
+    assert tj.contains("\"over_ceiling\":1")
+    let tv: std.json.Value = std.json.decode<std.json.Value>(tj)?
+    assert tv.get("shown")? == std.json.decode<std.json.Value>("0")?
+    assert shape_map_json(idx, idx.rank, 200u64, 10u64) == tj
+}
+
+test "budget shape_for shapes ranked lens rows with sig under budget" {
+    let idx: Index = bt_corpus()
+    let scores: Vec<f64> = rank_for(idx, "helper compute")
+    assert shape_for_xml(idx, "helper compute", 25u64, 0u64) == render_for(idx, "helper compute", scores, 25u64)
+    assert shape_for_json(idx, "helper compute", 25u64, 0u64) == render_for_json(idx, "helper compute", scores, 25u64)
+    let x: str = shape_for_xml(idx, "helper compute", 25u64, 260u64)
+    assert estimate_tokens(x) <= 260u64
+    assert x.len() <= 260u64 * 23u64 / 10u64
+    assert x.ends_with("</for>\n")
+    assert x.contains("task='helper compute'")
+    assert x.contains("sig='")
+    assert x.contains("over_ceiling='0'")
+    let shown: u64 = bt_attr_u64(x, "shown")
+    let total: u64 = bt_attr_u64(x, "total")
+    assert shown > 0u64 && shown < total
+    assert bt_count_sub(x, "<s ") == shown
+    assert bt_attr_u64(x, "shown") + bt_attr_u64(x, "withheld") == total
+    assert shape_for_xml(idx, "helper compute", 25u64, 260u64) == x
+    let j: str = shape_for_json(idx, "helper compute", 25u64, 400u64)
+    assert estimate_tokens(j) <= 400u64
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("over_ceiling")? == std.json.decode<std.json.Value>("0")?
+    assert j.contains("\"sig\":\"")
+    assert shape_for_json(idx, "helper compute", 25u64, 400u64) == j
+    let tiny: str = shape_for_xml(idx, "helper compute", 25u64, 5u64)
+    assert tiny.contains("over_ceiling='1'")
+    assert tiny.contains("shown='0'")
+    assert tiny.ends_with("</for>\n")
+    let tj: str = shape_for_json(idx, "helper compute", 25u64, 5u64)
+    assert tj.contains("\"over_ceiling\":1")
+    let _tv: std.json.Value = std.json.decode<std.json.Value>(tj)?
+}
+
+test "budget pack_signatures elides bodies and discloses savings" {
+    let idx: Index = bt_corpus()
+    let x: str = pack_signatures_xml(idx, 0u64)
+    assert x.contains("schema='bleedwire.signatures/v1'")
+    assert x.contains("top_k='50'")
+    assert x.contains("shown='14'") && x.contains("total='14'")
+    assert x.contains("counts_floor='1'")
+    assert x.ends_with("</sigs>\n")
+    assert bt_attr_u64(x, "bytes_saved") > 0u64
+    assert bt_attr_u64(x, "full_bytes") > bt_attr_u64(x, "sig_bytes")
+    assert bt_attr_u64(x, "bytes_saved") == bt_attr_u64(x, "full_bytes") - bt_attr_u64(x, "sig_bytes")
+    assert x.contains("n='long_worker'")
+    assert !x.contains("let a: u64")
+    assert bt_count_sub(x, "<s ") == 14u64
+    assert pack_signatures_xml(idx, 0u64) == x
+    let k3: str = pack_signatures_xml(idx, 3u64)
+    assert k3.contains("top_k='3'") && k3.contains("shown='3'") && k3.contains("total='14'")
+    let j: str = pack_signatures_json(idx, 3u64)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert j.contains("\"shown\":3") && j.contains("\"schema\":\"bleedwire.signatures/v1\"")
+    assert v.get("total")? == std.json.decode<std.json.Value>("14")?
+    assert pack_signatures_json(idx, 3u64) == j
+}
+
+test "budget skeleton groups all printable defs signature-only" {
+    let idx: Index = bt_corpus()
+    let x: str = skeleton_xml(idx)
+    assert x.contains("schema='bleedwire.skeleton/v1'")
+    assert x.contains("files='5'")
+    assert x.contains("symbols='14'")
+    assert x.contains("<f p='pkg/a.blood' symbols='8'>")
+    assert x.ends_with("</skeleton>\n")
+    assert !x.contains("Widget.count") && !x.contains("Mode.Fast")
+    assert x.contains("sig='")
+    assert bt_attr_u64(x, "bytes_saved") > 0u64
+    assert skeleton_xml(idx) == x
+    let j: str = skeleton_json(idx)
+    assert j.contains("\"groups\":[")
+    assert j.contains("\"files\":5")
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("symbols")? == std.json.decode<std.json.Value>("14")?
+    assert skeleton_json(idx) == j
+}
+
+test "budget detail resolves levels and missing names" {
+    let idx: Index = bt_corpus()
+    let l0: str = detail_xml(idx, "compute", 0u64)
+    assert l0.contains("found='1'") && l0.contains("matches='1'")
+    assert l0.contains("t='fn'") && l0.contains("n='compute'")
+    assert l0.contains("sig='fn compute(a: u64) -&gt; u64'")
+    assert !l0.contains("<callers") && !l0.contains("<body")
+    assert l0.ends_with("/>\n")
+    let l1: str = detail_xml(idx, "compute", 1u64)
+    assert l1.contains("doc='Computes total.'")
+    assert l1.contains("<callers count='2'")
+    assert l1.contains("n='run'") && l1.contains("n='type_user'")
+    assert l1.contains("sites_at='")
+    assert l1.contains("<callees count='1'")
+    assert l1.contains("n='helper'")
+    assert l1.contains("<tests count='1'")
+    assert l1.contains("n='render works'")
+    assert !l1.contains("<body")
+    assert l1.ends_with("</detail>\n")
+    let l2: str = detail_xml(idx, "compute", 2u64)
+    assert l2.contains("<body bytes=") && l2.contains("helper(a)")
+    let l3: str = detail_xml(idx, "compute", 9u64)
+    assert l3.contains("<body bytes=") && l3.contains("helper(a)")
+    assert detail_xml(idx, "compute", 1u64) == l1
+    let miss: str = detail_xml(idx, "no_such_thing", 2u64)
+    assert miss.contains("found='0'") && miss.contains("matches='0'")
+    assert miss.ends_with("/>\n")
+    let j0: str = detail_json(idx, "compute", 0u64)
+    let v0: std.json.Value = std.json.decode<std.json.Value>(j0)?
+    assert j0.contains("\"found\":1") && !j0.contains("\"callers\"")
+    assert v0.get("matches")? == std.json.decode<std.json.Value>("1")?
+    let j2: str = detail_json(idx, "compute", 2u64)
+    assert j2.contains("\"callers\":{") && j2.contains("\"body\":{") && j2.contains("helper(a)")
+    let _vj: std.json.Value = std.json.decode<std.json.Value>(j2)?
+    assert detail_json(idx, "compute", 2u64) == j2
+    let jm: str = detail_json(idx, "no_such_thing", 2u64)
+    assert jm.contains("\"found\":0")
+    let _vm: std.json.Value = std.json.decode<std.json.Value>(jm)?
+    let d1: SourceFile = SourceFile { path: "x.blood", text: "pub fn dup() -> u64 { 1u64 }\n" }
+    let d2: SourceFile = SourceFile { path: "y.blood", text: "pub fn dup() -> u64 { 2u64 }\n" }
+    let dup: Index = build([d1, d2])
+    let dx: str = detail_xml(dup, "dup", 0u64)
+    assert dx.contains("matches='2'") && dx.contains("found='1'")
+}
+
+test "budget explain_rank reports score components and matched terms" {
+    let idx: Index = bt_corpus()
+    let x: str = explain_rank_xml(idx, "helper compute", 5u64)
+    assert x.contains("<explain-rank task='helper compute' top_k='5'")
+    assert x.contains("method='lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)'")
+    assert x.contains("terms='helper,compute'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("rank='1'")
+    assert x.contains("k='") && x.contains("base='") && x.contains("lex='") && x.contains("seed='")
+    assert x.contains("<hit term='compute' field='name' w='4'/>")
+    assert x.contains("<hit term='compute' field='doc' w='2'/>")
+    assert x.contains("n='compute'")
+    assert x.ends_with("</explain-rank>\n")
+    assert explain_rank_xml(idx, "helper compute", 5u64) == x
+    let j: str = explain_rank_json(idx, "helper compute", 5u64)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("method")? == std.json.Value.Str { value: "lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)" }
+    assert j.contains("\"hits\":[")
+    assert explain_rank_json(idx, "helper compute", 5u64) == j
+    let none: str = explain_rank_xml(idx, "the and for", 3u64)
+    assert none.contains("terms=''")
+    assert none.ends_with("</explain-rank>\n")
+    let nj: str = explain_rank_json(idx, "the and for", 3u64)
+    let _nv: std.json.Value = std.json.decode<std.json.Value>(nj)?
+}
+
+test "budget pack_task_budget enforces section quotas and total bytes" {
+    let idx: Index = bt_corpus()
+    let x: str = pack_task_budget_xml(idx, "helper compute", 0u64)
+    assert x.contains("schema='bleedwire.pack-task/v2'")
+    assert x.contains("bytes_limit='16000'")
+    assert bt_attr_u64(x, "bytes_used") <= 16000u64
+    assert bt_attr_u64(x, "bytes_used") == x.len()
+    assert x.ends_with("</pack-task>\n")
+    assert x.contains("quotas='sigs:45,callers:20,tests:8,bodies:25,reserve:2'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("<sigs ") && x.contains("<callers ") && x.contains("<tests ") && x.contains("<bodies ")
+    assert bt_attr_u64(x, "symbols_total") == 13u64
+    assert bt_attr_u64(x, "sigs_shown") > 0u64
+    assert bt_attr_u64(x, "bodies_shown") > 0u64
+    assert x.contains("helper(a)")
+    assert x.contains("sigs_capped=") && x.contains("callers_capped=") && x.contains("tests_capped=") && x.contains("bodies_capped=")
+    assert x.contains("<test t='test' n='render works'")
+    let mid: str = pack_task_budget_xml(idx, "helper compute", 1200u64)
+    assert mid.ends_with("</pack-task>\n")
+    assert bt_attr_u64(mid, "bytes_limit") == 1200u64
+    let used: u64 = bt_attr_u64(mid, "bytes_used")
+    assert used <= 1200u64
+    assert used == mid.len()
+    assert mid.contains("over_ceiling='0'")
+    assert mid.contains("sigs_capped='1'")
+    assert pack_task_budget_xml(idx, "helper compute", 1200u64) == mid
+    let tiny: str = pack_task_budget_xml(idx, "helper compute", 40u64)
+    assert tiny.contains("over_ceiling='1'")
+    assert tiny.ends_with("</pack-task>\n")
+    assert tiny.contains("sigs_shown='0'")
+    let j: str = pack_task_budget_json(idx, "helper compute", 1200u64)
+    assert j.len() <= 1200u64
+    assert j.ends_with("\n")
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("bytes_limit")? == std.json.decode<std.json.Value>("1200")?
+    assert j.contains("\"over_ceiling\":0")
+    assert j.contains("\"sigs\":[")
+    assert pack_task_budget_json(idx, "helper compute", 1200u64) == j
+    let jd: str = pack_task_budget_json(idx, "helper compute", 0u64)
+    let _vd: std.json.Value = std.json.decode<std.json.Value>(jd)?
+    assert jd.contains("\"bytes_limit\":16000")
+    let jt: str = pack_task_budget_json(idx, "helper compute", 40u64)
+    let _vt: std.json.Value = std.json.decode<std.json.Value>(jt)?
+    assert jt.contains("\"over_ceiling\":1")
+}
+
+test "budget renderers handle empty index and zero budgets cleanly" {
+    let empty: Vec<SourceFile> = Vec.new()
+    let idx: Index = build(empty)
+    let x: str = shape_map_xml(idx, idx.rank, 200u64, 200u64)
+    assert x.ends_with("</r>\n")
+    assert bt_attr_u64(x, "shown") == 0u64 && bt_attr_u64(x, "withheld") == 0u64
+    assert x.contains("over_ceiling='0'")
+    let tiny: str = shape_map_json(idx, idx.rank, 200u64, 1u64)
+    assert tiny.contains("\"over_ceiling\":1")
+    let _tv: std.json.Value = std.json.decode<std.json.Value>(tiny)?
+    let fx: str = shape_for_xml(idx, "anything", 5u64, 200u64)
+    assert fx.ends_with("</for>\n") && fx.contains("shown='0'")
+    let s: str = pack_signatures_xml(idx, 0u64)
+    assert s.contains("shown='0'") && s.ends_with("</sigs>\n")
+    let sj: str = pack_signatures_json(idx, 0u64)
+    let _sjv: std.json.Value = std.json.decode<std.json.Value>(sj)?
+    let sk: str = skeleton_xml(idx)
+    assert sk.contains("files='0'") && sk.contains("symbols='0'")
+    let skj: str = skeleton_json(idx)
+    let _skv: std.json.Value = std.json.decode<std.json.Value>(skj)?
+    let d: str = detail_xml(idx, "nothing", 2u64)
+    assert d.contains("found='0'") && d.ends_with("/>\n")
+    let dj: str = detail_json(idx, "nothing", 2u64)
+    let _djv: std.json.Value = std.json.decode<std.json.Value>(dj)?
+    let er: str = explain_rank_xml(idx, "anything", 5u64)
+    assert er.contains("shown='0'") && er.ends_with("</explain-rank>\n")
+    let erj: str = explain_rank_json(idx, "anything", 5u64)
+    let _erjv: std.json.Value = std.json.decode<std.json.Value>(erj)?
+    let pt: str = pack_task_budget_xml(idx, "anything", 1500u64)
+    assert pt.ends_with("</pack-task>\n")
+    assert bt_attr_u64(pt, "bytes_used") <= 1500u64
+    assert pt.contains("sigs_total='0'")
+    let pj: str = pack_task_budget_json(idx, "anything", 1500u64)
+    let _pjv: std.json.Value = std.json.decode<std.json.Value>(pj)?
+    assert pj.len() <= 1500u64
+    let ptiny: str = pack_task_budget_xml(idx, "anything", 10u64)
+    assert ptiny.contains("over_ceiling='1'") && ptiny.ends_with("</pack-task>\n")
+}
+

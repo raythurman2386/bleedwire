@@ -1,0 +1,283 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for validated edit planning, strong edit-check facts, and pre-edit safety warnings.
+namespace bleedwire
+
+priv fn ev_test_plan_source() -> str {
+    "namespace demo\n/// Adds.\npub fn add(x: u64) -> u64 {\n    x + 1u64\n}\n\npub fn caller() -> u64 {\n    add(1u64)\n}\n"
+}
+
+priv fn ev_test_plan_index() -> Index {
+    build([SourceFile { path: "src/a.blood", text: ev_test_plan_source() }])
+}
+
+priv fn ev_test_find(idx: Index, name: str, path: str) -> u64 {
+    let ids: Vec<u64> = find_defs(idx, name)
+    for id in ids {
+        if idx.defs[id].path == path {
+            return id
+        }
+    }
+    999999u64
+}
+
+priv fn ev_test_strong_index() -> Index {
+    let a: str = "namespace demo\npub fn risky(x: u64) -> u64 needs { std.sys.Fs } fails { std.Malformed } requires x > 0u64 ensures true {\n    x\n}\n\npriv fn lonely(y: u64) -> u64 {\n    y + 1u64\n}\n"
+    let t: str = "namespace demo\ntest \"risky works\" {\n    risky(1u64)\n}\n"
+    let b: str = "namespace demo\npriv fn other_caller() -> u64 {\n    risky(2u64)\n}\n"
+    build([
+        SourceFile { path: "src/a.blood", text: a },
+        SourceFile { path: "src/a_tests.blood", text: t },
+        SourceFile { path: "src/other/b.blood", text: b },
+    ])
+}
+
+test "edit-verify: validated plan accepts valid replace and reports diff" {
+    let idx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(idx, "add", "src/a.blood")
+    assert add_id != 999999u64
+    let payload: str = "pub fn add(x: u64) -> u64 {\n    x + 2u64\n}"
+    let chk: EditCheck = edit_plan_validated(idx, src, add_id, payload, "replace")
+    assert chk.valid
+    assert chk.error == ""
+    assert chk.result is Option.Some(_)
+    assert chk.diff.contains("--- src/a.blood\n+++ src/a.blood\n")
+    assert chk.diff.contains("@@ -4,1 +4,1 @@")
+    assert chk.diff.contains("-    x + 1u64\n")
+    assert chk.diff.contains("+    x + 2u64\n")
+    if chk.result is Option.Some(r) {
+        assert r.new_text.contains("    x + 2u64\n")
+        assert !r.new_text.contains("    x + 1u64\n")
+    } else {
+        assert false
+    }
+}
+
+test "edit-verify: validated plan covers insert-before, insert-after and delete modes" {
+    let idx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(idx, "add", "src/a.blood")
+    let before: EditCheck = edit_plan_validated(idx, src, add_id, "// note", "insert-before")
+    assert before.valid && before.error == ""
+    assert before.diff.contains("+// note\n")
+    assert before.result is Option.Some(_)
+    let after: EditCheck = edit_plan_validated(idx, src, add_id, "// after", "insert-after")
+    assert after.valid && after.error == ""
+    assert after.diff.contains("+// after\n")
+    let caller_id: u64 = ev_test_find(idx, "caller", "src/a.blood")
+    assert caller_id != 999999u64
+    let del: EditCheck = edit_plan_validated(idx, src, caller_id, "", "delete")
+    assert del.valid && del.error == ""
+    assert del.diff.contains("-pub fn caller() -> u64 {")
+    assert del.diff.contains("-    add(1u64)")
+    if del.result is Option.Some(r) {
+        assert !r.new_text.contains("pub fn caller")
+        assert r.new_text.contains("pub fn add")
+    } else {
+        assert false
+    }
+    // Deleting a documented definition leaves an orphan doc, which exact parsing rejects and
+    // the validated plan discloses instead of silently accepting.
+    let orphan: EditCheck = edit_plan_validated(idx, src, add_id, "", "delete")
+    assert !orphan.valid && orphan.error == "parse-rejected"
+    assert orphan.result is Option.Some(_)
+}
+
+test "edit-verify: invalid payload is disclosed as parse-rejected with planned result and diff" {
+    let idx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(idx, "add", "src/a.blood")
+    let bad_payload: str = "pub fn add(x: u64) -> u64 {"
+    let chk: EditCheck = edit_plan_validated(idx, src, add_id, bad_payload, "replace")
+    assert !chk.valid
+    assert chk.error == "parse-rejected"
+    assert chk.result is Option.Some(_)
+    assert chk.diff.contains("--- src/a.blood")
+    assert chk.diff.contains("-    x + 1u64\n")
+    assert chk.diff.contains("-}\n")
+    if chk.result is Option.Some(r) {
+        assert r.new_text.contains("pub fn add(x: u64) -> u64 {")
+        assert !r.new_text.contains("    x + 1u64")
+    } else {
+        assert false
+    }
+}
+
+test "edit-verify: plan failures return none and plan-failed" {
+    let idx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(idx, "add", "src/a.blood")
+    let unknown: EditCheck = edit_plan_validated(idx, src, 999999u64, "x", "replace")
+    assert !unknown.valid && unknown.error == "plan-failed"
+    assert unknown.result is Option.None
+    assert unknown.diff == ""
+    let bad_mode: EditCheck = edit_plan_validated(idx, src, add_id, "x", "bogus")
+    assert !bad_mode.valid && bad_mode.error == "plan-failed"
+    assert bad_mode.result is Option.None
+    let bad_text: EditCheck = edit_plan_validated(idx, "fn x() {}\n", add_id, "fn add() {}", "replace")
+    assert !bad_text.valid && bad_text.error == "plan-failed"
+    assert bad_text.result is Option.None
+}
+
+test "edit-verify: diff preview clips after 80 changed lines with explicit disclosure" {
+    let idx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(idx, "add", "src/a.blood")
+    let payload: str = ""
+    for i in 0..100u64 {
+        payload.push("// line ${i}\n")
+    }
+    let chk: EditCheck = edit_plan_validated(idx, src, add_id, payload, "insert-before")
+    assert chk.valid && chk.error == ""
+    assert chk.diff.contains("+// line 0\n")
+    assert chk.diff.contains("+// line 79\n")
+    assert !chk.diff.contains("+// line 80\n")
+    assert chk.diff.contains("... truncated: 20 diff lines omitted\n")
+    assert count_lines(chk.diff) == 84u64
+}
+
+test "edit-verify: strong edit-check reports signature clauses, visibility, test sibling and callers" {
+    let idx: Index = ev_test_strong_index()
+    let risky_id: u64 = ev_test_find(idx, "risky", "src/a.blood")
+    assert risky_id != 999999u64
+    let x: str = edit_check_strong_xml(idx, risky_id)
+    assert x.starts_with("<edit-check-strong of='risky'")
+    assert x.contains("t='fn' p='src/a.blood'")
+    assert x.contains("vis='pub'")
+    assert x.contains("sig='fn risky(x: u64) -&gt; u64 needs { std.sys.Fs } fails { std.Malformed } requires x &gt; 0u64 ensures true'")
+    assert x.contains("params='1' params_known='1'")
+    assert x.contains("needs='needs { std.sys.Fs }'")
+    assert x.contains("has_needs='1'")
+    assert x.contains("fails='fails { std.Malformed }'")
+    assert x.contains("has_fails='1'")
+    assert x.contains("requires='1'")
+    assert x.contains("ensures='1'")
+    assert x.contains("test_sibling='1'")
+    assert x.contains("callers='2'")
+    assert x.contains("test_callers='1'")
+    assert x.contains("other_file_callers='2'")
+    assert x.contains("pub_changed='1'")
+    assert x.contains("no_callers='0'")
+    assert x.contains("callers_outside_package='1'")
+    assert x.contains("warnings='pub_changed,callers_outside_package'")
+    assert x.contains("count='2' counts_floor='1'")
+    assert x.contains("p='src/a_tests.blood'")
+    assert x.contains("in_test_file='1'")
+    assert x.contains("p='src/other/b.blood'")
+    assert x.contains("in_test_file='0' other_file='1'")
+    assert x.contains("sites_at='3'")
+    assert x.ends_with("</edit-check-strong>\n")
+    let j: str = edit_check_strong_json(idx, risky_id)
+    assert j.contains("\"of\":\"risky\"")
+    assert j.contains("\"vis\":\"pub\"")
+    assert j.contains("\"params\":1")
+    assert j.contains("\"needs\":\"needs { std.sys.Fs }\"")
+    assert j.contains("\"has_needs\":1")
+    assert j.contains("\"fails\":\"fails { std.Malformed }\"")
+    assert j.contains("\"has_fails\":1")
+    assert j.contains("\"requires\":1")
+    assert j.contains("\"ensures\":1")
+    assert j.contains("\"test_sibling\":1")
+    assert j.contains("\"callers\":2")
+    assert j.contains("\"test_callers\":1")
+    assert j.contains("\"other_file_callers\":2")
+    assert j.contains("\"pub_changed\":1")
+    assert j.contains("\"no_callers\":0")
+    assert j.contains("\"callers_outside_package\":1")
+    assert j.contains("\"warnings\":\"pub_changed,callers_outside_package\"")
+    assert j.contains("\"counts_floor\":1")
+    assert j.contains("\"rows\":[")
+}
+
+test "edit-verify: strong edit-check flags uncalled private target and unknown target" {
+    let idx: Index = ev_test_strong_index()
+    let lonely_id: u64 = ev_test_find(idx, "lonely", "src/a.blood")
+    assert lonely_id != 999999u64
+    let x: str = edit_check_strong_xml(idx, lonely_id)
+    assert x.contains("of='lonely'")
+    assert x.contains("vis='priv'")
+    assert x.contains("needs='' fails='' has_needs='0' has_fails='0' requires='0' ensures='0'")
+    assert x.contains("test_sibling='1'")
+    assert x.contains("callers='0'")
+    assert x.contains("pub_changed='0'")
+    assert x.contains("no_callers='1'")
+    assert x.contains("callers_outside_package='0'")
+    assert x.contains("warnings='no_callers'")
+    let j: str = edit_check_strong_json(idx, lonely_id)
+    assert j.contains("\"needs\":\"\"")
+    assert j.contains("\"no_callers\":1")
+    assert j.contains("\"warnings\":\"no_callers\"")
+    assert j.contains("\"rows\":[]")
+    let other_id: u64 = ev_test_find(idx, "other_caller", "src/other/b.blood")
+    assert other_id != 999999u64
+    let ox: str = edit_check_strong_xml(idx, other_id)
+    assert ox.contains("test_sibling='0'")
+    let bad_x: str = edit_check_strong_xml(idx, 999999u64)
+    assert bad_x.contains("error='unknown-target'")
+    assert bad_x.contains("counts_floor='1'")
+    let bad_j: str = edit_check_strong_json(idx, 999999u64)
+    assert bad_j.contains("\"error\":\"unknown-target\"")
+}
+
+test "edit-verify: safety reports callers, visibility, reaching tests and dead candidate" {
+    let idx: Index = ev_test_strong_index()
+    let risky_id: u64 = ev_test_find(idx, "risky", "src/a.blood")
+    let x: str = edit_safety_xml(idx, risky_id)
+    assert x.starts_with("<edit-safety of='risky'")
+    assert x.contains("t='fn' p='src/a.blood'")
+    assert x.contains("has_callers='2'")
+    assert x.contains("is_pub='1'")
+    assert x.contains("tested_by='1'")
+    assert x.contains("dead_candidate='0'")
+    assert x.contains("count='1' counts_floor='1'")
+    assert x.ends_with("/>\n")
+    let j: str = edit_safety_json(idx, risky_id)
+    assert j.contains("\"of\":\"risky\"")
+    assert j.contains("\"has_callers\":2")
+    assert j.contains("\"is_pub\":1")
+    assert j.contains("\"tested_by\":1")
+    assert j.contains("\"dead_candidate\":0")
+    assert j.contains("\"counts_floor\":1")
+    let lonely_id: u64 = ev_test_find(idx, "lonely", "src/a.blood")
+    let lx: str = edit_safety_xml(idx, lonely_id)
+    assert lx.contains("of='lonely'")
+    assert lx.contains("has_callers='0'")
+    assert lx.contains("is_pub='0'")
+    assert lx.contains("tested_by='0'")
+    assert lx.contains("dead_candidate='1'")
+    let lj: str = edit_safety_json(idx, lonely_id)
+    assert lj.contains("\"has_callers\":0")
+    assert lj.contains("\"dead_candidate\":1")
+    let bad_x: str = edit_safety_xml(idx, 999999u64)
+    assert bad_x.contains("error='unknown-target'")
+    let bad_j: str = edit_safety_json(idx, 999999u64)
+    assert bad_j.contains("\"error\":\"unknown-target\"")
+}
+
+test "edit-verify: outputs are deterministic" {
+    let idx: Index = ev_test_strong_index()
+    let risky_id: u64 = ev_test_find(idx, "risky", "src/a.blood")
+    assert edit_check_strong_xml(idx, risky_id) == edit_check_strong_xml(idx, risky_id)
+    assert edit_check_strong_json(idx, risky_id) == edit_check_strong_json(idx, risky_id)
+    assert edit_safety_xml(idx, risky_id) == edit_safety_xml(idx, risky_id)
+    assert edit_safety_json(idx, risky_id) == edit_safety_json(idx, risky_id)
+    let pidx: Index = ev_test_plan_index()
+    let src: str = ev_test_plan_source()
+    let add_id: u64 = ev_test_find(pidx, "add", "src/a.blood")
+    let c1: EditCheck = edit_plan_validated(pidx, src, add_id, "pub fn add(x: u64) -> u64 { x }", "replace")
+    let c2: EditCheck = edit_plan_validated(pidx, src, add_id, "pub fn add(x: u64) -> u64 { x }", "replace")
+    assert c1.valid == c2.valid
+    assert c1.error == c2.error
+    assert c1.diff == c2.diff
+    if c1.result is Option.Some(r1) {
+        if c2.result is Option.Some(r2) {
+            assert r1.new_text == r2.new_text
+            assert r1.old_lines == r2.old_lines && r1.new_lines == r2.new_lines
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

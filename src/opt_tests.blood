@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Regression tests for the pure optimization paths (line scanning, rank selection, caller rows).
+namespace bleedwire
+
+test "grep scans lines case-insensitively and keeps trailing empty line" {
+    let f: SourceFile = SourceFile {
+        path: "g.blood",
+        text: "pub fn Alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\n",
+    }
+    let idx: Index = build([f])
+    let hits: Vec<GrepHit> = grep(idx, "ALPHA")
+    assert hits.len() == 2u64
+    assert hits[0].line == 1u64 && hits[0].text == "pub fn Alpha() -> u64 { 1u64 }"
+    assert hits[1].line == 2u64
+    assert hits[0].def_id is Option.Some(_)
+    let all: Vec<GrepHit> = grep(idx, "")
+    assert all.len() == 3u64
+    assert all[2].line == 3u64 && all[2].text == ""
+}
+
+test "expand_text slices only the requested lines without splitting the file" {
+    let f: SourceFile = SourceFile {
+        path: "x.blood",
+        text: "pub fn one() -> u64 { 1u64 }\npub fn two() -> u64 { 2u64 }\n",
+    }
+    let idx: Index = build([f])
+    let ids: Vec<u64> = find_defs(idx, "two")
+    assert ids.len() == 1u64
+    let out: str = expand_text(idx, ids[0])
+    assert out == "2: pub fn two() -> u64 { 2u64 }\n"
+}
+
+test "caller_rows aggregates unique lines per caller across multiple targets" {
+    let src: str = "pub fn t1() -> u64 { 1u64 }\npub fn t2() -> u64 { 2u64 }\npub fn c() -> u64 { t1() + t1() }\npub fn d() -> u64 { c() + t2() }\n"
+    let idx: Index = build([SourceFile { path: "c.blood", text: src }])
+    let t1: Vec<u64> = find_defs(idx, "t1")
+    let t2: Vec<u64> = find_defs(idx, "t2")
+    let targets: Vec<u64> = Vec.new()
+    targets.push(t1[0])
+    targets.push(t2[0])
+    let rows: Vec<CallerRow> = caller_rows(idx, targets)
+    assert rows.len() == 2u64
+    assert idx.defs[rows[0].def_id].name == "c"
+    assert rows[0].lines.len() == 1u64 && rows[0].lines[0] == 3u64
+    assert idx.defs[rows[1].def_id].name == "d"
+    assert rows[1].lines.len() == 1u64 && rows[1].lines[0] == 4u64
+}
+
+test "impact_rows keeps depth order and source_order is deterministic" {
+    let src: str = "pub fn leaf() -> u64 { 1u64 }\npub fn mid() -> u64 { leaf() }\npub fn top() -> u64 { mid() }\n"
+    let idx: Index = build([SourceFile { path: "i.blood", text: src }])
+    let leaf: Vec<u64> = find_defs(idx, "leaf")
+    let rows: Vec<ImpactRow> = impact_rows(idx, leaf, 64u64)
+    assert rows.len() == 2u64
+    assert idx.defs[rows[0].def_id].name == "mid" && rows[0].depth == 1u64
+    assert idx.defs[rows[1].def_id].name == "top" && rows[1].depth == 2u64
+    let rev: Vec<u64> = Vec.new()
+    rev.push(rows[1].def_id)
+    rev.push(rows[0].def_id)
+    rev.push(leaf[0])
+    let ordered: Vec<u64> = source_order(idx, rev)
+    assert ordered.len() == 3u64
+    assert idx.defs[ordered[0]].name == "leaf"
+    assert idx.defs[ordered[1]].name == "mid"
+    assert idx.defs[ordered[2]].name == "top"
+}
+
+test "ranked_ids keeps the top-k heap identical to full selection" {
+    let src: str = "pub fn a() -> u64 { 1u64 }\npub fn b() -> u64 { 2u64 }\npub fn c() -> u64 { 3u64 }\npub fn d() -> u64 { 4u64 }\n"
+    let idx: Index = build([SourceFile { path: "r.blood", text: src }])
+    let n: u64 = idx.defs.len()
+    assert n >= 4u64
+    let scores: Vec<f64> = Vec.filled(n, 1.0f64)
+    scores[3] = 5.0f64
+    scores[1] = 5.0f64
+    let top1: Vec<u64> = ranked_ids(idx, scores, 1u64, true)
+    assert top1.len() == 1u64 && top1[0] == 1u64
+    let top2: Vec<u64> = ranked_ids(idx, scores, 2u64, true)
+    assert top2.len() == 2u64 && top2[0] == 1u64 && top2[1] == 3u64
+    let all: Vec<u64> = ranked_ids(idx, scores, n, true)
+    let lim: Vec<u64> = ranked_ids(idx, scores, 3u64, true)
+    assert lim.len() == 3u64
+    for i in 0..lim.len() {
+        assert lim[i] == all[i]
+    }
+}
+
+test "xml_escape escapes all specials and passes plain strings through" {
+    assert xml_escape("plain") == "plain"
+    assert xml_escape("a&b<c>d'e") == "a&amp;b&lt;c&gt;d&apos;e"
+    assert xml_escape("&") == "&amp;"
+    assert xml_escape("") == ""
+}

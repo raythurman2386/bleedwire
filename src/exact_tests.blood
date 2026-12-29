@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Differential tests for the exact Blood compiler parser adapter (`parse_exact.blood`).
+namespace bleedwire
+
+test "exact parser extracts closures, interpolation, generics, containers and docs" {
+    let src: str = "namespace demo.exact\n/// Adds.\npub fn add(x: u64, y: u64) -> u64 { x + y }\n/// Wraps.\npub struct Box2<T> { pub inner: T }\nenum Kind { One, Two { n: u64 } }\ntrait Show3 { fn show(x: Self) -> str }\nservice Clock { fn now() -> u64 }\nlayer SysClock: Clock { fn now() -> u64 { 1u64 } }\nimpl Show3 for Box2<u64> { fn show(x: Self) -> str { \"box\" } }\nfn Box2.get2(b: Box2<u64>) -> u64 { b.inner }\nfn ident<T>(x: T) -> T { x }\n@inline\npriv fn run(n: u64) -> u64 {\n    let f = { a => add(a, n) };\n    let s = \"v=$${add(n, 1u64)} $${helper(n)}\";\n    let chosen = match n { 0u64 => f(n), _ => sys_call() };\n    let v = if chosen > 0u64 { chosen } else { 0u64 };\n    for i in 0u64..n { v = v + i; }\n    let w = Box2<u64> { inner: n };\n    let g = ident<u64>(n);\n    let r = try { tryit()? } catch { std.Malformed { .. } => v };\n    r + w.inner + g\n}\npriv fn helper(x: u64) -> u64 { x }\npriv fn sys_call() -> u64 { 2u64 }\npriv fn tryit() -> u64 fails { std.Malformed, std.NotFound } { 3u64 }\ntest \"exact works\" { assert run(1u64) == 1u64 }\n"
+    let Option.Some(p) = parse_source_exact("exact.blood", src) else { assert false; return }
+    assert p.exact
+    assert p.ns == "demo.exact"
+    let names: Vec<str> = Vec.new()
+    for d in p.defs { names.push(d.name.clone()) }
+    assert names.contains("add") && names.contains("Box2") && names.contains("Box2.inner")
+    assert names.contains("Box2.get2")
+    assert names.contains("Kind") && names.contains("Kind.One") && names.contains("Kind.Two") && names.contains("Kind.Two.n")
+    assert names.contains("Show3") && names.contains("Clock") && names.contains("SysClock")
+    assert names.contains("impl Show3 for Box2<u64>")
+    assert names.contains("exact works")
+    let shows: u64 = 0u64
+    for n in names { if n == "show" { shows += 1u64 } }
+    assert shows == 2u64
+    let nows: u64 = 0u64
+    for n in names { if n == "now" { nows += 1u64 } }
+    assert nows == 2u64
+    let add_id: u64 = 0u64
+    let run_id: u64 = 0u64
+    let impl_id: u64 = 0u64
+    let trait_id: u64 = 0u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "add" && d.kind == "fn" {
+            add_id = i
+            assert d.doc == "Adds."
+            assert d.vis == "pub"
+            assert d.line == 3u64
+            assert d.span_lo > 0u64 && d.span_hi > d.span_lo
+            assert d.sig.contains("fn add(x: u64, y: u64) -> u64")
+        }
+        if d.name == "Box2" {
+            assert d.doc == "Wraps."
+            assert d.kind == "struct"
+            assert d.attrs.len() == 0u64
+        }
+        if d.name == "run" { run_id = i; assert d.vis == "priv"; assert d.attrs.contains("inline") }
+        if d.name == "impl Show3 for Box2<u64>" { impl_id = i; assert d.owner_type == "Box2" }
+        if d.name == "Show3" { trait_id = i }
+        if d.name == "show" && d.parent == "Show3" { assert d.owner_type == "Show3" && d.is_method }
+        if d.name == "show" && d.parent == "impl Show3 for Box2<u64>" { assert d.owner_type == "Box2" && d.is_method }
+        if d.name == "now" && d.parent == "Clock" { assert d.owner_type == "Clock" }
+        if d.name == "now" && d.parent == "SysClock" { assert d.owner_type == "SysClock" && d.is_method }
+        if d.name == "Box2.get2" { assert d.owner_type == "Box2" && d.is_method }
+        if d.name == "exact works" { assert d.kind == "test" }
+    }
+    assert add_id != run_id && run_id != 0u64 && impl_id != 0u64 && trait_id != 0u64
+    let add_calls: u64 = 0u64
+    let saw_helper: bool = false
+    let saw_sys_call: bool = false
+    let saw_tryit: bool = false
+    let saw_ident: bool = false
+    let saw_box_type: bool = false
+    let saw_f_call: bool = false
+    for r in p.refs {
+        if r.from == run_id && r.name == "add" && r.kind == "call" { add_calls += 1u64; assert r.span_hi > r.span_lo }
+        if r.from == run_id && r.name == "helper" && r.kind == "call" { saw_helper = true }
+        if r.from == run_id && r.name == "sys_call" && r.kind == "call" { saw_sys_call = true }
+        if r.from == run_id && r.name == "tryit" && r.kind == "call" { saw_tryit = true }
+        if r.from == run_id && r.name == "ident" && r.kind == "call" { saw_ident = true }
+        if r.from == run_id && r.name == "Box2" && r.kind == "type" { saw_box_type = true }
+        if r.from == run_id && r.name == "f" && r.kind == "call" { saw_f_call = true }
+    }
+    assert add_calls == 2u64
+    assert saw_helper && saw_sys_call && saw_tryit && saw_ident && saw_box_type && saw_f_call
+    // parse_source selects the exact path on accepted source.
+    let p2: Parsed = parse_source("exact.blood", src)
+    assert p2.exact && p2.defs.len() == p.defs.len()
+}
+
+test "exact parser refuses malformed input and parse_source falls back to M0" {
+    let bad: str = "namespace bad\nfn broken( {\n"
+    assert parse_source_exact("bad.blood", bad) is Option.None
+    let p: Parsed = parse_source("bad.blood", bad)
+    let scan: Parsed = parse_source_scan("bad.blood", bad)
+    assert !p.exact && !scan.exact
+    assert p.defs.len() == scan.defs.len()
+    assert p.ns == scan.ns
+    for i in 0..scan.defs.len() {
+        assert p.defs[i].name == scan.defs[i].name
+        assert p.defs[i].kind == scan.defs[i].kind
+        assert p.defs[i].line == scan.defs[i].line
+    }
+    assert parse_source_exact("empty.blood", "") is Option.None
+    let pe: Parsed = parse_source("empty.blood", "")
+    assert !pe.exact && pe.defs.len() == 0u64
+}
+
+test "exact parser parses a real repository source file" {
+    provide { std.sys.SystemFs } {
+        let path: str = "src/parse.blood"
+        let src: str = std.sys.Fs.read_text(path.clone()) ?? ""
+        assert src.len() > 1000u64
+        let Option.Some(p) = parse_source_exact(path, src) else { assert false; return }
+        assert p.exact
+        assert p.ns == "bleedwire"
+        assert p.defs.len() >= 30u64
+        let names: Vec<str> = Vec.new()
+        for d in p.defs { names.push(d.name.clone()) }
+        assert names.contains("Def") && names.contains("parse_source_scan") && names.contains("push_def")
+        let saw_call: bool = false
+        for r in p.refs {
+            if r.name == "contains_dot" && r.kind == "call" { saw_call = true }
+        }
+        assert saw_call
+    }
+}
+
+test "exact parser preserves owner types and receiver hints" {
+    let src: str = "struct Line { pub n: u64 }\nstruct Rect { pub w: u64 }\nstruct Holder { item: Rect }\ntrait Draw { fn draw(x: Self) -> u64 }\nimpl Draw for Rect { fn draw(x: Self) -> u64 { x.total() } }\nfn Line.total(l: Line) -> u64 { 1u64 }\nfn pkg.Line.other(l: Line) -> u64 { l.total() }\nfn Holder.go(h: Holder) -> u64 { item.total() }\n"
+    let Option.Some(p) = parse_source_exact("p.blood", src) else { assert false; return }
+    assert p.exact
+    let saw_line_owner: bool = false
+    let saw_nested_owner: bool = false
+    let saw_trait_owner: bool = false
+    let saw_impl_owner: bool = false
+    let holder_go: u64 = 0u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "Line.total" { assert d.owner_type == "Line"; saw_line_owner = true }
+        if d.name == "pkg.Line.other" { assert d.owner_type == "pkg.Line"; saw_nested_owner = true }
+        if d.name == "draw" && d.parent == "Draw" { assert d.owner_type == "Draw"; saw_trait_owner = true }
+        if d.name == "draw" && d.parent == "impl Draw for Rect" { assert d.owner_type == "Rect"; saw_impl_owner = true }
+        if d.name == "Holder.go" { holder_go = i }
+    }
+    assert saw_line_owner && saw_nested_owner && saw_trait_owner && saw_impl_owner
+    let saw_line_recv: bool = false
+    let saw_rect_recv: bool = false
+    let saw_field_recv: bool = false
+    for r in p.refs {
+        if r.name == "total" && r.kind == "dot" && r.recv == "Line" { saw_line_recv = true }
+        if r.name == "total" && r.kind == "dot" && r.recv == "Rect" { saw_rect_recv = true }
+        if r.from == holder_go && r.name == "total" && r.kind == "dot" && r.recv == "Rect" { saw_field_recv = true }
+    }
+    assert saw_line_recv && saw_rect_recv && saw_field_recv
+    assert parse_source("p.blood", src).exact
+}

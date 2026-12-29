@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for the additional query renderers in `query.blood`.
+namespace bleedwire
+
+priv fn qt_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+
+priv fn qt_corpus() -> Index {
+    let a_text: str = "namespace demo.app\n/// A widget.\npub struct Widget {\n    pub count: u64,\n    label: str,\n}\nenum Mode { Fast, Slow }\n/// Adds one.\npub fn helper(x: u64) -> u64 { x + 1u64 }\nfn Widget.render(w: Widget) -> u64 { helper(w.count) }\npub fn compute(a: u64) -> u64 { helper(a) }\npriv fn dead_fn() -> u64 { 9u64 }\npriv fn type_user(m: Mode) -> u64 { compute(3u64) }\n"
+    let b_text: str = "// helper note; Widget is used by run\nnamespace demo.app\npub fn run(w: Widget) -> u64 { w.render() + compute(2u64) }\n"
+    let t_text: str = "namespace demo.app\ntest \"render works\" { let w = Widget { count: 1u64, label: \"x\" }; assert run(w) == 4u64 }\n"
+    let r_text: str = "namespace rootpkg\npub fn entry() -> u64 { 1u64 }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/a.blood", text: a_text })
+    files.push(SourceFile { path: "pkg/b.blood", text: b_text })
+    files.push(SourceFile { path: "pkg/a_tests.blood", text: t_text })
+    files.push(SourceFile { path: "root.blood", text: r_text })
+    build(files)
+}
+
+test "query outline groups printable defs by sorted file and line" {
+    let idx: Index = qt_corpus()
+    let x: str = outline_xml(idx)
+    assert x.contains("<outline files='4'")
+    assert x.contains("<f p='pkg/a.blood'")
+    assert x.contains("n='helper'") && x.contains("t='fn'")
+    assert x.contains("n='Widget'") && x.contains("t='struct'")
+    assert x.contains("n='Widget.render'")
+    assert x.contains("line='9' end_line='9'")
+    assert x.contains("sig='fn helper(x: u64) -&gt; u64'")
+    assert !x.contains("Widget.count")
+    assert !x.contains("Mode.Fast")
+    // pkg/a.blood appears before pkg/b.blood; root.blood last.
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    let pr: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= x.len() {
+        if x[i..i + 8u64] == "pkg/a.bl" { pa = i }
+        if x[i..i + 8u64] == "pkg/b.bl" { pb = i }
+        if x[i..i + 8u64] == "root.blo" { pr = i }
+        i += 1u64
+    }
+    assert pa > 0u64 && pb > pa && pr > pb
+    let j: str = outline_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("\"groups\":[")
+    assert j.contains("\"path\":\"pkg/a.blood\"")
+    assert outline_xml(idx) == x
+    assert outline_json(idx) == j
+}
+
+test "query tree summarizes directories including root dot" {
+    let idx: Index = qt_corpus()
+    let x: str = tree_xml(idx)
+    assert x.contains("<tree dirs='2' files='4'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("<d p='.' files='1'")
+    assert x.contains("<d p='pkg' files='3'")
+    // entry is isolated, so pkg has internal call edges.
+    assert x.contains("internal=")
+    let j: str = tree_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("\"p\":\".\"")
+    assert j.contains("\"p\":\"pkg\"")
+    assert j.contains("\"counts_floor\":1")
+    assert tree_xml(idx) == x
+    assert tree_json(idx) == j
+}
+
+test "query path finds shortest directed paths and handles missing targets" {
+    let idx: Index = qt_corpus()
+    let x: str = path_xml(idx, "run->helper")
+    assert x.contains("found='1'")
+    assert x.contains("hops='2'")
+    assert x.contains("nodes='3'")
+    assert x.contains("n='run'")
+    assert x.contains("n='Widget.render'")
+    assert x.contains("n='helper'")
+    assert x.contains("counts_floor='1'")
+    let xs: str = path_xml(idx, "run helper")
+    assert xs.contains("found='1'")
+    let xc: str = path_xml(idx, "run,helper")
+    assert xc.contains("found='1'")
+    let same: str = path_xml(idx, "run->run")
+    assert same.contains("found='1'") && same.contains("hops='0'")
+    let miss: str = path_xml(idx, "run->does_not_exist")
+    assert miss.contains("found='0'")
+    assert miss.contains("dst_matches='0'")
+    assert miss.contains("truncated='0'")
+    let bad: str = path_xml(idx, "onlyone")
+    assert bad.contains("found='0'")
+    let j: str = path_json(idx, "run->helper")
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"hops\":2")
+    let jm: str = path_json(idx, "run->does_not_exist")
+    assert qt_json_balanced(jm)
+    assert jm.contains("\"found\":0")
+    assert path_xml(idx, "run->helper") == x
+    assert path_json(idx, "run->helper") == j
+}
+
+test "query connect joins terminals in the undirected graph" {
+    let idx: Index = qt_corpus()
+    let x: str = connect_xml(idx, "run,helper")
+    assert x.contains("found='1'")
+    assert x.contains("terminals='2'")
+    assert x.contains("resolved='2'")
+    assert x.contains("n='run'") && x.contains("n='helper'")
+    assert x.contains("<e from=")
+    assert x.contains("counts_floor='1'")
+    let dis: str = connect_xml(idx, "run,dead_fn")
+    assert dis.contains("found='0'")
+    assert dis.contains("reason='disconnected'")
+    let miss: str = connect_xml(idx, "run,missing_sym")
+    assert miss.contains("found='0'")
+    assert miss.contains("reason='missing'")
+    let one: str = connect_xml(idx, "run")
+    assert one.contains("found='0'")
+    let j: str = connect_json(idx, "run,helper")
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"edge_rows\":[")
+    assert connect_xml(idx, "run,helper") == x
+    assert connect_json(idx, "run,helper") == j
+}
+
+test "query around reports target callers callees tests and neighbors" {
+    let idx: Index = qt_corpus()
+    let x: str = around_xml(idx, "compute")
+    assert x.contains("found='1'")
+    assert x.contains("<target t='fn' n='compute'")
+    assert x.contains("<callers count='2'>")
+    assert x.contains("n='run'") && x.contains("n='type_user'")
+    assert x.contains("sites_at='3'")
+    assert x.contains("<callees count='1'>")
+    assert x.contains("<tests count='1'>")
+    assert x.contains("n='render works'")
+    assert x.contains("<neighbors count=")
+    let miss: str = around_xml(idx, "nope_missing")
+    assert miss.contains("found='0'")
+    assert miss.contains("matches='0'")
+    let j: str = around_json(idx, "compute")
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"neighbors\":{\"count\":")
+    let jm: str = around_json(idx, "nope_missing")
+    assert qt_json_balanced(jm)
+    assert jm.contains("\"found\":0")
+    assert around_xml(idx, "compute") == x
+    assert around_json(idx, "compute") == j
+}
+
+test "query uses merges call sites and textual mentions and skips comments" {
+    let idx: Index = qt_corpus()
+    let x: str = uses_xml(idx, "helper")
+    assert x.contains("found='1'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("kind='call'")
+    assert x.contains("in='Widget.render'")
+    assert x.contains("in='compute'")
+    assert !x.contains("helper note")
+    let types: str = uses_xml(idx, "Widget")
+    assert types.contains("found='1'")
+    assert types.contains("kind='text'")
+    let miss: str = uses_xml(idx, "no_such_symbol")
+    assert miss.contains("found='0'")
+    assert miss.contains("counts_floor='1'")
+    let j: str = uses_json(idx, "helper")
+    assert qt_json_balanced(j)
+    assert j.contains("\"kind\":\"call\"")
+    let jm: str = uses_json(idx, "no_such_symbol")
+    assert qt_json_balanced(jm)
+    assert jm.contains("\"found\":0")
+    assert uses_xml(idx, "helper") == x
+    assert uses_json(idx, "helper") == j
+}
+
+test "query exemplar ranks non-test definitions and excludes fields and variants" {
+    let idx: Index = qt_corpus()
+    let x: str = exemplar_xml(idx, "render widget", 3u64)
+    assert x.contains("found='1'")
+    assert x.contains("count='3'")
+    assert x.contains("n='Widget.render'") || x.contains("n='render works'")
+    assert !x.contains("n='render works'")
+    assert !x.contains("Widget.count")
+    assert !x.contains("Mode.Fast")
+    assert x.contains("callees='")
+    assert x.contains("callers='")
+    let d: str = exemplar_xml(idx, "helper", 0u64)
+    assert d.contains("top_k='10'")
+    assert d.contains("n='helper'")
+    let j: str = exemplar_json(idx, "render widget", 3u64)
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"callees\":[")
+    assert exemplar_xml(idx, "render widget", 3u64) == x
+    assert exemplar_json(idx, "render widget", 3u64) == j
+}
+
+test "query pack-task bundles bodies callers tests within a byte budget" {
+    let idx: Index = qt_corpus()
+    let x: str = pack_task_xml(idx, "helper compute", 12000u64)
+    assert x.contains("bytes_limit='12000'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("n='helper'")
+    assert x.contains("<body>")
+    assert x.contains("&lt;body&gt;") == false
+    assert x.contains("callers_total=")
+    assert x.contains("tests_total=")
+    let small: str = pack_task_xml(idx, "helper compute", 50u64)
+    assert small.contains("symbols_included='0'")
+    assert small.contains("truncated='1'")
+    let mid: str = pack_task_xml(idx, "helper compute", 2000u64)
+    assert mid.contains("symbols_included=")
+    assert mid.contains("bytes_used=")
+    // Default budget is 12000 when zero is passed.
+    let dflt: str = pack_task_xml(idx, "helper", 0u64)
+    assert dflt.contains("bytes_limit='12000'")
+    let j: str = pack_task_json(idx, "helper compute", 12000u64)
+    assert qt_json_balanced(j)
+    assert j.contains("\"bytes_limit\":12000")
+    assert j.contains("\"rows\":[")
+    assert j.contains("\"body\":\"")
+    let js: str = pack_task_json(idx, "helper compute", 50u64)
+    assert qt_json_balanced(js)
+    assert js.contains("\"truncated\":1")
+    assert pack_task_xml(idx, "helper compute", 12000u64) == x
+    assert pack_task_json(idx, "helper compute", 12000u64) == j
+}
+
+test "query metrics computes lines complexity params fan and kind totals" {
+    let idx: Index = qt_corpus()
+    let x: str = metrics_xml(idx)
+    assert x.contains("<metrics defs=")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("<k name='fn'")
+    assert x.contains("<m t='fn' n='helper'")
+    assert x.contains("cc='0'")
+    assert x.contains("params='1'")
+    assert x.contains("fan_in='2' fan_out='0'")
+    assert x.contains("<m t='fn' n='run'")
+    assert x.contains("fan_in='1' fan_out='2'")
+    assert !x.contains("Widget.count")
+    let j: str = metrics_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("\"by_kind\":[")
+    assert j.contains("\"n\":\"helper\"")
+    assert metrics_xml(idx) == x
+    assert metrics_json(idx) == j
+}
+
+test "query quality-panel ranks by agreeing signals and discloses definitions" {
+    let idx: Index = qt_corpus()
+    let x: str = quality_panel_xml(idx)
+    assert x.contains("<!-- bleedwire quality-panel signal definitions:")
+    assert x.contains("high_complexity = approximate cc >= 8")
+    assert x.contains("dead_candidate = in dead_defs")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("n='dead_fn'")
+    assert x.contains("signals='dead_candidate'")
+    assert x.contains("n='type_user'")
+    assert x.contains("untested")
+    // helper is reached by the test, so it must not be flagged untested.
+    assert !x.contains("n='helper'") || !x.contains("p='pkg/a.blood:9' count='1' signals='untested'")
+    let j: str = quality_panel_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("\"signal_defs\":{")
+    assert j.contains("\"signals\":[")
+    assert quality_panel_xml(idx) == x
+    assert quality_panel_json(idx) == j
+}
+
+test "query affected matches path suffixes and resolves reaching tests" {
+    let idx: Index = qt_corpus()
+    let a: str = affected_xml(idx, "a.blood")
+    assert a.contains("found='1'")
+    assert a.contains("n='helper'") && a.contains("n='dead_fn'")
+    assert a.contains("n='render works'")
+    let b: str = affected_xml(idx, "pkg/a.blood")
+    let c: str = affected_xml(idx, "./pkg/a.blood")
+    assert b.contains("n='Widget.render'") && c.contains("n='Widget.render'")
+    assert b.contains("defs='11' tests='1'") && c.contains("defs='11' tests='1'")
+    let miss: str = affected_xml(idx, "missing.blood")
+    assert miss.contains("found='0'")
+    assert miss.contains("defs='0'")
+    assert miss.contains("counts_floor='1'")
+    let j: str = affected_json(idx, "a.blood")
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"test_rows\":[")
+    let jm: str = affected_json(idx, "missing.blood")
+    assert qt_json_balanced(jm)
+    assert jm.contains("\"found\":0")
+    assert affected_xml(idx, "a.blood") == a
+    assert affected_json(idx, "a.blood") == j
+}
+
+test "query from-trace maps frames dedupes consecutive defs and reports callers" {
+    let idx: Index = qt_corpus()
+    let trace: str = "thread backtrace\n  at run (pkg/b.blood:3)\n  at Widget.render (pkg/a.blood:10)\n  at duplicate (/abs/pkg/a.blood:10)\n  at ghost (pkg/missing.blood:5)\n"
+    let x: str = from_trace_xml(idx, trace)
+    assert x.contains("found='1'")
+    assert x.contains("frames='3'")
+    assert x.contains("resolved='2'")
+    assert x.contains("n='run'")
+    assert x.contains("n='Widget.render'")
+    assert x.contains("callers='1'")
+    assert x.contains("resolved='0'")
+    assert x.contains("pkg/missing.blood")
+    let paren: str = from_trace_xml(idx, "at compute (pkg/a.blood(11))")
+    assert paren.contains("found='1'")
+    assert paren.contains("n='compute'")
+    let empty: str = from_trace_xml(idx, "no frames here")
+    assert empty.contains("found='0'")
+    assert empty.contains("frames='0'")
+    let unresolved: str = from_trace_xml(idx, "at ghost (pkg/nope.blood:1)")
+    assert unresolved.contains("found='0'")
+    let j: str = from_trace_json(idx, trace)
+    assert qt_json_balanced(j)
+    assert j.contains("\"frames\":3")
+    assert j.contains("\"resolved\":2")
+    assert j.contains("\"found\":1")
+    assert from_trace_xml(idx, trace) == x
+    assert from_trace_json(idx, trace) == j
+}
+
+test "query token estimation is stable" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("01234567890123456789012") == 10u64
+    assert estimate_tokens("0123456789") == 4u64
+}
+
+test "query renderers handle an empty index gracefully" {
+    let empty: Vec<SourceFile> = Vec.new()
+    let idx: Index = build(empty)
+    assert outline_xml(idx).contains("<outline files='0' symbols='0'>")
+    assert tree_xml(idx).contains("<tree dirs='0' files='0'")
+    assert path_xml(idx, "a->b").contains("found='0'")
+    assert connect_xml(idx, "a,b").contains("found='0'")
+    assert around_xml(idx, "a").contains("found='0'")
+    assert uses_xml(idx, "a").contains("found='0'")
+    assert exemplar_xml(idx, "anything", 3u64).contains("found='0'")
+    assert metrics_xml(idx).contains("<metrics defs='0'")
+    assert quality_panel_xml(idx).contains("<quality-panel defs='0' risky='0'")
+    assert affected_xml(idx, "a.blood").contains("found='0'")
+    assert from_trace_xml(idx, "a.blood:1").contains("found='0'")
+    assert qt_json_balanced(outline_json(idx))
+    assert qt_json_balanced(tree_json(idx))
+    assert qt_json_balanced(path_json(idx, "a->b"))
+    assert qt_json_balanced(connect_json(idx, "a,b"))
+    assert qt_json_balanced(around_json(idx, "a"))
+    assert qt_json_balanced(uses_json(idx, "a"))
+    assert qt_json_balanced(exemplar_json(idx, "anything", 3u64))
+    assert qt_json_balanced(metrics_json(idx))
+    assert qt_json_balanced(quality_panel_json(idx))
+    assert qt_json_balanced(affected_json(idx, "a.blood"))
+    assert qt_json_balanced(from_trace_json(idx, "a.blood:1"))
+    assert qt_json_balanced(pack_task_json(idx, "anything", 0u64))
+}
+
+test "query quality-panel excludes entry main and container members from untested" {
+    let a: str = "pub fn main() -> u64 { helper() }\npub fn helper() -> u64 { 1u64 }\ntrait T { fn op(x: Self) -> u64 }\nimpl T for u64 { fn op(x: u64) -> u64 { helper() } }\n"
+    let idx: Index = build([SourceFile { path: "a.blood", text: a }])
+    let x: str = quality_panel_xml(idx)
+    assert !x.contains("n='main'")
+    assert !x.contains("n='op'")
+    assert x.contains("n='helper'")
+    assert x.contains("untested")
+    let j: str = quality_panel_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("excludes entry main and container members")
+}

@@ -1,0 +1,89 @@
+namespace blood.codec;
+
+pub const IDENT_MAX: u64 = 128u64;
+
+pub struct ScalarRow { spell: str, bits: u8, signed: bool, float: bool }
+
+pub fn scalar_row(k: std.meta.Scalar) -> ScalarRow {
+    match k {
+        std.meta.Scalar.U8 => ScalarRow { spell: "u8", bits: 8, signed: false, float: false }
+        std.meta.Scalar.U16 => ScalarRow { spell: "u16", bits: 16, signed: false, float: false }
+        std.meta.Scalar.U32 => ScalarRow { spell: "u32", bits: 32, signed: false, float: false }
+        std.meta.Scalar.U64 => ScalarRow { spell: "u64", bits: 64, signed: false, float: false }
+        std.meta.Scalar.I8 => ScalarRow { spell: "i8", bits: 8, signed: true, float: false }
+        std.meta.Scalar.I16 => ScalarRow { spell: "i16", bits: 16, signed: true, float: false }
+        std.meta.Scalar.I32 => ScalarRow { spell: "i32", bits: 32, signed: true, float: false }
+        std.meta.Scalar.I64 => ScalarRow { spell: "i64", bits: 64, signed: true, float: false }
+        std.meta.Scalar.F32 => ScalarRow { spell: "f32", bits: 32, signed: false, float: true }
+        std.meta.Scalar.F64 => ScalarRow { spell: "f64", bits: 64, signed: false, float: true }
+        std.meta.Scalar.F16 => ScalarRow { spell: "f16", bits: 16, signed: false, float: true }
+        std.meta.Scalar.Bool => ScalarRow { spell: "bool", bits: 1, signed: false, float: false }
+    }
+}
+
+pub fn scalar_spelled(spell: str) -> Option<std.meta.Scalar> {
+    let bytes: [u8] = spell
+    scalar_spelled_bytes(bytes, 0u64, bytes.len)
+}
+
+fn scalar_spelled_bytes(spell: [u8], lo: u64, n: u64) -> Option<std.meta.Scalar> {
+    if lo > spell.len() || n > spell.len() - lo { return .None }
+    if n == 2 {
+        if spell[lo + 1u64] != '8' { return .None }
+        match spell[lo] {
+            'u' => .Some(std.meta.Scalar.U8)
+            'i' => .Some(std.meta.Scalar.I8)
+            _ => .None
+        }
+    } else if n == 3 {
+        let b0 = spell[lo]; let b1 = spell[lo + 1u64]; let b2 = spell[lo + 2u64]
+        if b0 == 'u' {
+            if b1 == '6' && b2 == '4' { .Some(std.meta.Scalar.U64) }
+            else if b1 == '3' && b2 == '2' { .Some(std.meta.Scalar.U32) }
+            else if b1 == '1' && b2 == '6' { .Some(std.meta.Scalar.U16) }
+            else { .None }
+        } else if b0 == 'i' {
+            if b1 == '6' && b2 == '4' { .Some(std.meta.Scalar.I64) }
+            else if b1 == '3' && b2 == '2' { .Some(std.meta.Scalar.I32) }
+            else if b1 == '1' && b2 == '6' { .Some(std.meta.Scalar.I16) }
+            else { .None }
+        } else if b0 == 'f' {
+            if b1 == '6' && b2 == '4' { .Some(std.meta.Scalar.F64) }
+            else if b1 == '3' && b2 == '2' { .Some(std.meta.Scalar.F32) }
+            else if b1 == '1' && b2 == '6' { .Some(std.meta.Scalar.F16) }
+            else { .None }
+        } else { .None }
+    } else { .None }
+}
+
+
+pub fn numeric_suffix_bytes(spell: [u8], lo: u64, hi: u64, hex: bool) -> Option<std.meta.Scalar> {
+    if lo > hi || hi > spell.len() { return .None }
+    let n = hi - lo
+    if n == 3 {
+        if scalar_spelled_bytes(spell, lo, 3u64) is .Some(k) {
+            if !(hex && scalar_row(k).float) { return .Some(k) }
+        }
+    } else if n == 2 {
+        if scalar_spelled_bytes(spell, lo, 2u64) is .Some(k) { return .Some(k) }
+    }
+    .None
+}
+
+pub fn integer_radix(prefix: u8) -> u8 {
+    if prefix == 'x' || prefix == 'X' { 16u8 }
+    else if prefix == 'o' || prefix == 'O' { 8u8 }
+    else if prefix == 'b' || prefix == 'B' { 2u8 }
+    else { 0u8 }
+}
+
+pub fn integer_magnitude_limit(suffix: str, negative: bool) -> Option<u64> {
+    if suffix.len == 0 { .Some(if negative { 1u64 << 63 } else { std.u64.MAX }) }
+    else if scalar_spelled(suffix) is .Some(k) {
+        let r = scalar_row(k)
+        let bits = r.bits.to_u64()
+        if r.float || (negative && !r.signed) { .None }
+        else if r.signed { .Some((1u64 << (bits - 1)) - (if negative { 0u64 } else { 1u64 })) }
+        else { .Some(std.u64.MAX >> (64 - bits)) }
+    } else { .None }
+}

@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for insight renderers in `insights.blood`: deps, external surface, doctor,
+/// skipped disclosure, graph-query, JSON validity, determinism, and empty-index behavior.
+namespace bleedwire
+
+priv fn ins_test_corpus() -> Index {
+    let a_text: str = "namespace demo.core\n/// Widget.\npub struct Widget {\n    pub count: u64,\n    label: str,\n}\nenum Mode { Fast, Slow }\n/// Adds one.\npub fn helper(x: u64) -> u64 { x + 1u64 }\nfn Widget.render(w: Widget) -> u64 { helper(w.count) + ext_std() }\npub fn compute(a: u64) -> u64 { let w = Widget { count: a, label: \"x\" }; helper(a) + w.render() + ext_std() }\npub fn ping() -> u64 { pong() }\npriv fn dead_fn() -> u64 { orphan_cycle_a() + 9u64 }\npriv fn orphan_cycle_a() -> u64 { orphan_cycle_b() }\npriv fn orphan_cycle_b() -> u64 { orphan_cycle_a() }\n"
+    let b_text: str = "namespace demo.ui\npub fn run(w: Widget) -> u64 { w.render() + compute(2u64) + missing_ext() }\npub fn pong() -> u64 { ping() }\npub fn only_ui() -> u64 { run(Widget { count: 1u64, label: \"u\" }) }\n"
+    let t_text: str = "namespace demo.tests\ntest \"run works\" { let w = Widget { count: 1u64, label: \"t\" }; assert run(w) == 4u64 }\n"
+    let r_text: str = "pub fn entry() -> u64 { only_ui() }\n"
+    let u_text: str = "pub fn util_entry() -> u64 { entry() }\n"
+    let files: Vec<SourceFile> = Vec.new()
+    files.push(SourceFile { path: "pkg/a.blood", text: a_text })
+    files.push(SourceFile { path: "pkg/b.blood", text: b_text })
+    files.push(SourceFile { path: "pkg/pkg_tests.blood", text: t_text })
+    files.push(SourceFile { path: "root.blood", text: r_text })
+    files.push(SourceFile { path: "util/c.blood", text: u_text })
+    build(files)
+}
+
+priv fn ins_empty_index() -> Index {
+    build(Vec.new<SourceFile>())
+}
+
+test "insights: deps groups defs by namespace/dir with weighted edges and SCC cycles" {
+    let idx: Index = ins_test_corpus()
+    let x: str = deps_xml(idx)
+    assert x.contains("<deps schema='bleedwire.deps/v1'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("module_key='ns-if-nonempty-else-dir'")
+    assert x.contains("<group key='demo.core'")
+    assert x.contains("<group key='demo.ui'")
+    assert x.contains("<group key='demo.tests'")
+    assert x.contains("<group key='.'")
+    assert x.contains("<group key='util'")
+    assert x.contains("<edge from='demo.ui' to='demo.core' calls='3' unique='3'/>")
+    assert x.contains("<edge from='demo.core' to='demo.ui' calls='1' unique='1'/>")
+    assert x.contains("<edge from='.' to='demo.ui' calls='1' unique='1'/>")
+    assert x.contains("<edge from='util' to='.' calls='1' unique='1'/>")
+    assert x.contains("<cycle groups='demo.core,demo.ui' len='2'/>")
+    assert x.contains("cycles='1'")
+    let j: str = deps_json(idx)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("schema")? == std.json.Value.Str { value: "bleedwire.deps/v1" }
+    assert v.get("cycle_count")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("edge_count")? is std.json.Value.Number { .. }
+    assert j.contains("\"from\":\"demo.ui\",\"to\":\"demo.core\",\"calls\":3,\"unique\":3")
+    assert j.contains("\"cycles\":[{\"groups\":[\"demo.core\",\"demo.ui\"],\"len\":2}]")
+    assert deps_xml(idx) == x
+    assert deps_json(idx) == j
+}
+
+test "insights: external surface counts unresolved call/dot names sorted by count then name" {
+    let idx: Index = ins_test_corpus()
+    let x: str = external_surface_xml(idx)
+    assert x.contains("<external-surface schema='bleedwire.external-surface/v1'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("heuristic='1'")
+    assert x.contains("total='3' unique='2'")
+    assert x.contains("<ref n='ext_std' count='2'/>")
+    assert x.contains("<ref n='missing_ext' count='1'/>")
+    assert !x.contains("<ref n='helper'")
+    let first_i: u64 = 0u64
+    let second_i: u64 = 0u64
+    let k: u64 = 0u64
+    while k + 14u64 <= x.len() {
+        if x[k..k + 14u64] == "<ref n='ext_st" { if first_i == 0u64 { first_i = k } }
+        if x[k..k + 14u64] == "<ref n='missin" { if second_i == 0u64 { second_i = k } }
+        k += 1u64
+    }
+    assert first_i > 0u64 && second_i > first_i
+    let j: str = external_surface_json(idx)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("total")? == std.json.decode<std.json.Value>("3")?
+    assert v.get("unique")? == std.json.decode<std.json.Value>("2")?
+    assert v.get("heuristic")? == std.json.decode<std.json.Value>("1")?
+    assert j.contains("{\"n\":\"ext_std\",\"count\":2}")
+    assert external_surface_xml(idx) == x
+    assert external_surface_json(idx) == j
+}
+
+test "insights: doctor reports checks for populated and empty indexes" {
+    provide { std.sys.SystemProcess } {
+        let idx: Index = ins_test_corpus()
+        let x: str = doctor_xml(idx, "")
+        assert x.contains("<doctor schema='bleedwire.doctor/v1'")
+        assert x.contains("check_count='10'")
+        assert x.contains("counts_floor='1'")
+        assert x.contains("<check name='files_indexed' status='ok'")
+        assert x.contains("<check name='symbols_indexed' status='ok'")
+        assert x.contains("<check name='edges' status='ok'")
+        assert x.contains("<check name='dead_defs' status='info'")
+        assert x.contains("<check name='git_available' status='")
+        let j: str = doctor_json(idx, "")
+        let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+        assert v.get("schema")? == std.json.Value.Str { value: "bleedwire.doctor/v1" }
+        assert v.get("check_count")? == std.json.decode<std.json.Value>("10")?
+        let checks: std.json.Value = v.get("checks")?
+        assert checks.len() == 10u64
+        assert checks.at(0)?.get("name")? == std.json.Value.Str { value: "files_indexed" }
+        assert doctor_xml(idx, "") == x
+        assert doctor_json(idx, "") == j
+
+        let empty: Index = ins_empty_index()
+        let ex: str = doctor_xml(empty, "")
+        assert ex.contains("<check name='files_indexed' status='warn'")
+        assert ex.contains("<check name='symbols_indexed' status='warn'")
+        assert ex.contains("<check name='edges' status='warn'")
+        assert ex.contains("<check name='dead_defs' status='ok'")
+        let ej: str = doctor_json(empty, "")
+        let ev: std.json.Value = std.json.decode<std.json.Value>(ej)?
+        assert ev.get("warn")? == std.json.decode<std.json.Value>("3")?
+    }
+}
+
+test "insights: skipped disclosure groups sorted by reason and handles empty" {
+    let items: Vec<SkipItem> = Vec.new()
+    items.push(SkipItem { path: "vendor/z.blood", reason: "exclude" })
+    items.push(SkipItem { path: "big.blood", reason: "too-large" })
+    items.push(SkipItem { path: "vendor/a.blood", reason: "exclude" })
+    items.push(SkipItem { path: "huge.blood", reason: "too-large" })
+    let x: str = skipped_xml(items.clone())
+    assert x.contains("<skipped schema='bleedwire.skipped/v1' count='4' reasons='2' counts_floor='1'>")
+    assert x.contains("<reason r='exclude' count='2'>")
+    assert x.contains("<reason r='too-large' count='2'>")
+    assert x.contains("<item p='vendor/a.blood'/>")
+    let first_i: u64 = 0u64
+    let second_i: u64 = 0u64
+    let k: u64 = 0u64
+    while k + 12u64 <= x.len() {
+        if x[k..k + 12u64] == "<reason r='e" { if first_i == 0u64 { first_i = k } }
+        if x[k..k + 12u64] == "<reason r='t" { if second_i == 0u64 { second_i = k } }
+        k += 1u64
+    }
+    assert first_i > 0u64 && second_i > first_i
+    let j: str = skipped_json(items)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("count")? == std.json.decode<std.json.Value>("4")?
+    assert v.get("reasons")? == std.json.decode<std.json.Value>("2")?
+    let groups: std.json.Value = v.get("groups")?
+    assert groups.len() == 2u64
+    assert groups.at(0)?.get("reason")? == std.json.Value.Str { value: "exclude" }
+    assert groups.at(0)?.get("paths")?.at(0)? == std.json.Value.Str { value: "vendor/a.blood" }
+    assert skipped_xml(items.clone()) == x
+    assert skipped_json(items) == j
+
+    let none: Vec<SkipItem> = Vec.new()
+    let ex: str = skipped_xml(none.clone())
+    assert ex.contains("<skipped schema='bleedwire.skipped/v1' count='0' reasons='0' counts_floor='1'/>")
+    let ej: str = skipped_json(none)
+    let ev: std.json.Value = std.json.decode<std.json.Value>(ej)?
+    assert ev.get("count")? == std.json.decode<std.json.Value>("0")?
+    assert ev.get("groups")?.len() == 0u64
+}
+
+test "insights: graph_query covers all forms with valid JSON and deterministic output" {
+    let idx: Index = ins_test_corpus()
+    let callers_x: str = graph_query_xml(idx, "callers(compute)")
+    assert callers_x.contains("<graph-query schema='bleedwire.graph-query/v1'")
+    assert callers_x.contains("kind='callers'")
+    assert callers_x.contains("found='1'")
+    assert callers_x.contains("n='run'")
+    assert callers_x.contains("sites='")
+    assert callers_x.contains("counts_floor='1'")
+    let callers_j: str = graph_query_json(idx, "callers(compute)")
+    let cv: std.json.Value = std.json.decode<std.json.Value>(callers_j)?
+    assert cv.get("kind")? == std.json.Value.Str { value: "callers" }
+    assert cv.get("found")? == std.json.decode<std.json.Value>("1")?
+    assert cv.get("rows")?.at(0)?.get("n")? == std.json.Value.Str { value: "run" }
+    assert callers_j.contains("\"sites\":[")
+
+    let callees_x: str = graph_query_xml(idx, "callees(run)")
+    assert callees_x.contains("kind='callees'") && callees_x.contains("found='1'")
+    assert callees_x.contains("n='compute'") && callees_x.contains("n='Widget.render'")
+    let callees_j: str = graph_query_json(idx, "callees(run)")
+    let _cv2: std.json.Value = std.json.decode<std.json.Value>(callees_j)?
+
+    let imp_x: str = graph_query_xml(idx, "impact(compute, 1)")
+    assert imp_x.contains("kind='impact'") && imp_x.contains("max_depth='1'")
+    assert imp_x.contains("n='run'") && imp_x.contains("depth='1'")
+    assert !imp_x.contains("depth='2'")
+    let imp2_x: str = graph_query_xml(idx, "impact((compute), (2))")
+    assert imp2_x.contains("max_depth='2'") && imp2_x.contains("depth='2'")
+    let imp_j: str = graph_query_json(idx, "impact(compute, 2)")
+    let iv: std.json.Value = std.json.decode<std.json.Value>(imp_j)?
+    assert iv.get("max_depth")? == std.json.decode<std.json.Value>("2")?
+
+    let path_x: str = graph_query_xml(idx, "path(entry, helper)")
+    assert path_x.contains("kind='path'") && path_x.contains("found='1'")
+    assert path_x.contains("hops='4' nodes='5'")
+    assert path_x.contains("n='entry'") && path_x.contains("n='helper'")
+    assert path_x.contains("step='0'") && path_x.contains("via_line='")
+    let path_j: str = graph_query_json(idx, "path(entry, helper)")
+    let pv: std.json.Value = std.json.decode<std.json.Value>(path_j)?
+    assert pv.get("hops")? == std.json.decode<std.json.Value>("4")?
+    assert pv.get("rows")?.at(0)?.get("step")? == std.json.decode<std.json.Value>("0")?
+
+    let dead_x: str = graph_query_xml(idx, "dead()")
+    assert dead_x.contains("kind='dead'") && dead_x.contains("found='1'")
+    assert dead_x.contains("n='dead_fn'")
+    assert !dead_x.contains("n='ping'")
+    let dead_j: str = graph_query_json(idx, "dead( )")
+    let dv: std.json.Value = std.json.decode<std.json.Value>(dead_j)?
+    assert dv.get("kind")? == std.json.Value.Str { value: "dead" }
+
+    let defs_x: str = graph_query_xml(idx, "defs(WIDGET)")
+    assert defs_x.contains("kind='defs'") && defs_x.contains("found='1'")
+    assert defs_x.contains("n='Widget'") && defs_x.contains("n='Widget.render'")
+    let defs_j: str = graph_query_json(idx, "  defs(  widget  )  ")
+    let fv: std.json.Value = std.json.decode<std.json.Value>(defs_j)?
+    assert fv.get("kind")? == std.json.Value.Str { value: "defs" }
+
+    let spaced: str = graph_query_xml(idx, " callers(  compute  ) ")
+    assert spaced.contains("kind='callers'") && spaced.contains("found='1'")
+    assert spaced.contains("n='run'")
+    assert graph_query_xml(idx, "callers(compute)") == callers_x
+    assert graph_query_json(idx, "callers(compute)") == callers_j
+    assert graph_query_xml(idx, "path(entry, helper)") == path_x
+}
+
+test "insights: graph_query reports errors without trapping and validates JSON" {
+    let idx: Index = ins_test_corpus()
+    let empty_x: str = graph_query_xml(idx, "")
+    assert empty_x.contains("found='0'") && empty_x.contains("error='unparseable'")
+    let unknown_x: str = graph_query_xml(idx, "bogus(compute)")
+    assert unknown_x.contains("kind='unknown'")
+    assert unknown_x.contains("found='0'") && unknown_x.contains("error='unknown-form'")
+    let unknown_plain: str = graph_query_xml(idx, "bogus")
+    assert unknown_plain.contains("found='0'") && unknown_plain.contains("error='unknown-form'")
+    let open_x: str = graph_query_xml(idx, "callers(")
+    assert open_x.contains("kind='callers'") && open_x.contains("error='unparseable'")
+    let arity_x: str = graph_query_xml(idx, "path(entry)")
+    assert arity_x.contains("found='0'") && arity_x.contains("error='bad-arity'")
+    let depth_x: str = graph_query_xml(idx, "impact(compute, nope)")
+    assert depth_x.contains("found='0'") && depth_x.contains("error='bad-depth'")
+    let arg_x: str = graph_query_xml(idx, "callers(two words)")
+    assert arg_x.contains("found='0'") && arg_x.contains("error='bad-arg'")
+    let missing_x: str = graph_query_xml(idx, "callers(no_such_symbol)")
+    assert missing_x.contains("found='0'") && missing_x.contains("error='no-definition'")
+    let nopath_x: str = graph_query_xml(idx, "path(dead_fn, run)")
+    assert nopath_x.contains("found='0'") && nopath_x.contains("error='no-path'")
+    let nomatch_x: str = graph_query_xml(idx, "defs(zzz_not_here)")
+    assert nomatch_x.contains("found='0'") && nomatch_x.contains("error='no-match'")
+    let weird_x: str = graph_query_xml(idx, "callers(com\npute)")
+    assert weird_x.contains("found='0'") && weird_x.contains("error='bad-arg'")
+    let weird2_x: str = graph_query_xml(idx, "callers(com\npute)")
+    assert weird2_x.contains("expr='callers(com pute)'")
+
+    let j1: str = graph_query_json(idx, "bogus(compute)")
+    let v1: std.json.Value = std.json.decode<std.json.Value>(j1)?
+    assert v1.get("found")? == std.json.decode<std.json.Value>("0")?
+    assert v1.get("error")? == std.json.Value.Str { value: "unknown-form" }
+    assert v1.get("rows")?.len() == 0u64
+    let j2: str = graph_query_json(idx, "path(dead_fn, run)")
+    let v2: std.json.Value = std.json.decode<std.json.Value>(j2)?
+    assert v2.get("error")? == std.json.Value.Str { value: "no-path" }
+    assert graph_query_xml(idx, "bogus(compute)") == unknown_x
+    assert graph_query_json(idx, "bogus(compute)") == j1
+}
+
+test "insights: empty index yields graceful valid answers everywhere" {
+    let idx: Index = ins_empty_index()
+    let dx: str = deps_xml(idx)
+    assert dx.contains("<deps schema='bleedwire.deps/v1' groups='0' defs='0' edges='0' calls='0' cycles='0'")
+    let dj: str = deps_json(idx)
+    let dv: std.json.Value = std.json.decode<std.json.Value>(dj)?
+    assert dv.get("group_count")? == std.json.decode<std.json.Value>("0")?
+    assert dv.get("cycles")?.len() == 0u64
+    let ex: str = external_surface_xml(idx)
+    assert ex.contains("files='0'") && ex.contains("total='0' unique='0'")
+    let ej: str = external_surface_json(idx)
+    let ev: std.json.Value = std.json.decode<std.json.Value>(ej)?
+    assert ev.get("rows")?.len() == 0u64
+    let gx: str = graph_query_xml(idx, "dead()")
+    assert gx.contains("kind='dead'") && gx.contains("found='1'") && gx.contains("count='0'")
+    let gj: str = graph_query_json(idx, "dead()")
+    let gv: std.json.Value = std.json.decode<std.json.Value>(gj)?
+    assert gv.get("found")? == std.json.decode<std.json.Value>("1")?
+    let miss: str = graph_query_xml(idx, "callers(x)")
+    assert miss.contains("found='0'") && miss.contains("error='no-definition'")
+    let missj: str = graph_query_json(idx, "defs(anything)")
+    let mv: std.json.Value = std.json.decode<std.json.Value>(missj)?
+    assert mv.get("found")? == std.json.decode<std.json.Value>("0")?
+    assert deps_xml(idx) == dx && external_surface_xml(idx) == ex
+}

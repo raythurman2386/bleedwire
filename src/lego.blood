@@ -1,0 +1,370 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// `--lego`: implementation checklist for a trait or service.
+///
+/// For a trait target, operations are member `fn` defs whose `parent`/`owner_type` is the
+/// trait, and implementors are `impl <Trait> for <Type>` defs with their member `fn`s.
+/// For a service target, operations are member `fn` defs of the service, and implementors are
+/// `layer` defs whose header names the service (`layer SysClock: Clock`) with their member `fn`s.
+/// `done='1'` when at least one implementor member has the same final name as the operation.
+/// Resolution is heuristic (owner/parent + final segment, no type checking) and deterministic.
+namespace bleedwire
+
+priv struct LgOp {
+    name: str,
+    key: str,
+    path: str,
+    line: u64,
+    sig: str,
+}
+
+impl std.Eq for LgOp {
+    @inline fn eq(a: Self, b: Self) -> bool { a.key == b.key }
+}
+
+impl std.Ord for LgOp {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        let kc: Ordering = std.Ord.cmp(a.key, b.key)
+        if kc != Ordering.Equal { return kc }
+        let pc: Ordering = std.Ord.cmp(a.path, b.path)
+        if pc != Ordering.Equal { return pc }
+        if a.line < b.line { Ordering.Less }
+        else if a.line > b.line { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct LgMember {
+    name: str,
+    path: str,
+    line: u64,
+}
+
+priv struct LgProv {
+    kind: str,
+    by: str,
+    display: str,
+    path: str,
+    line: u64,
+    members: Vec<LgMember>,
+}
+
+impl std.Eq for LgProv {
+    @inline fn eq(a: Self, b: Self) -> bool {
+        a.kind == b.kind && a.by == b.by && a.display == b.display
+            && a.path == b.path && a.line == b.line
+    }
+}
+
+impl std.Ord for LgProv {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        let bc: Ordering = std.Ord.cmp(a.by, b.by)
+        if bc != Ordering.Equal { return bc }
+        let pc: Ordering = std.Ord.cmp(a.path, b.path)
+        if pc != Ordering.Equal { return pc }
+        if a.line < b.line { return Ordering.Less }
+        if a.line > b.line { return Ordering.Greater }
+        let dc: Ordering = std.Ord.cmp(a.display, b.display)
+        if dc != Ordering.Equal { return dc }
+        std.Ord.cmp(a.kind, b.kind)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct LgTarget {
+    found: bool,
+    kind: str,
+    def_id: u64,
+    other_kind: str,
+    other_name: str,
+    matches: u64,
+}
+
+priv fn lg_has_str(v: Vec<str>, s: str) -> bool {
+    for e in v {
+        if e == s { return true }
+    }
+    false
+}
+
+priv fn lg_find_target(idx: Index, name: str) -> LgTarget {
+    let t: LgTarget = LgTarget {
+        found: false,
+        kind: "".clone(),
+        def_id: u64.MAX,
+        other_kind: "".clone(),
+        other_name: "".clone(),
+        matches: 0u64,
+    }
+    if name.len() == 0u64 { return t }
+    let ids: Vec<u64> = find_defs(idx, name)
+    t.matches = ids.len()
+    for id in ids {
+        if id >= idx.defs.len() { continue }
+        let d: Def = idx.defs[id]
+        if !t.found && (d.kind == "trait" || d.kind == "service") {
+            t.found = true
+            t.kind = d.kind.clone()
+            t.def_id = id
+        } else if t.other_kind.len() == 0u64 {
+            t.other_kind = d.kind.clone()
+            t.other_name = d.name.clone()
+        }
+    }
+    t
+}
+
+/// The trait path token after `impl ` (before whitespace or `<`), reduced to its final segment.
+priv fn lg_trait_from_impl(name: str) -> str {
+    if !name.starts_with("impl ") { return "".clone() }
+    let rest: str = name[5u64..name.len()].trim()
+    let n: u64 = rest.len()
+    let end: u64 = 0u64
+    while end < n {
+        let b: u8 = rest.byte(end)
+        if b == ' ' || b == '\t' || b == '\r' || b == '<' { break }
+        end += 1u64
+    }
+    let path: str = rest[0u64..end].clone()
+    final_segment(path)
+}
+
+/// Implementor type from an `impl` display name: `impl Trait for Type` -> `Type` when the
+/// parser left `owner_type` empty. Returns `owner_type` when present.
+priv fn lg_impl_by(d: Def) -> str {
+    if d.owner_type.len() > 0u64 { return d.owner_type.clone() }
+    if !d.name.starts_with("impl ") { return d.name.clone() }
+    let rest: str = d.name[5u64..d.name.len()]
+    let n: u64 = rest.len()
+    let needle: str = " for "
+    let m: u64 = needle.len()
+    if n < m { return d.name.clone() }
+    let i: u64 = 0u64
+    while i + m <= n {
+        let mut_ok: bool = true
+        let k: u64 = 0u64
+        while k < m {
+            if rest.byte(i + k) != needle.byte(k) { mut_ok = false; break }
+            k += 1u64
+        }
+        if mut_ok {
+            let tail: str = rest[i + m..n].trim()
+            return tail.clone()
+        }
+        i += 1u64
+    }
+    d.name.clone()
+}
+
+/// True when a layer def's name or header service list (after the last `:`) names the service.
+priv fn lg_layer_matches(d: Def, svc_name: str, svc_short: str) -> bool {
+    if d.kind != "layer" { return false }
+    if d.name == svc_name || d.name == svc_short { return true }
+    if final_segment(d.name) == svc_short { return true }
+    let sig: str = d.sig.clone()
+    let n: u64 = sig.len()
+    let colon: u64 = u64.MAX
+    let ci: u64 = 0u64
+    while ci < n {
+        if sig.byte(ci) == ':' { colon = ci }
+        ci += 1u64
+    }
+    if colon == u64.MAX { return false }
+    let rest: str = sig[colon + 1u64..n]
+    let rn: u64 = rest.len()
+    let i: u64 = 0u64
+    while i < rn {
+        let b: u8 = rest.byte(i)
+        let is_start: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !is_start { i += 1u64; continue }
+        let start: u64 = i
+        while i < rn {
+            let c: u8 = rest.byte(i)
+            let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_' || c == '.'
+            if !ok { break }
+            i += 1u64
+        }
+        let ident: str = rest[start..i].clone()
+        let fin: str = final_segment(ident)
+        if ident == svc_name || ident == svc_short || fin == svc_short || fin == svc_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lg_collect_ops(idx: Index, tname: str, short: str) -> Vec<LgOp> {
+    let out: Vec<LgOp> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.kind != "fn" { continue }
+        let is_member: bool = d.parent == tname || d.parent == short
+            || d.owner_type == tname || d.owner_type == short
+        if !is_member { continue }
+        let key: str = if d.final_name.len() > 0u64 { d.final_name.clone() } else { d.name.clone() }
+        if lg_has_str(keys, key.clone()) { continue }
+        keys.push(key.clone())
+        out.push(LgOp {
+            name: d.name.clone(),
+            key,
+            path: d.path.clone(),
+            line: d.line,
+            sig: d.sig.clone(),
+        })
+    }
+    out.sort()
+    out
+}
+
+priv fn lg_collect_providers(idx: Index, kind: str, tname: str, short: str) -> Vec<LgProv> {
+    let out: Vec<LgProv> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        let mut_matches: bool = false
+        if kind == "trait" {
+            if d.kind == "impl" && d.name.starts_with("impl ") {
+                let tr: str = lg_trait_from_impl(d.name)
+                if tr == short || tr == tname { mut_matches = true }
+            }
+        } else if kind == "service" {
+            if lg_layer_matches(d, tname, short) { mut_matches = true }
+        }
+        if !mut_matches { continue }
+        let by: str = if kind == "trait" { lg_impl_by(d) } else { d.name.clone() }
+        let pkind: str = if kind == "trait" { "impl".clone() } else { "layer".clone() }
+        let members: Vec<LgMember> = Vec.new()
+        for j in 0..idx.defs.len() {
+            let m: Def = idx.defs[j]
+            if m.kind != "fn" { continue }
+            if m.parent == d.name {
+                members.push(LgMember {
+                    name: if m.final_name.len() > 0u64 { m.final_name.clone() } else { m.name.clone() },
+                    path: m.path.clone(),
+                    line: m.line,
+                })
+            }
+        }
+        out.push(LgProv {
+            kind: pkind,
+            by,
+            display: d.name.clone(),
+            path: d.path.clone(),
+            line: d.line,
+            members,
+        })
+    }
+    out.sort()
+    out
+}
+
+/// Comma-joined unique implementor names whose members provide `op_key`.
+priv fn lg_impl_by_for(provs: Vec<LgProv>, op_key: str) -> str {
+    let names: Vec<str> = Vec.new()
+    for p in provs {
+        let mut_provides: bool = false
+        for m in p.members {
+            if m.name == op_key { mut_provides = true }
+        }
+        if mut_provides && !lg_has_str(names, p.by) {
+            names.push(p.by.clone())
+        }
+    }
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(names[i])
+    }
+    out
+}
+
+pub fn lego_xml(idx: Index, name: str, k: u64) -> str {
+    let target: LgTarget = lg_find_target(idx, name)
+    if !target.found {
+        if target.matches > 0u64 {
+            return "<lego of='${xml_escape(name)}' found='0' error='not-trait-or-service' kind='${xml_escape(target.other_kind)}' target='${xml_escape(target.other_name)}' count='0' ops='0' done='0' missing='0' implementors='0' counts_floor='1'/>\n"
+        }
+        return "<lego of='${xml_escape(name)}' found='0' error='not-found' kind='' count='0' ops='0' done='0' missing='0' implementors='0' counts_floor='1'/>\n"
+    }
+    let d: Def = idx.defs[target.def_id]
+    let tname: str = d.name.clone()
+    let short: str = if d.final_name.len() > 0u64 { d.final_name.clone() } else { final_segment(d.name) }
+    let ops: Vec<LgOp> = lg_collect_ops(idx, tname, short)
+    let provs: Vec<LgProv> = lg_collect_providers(idx, target.kind, tname, short)
+    let kk: u64 = if k == 0u64 { 10u64 } else { k }
+    let shown: u64 = if kk < provs.len() { kk } else { provs.len() }
+    let capped: u64 = if provs.len() > shown { 1u64 } else { 0u64 }
+    let mut_done: u64 = 0u64
+    let mut_missing: u64 = 0u64
+    let mut_ops_xml: str = ""
+    for o in ops {
+        let ib: str = lg_impl_by_for(provs, o.key)
+        let done: u64 = if ib.len() > 0u64 { 1u64 } else { 0u64 }
+        if done == 1u64 { mut_done += 1u64 } else { mut_missing += 1u64 }
+        mut_ops_xml.push("<op name='${xml_escape(o.name)}' done='${done}' impl_by='${xml_escape(ib)}' p='${xml_escape(o.path)}:${o.line}' sig='${xml_escape(o.sig)}'/>\n")
+    }
+    let out: str = ""
+    out.push("<lego of='${xml_escape(name)}' kind='${xml_escape(target.kind)}' found='1' target='${xml_escape(tname)}' ops='${ops.len()}' done='${mut_done}' missing='${mut_missing}' implementors='${provs.len()}' shown='${shown}' capped='${capped}' counts_floor='1' mode='heuristic-owner+final-name'>\n")
+    out.push(mut_ops_xml)
+    for pi in 0..shown {
+        let p: LgProv = provs[pi]
+        out.push("<impl kind='${p.kind}' by='${xml_escape(p.by)}' display='${xml_escape(p.display)}' p='${xml_escape(p.path)}:${p.line}' ops='${p.members.len()}'/>\n")
+        for m in p.members {
+            out.push("<member op='${xml_escape(m.name)}' by='${xml_escape(p.by)}' p='${xml_escape(m.path)}:${m.line}'/>\n")
+        }
+    }
+    out.push("</lego>\n")
+    out
+}
+
+pub fn lego_json(idx: Index, name: str, k: u64) -> str {
+    let target: LgTarget = lg_find_target(idx, name)
+    if !target.found {
+        if target.matches > 0u64 {
+            return "{\"schema\":\"bleedwire.lego/v1\",\"of\":${json_escape(name)},\"found\":0,\"error\":\"not-trait-or-service\",\"kind\":${json_escape(target.other_kind)},\"target\":${json_escape(target.other_name)},\"count\":0,\"ops_count\":0,\"done\":0,\"missing\":0,\"implementors\":0,\"counts_floor\":1}\n"
+        }
+        return "{\"schema\":\"bleedwire.lego/v1\",\"of\":${json_escape(name)},\"found\":0,\"error\":\"not-found\",\"kind\":\"\",\"count\":0,\"ops_count\":0,\"done\":0,\"missing\":0,\"implementors\":0,\"counts_floor\":1}\n"
+    }
+    let d: Def = idx.defs[target.def_id]
+    let tname: str = d.name.clone()
+    let short: str = if d.final_name.len() > 0u64 { d.final_name.clone() } else { final_segment(d.name) }
+    let ops: Vec<LgOp> = lg_collect_ops(idx, tname, short)
+    let provs: Vec<LgProv> = lg_collect_providers(idx, target.kind, tname, short)
+    let kk: u64 = if k == 0u64 { 10u64 } else { k }
+    let shown: u64 = if kk < provs.len() { kk } else { provs.len() }
+    let capped: u64 = if provs.len() > shown { 1u64 } else { 0u64 }
+    let mut_done: u64 = 0u64
+    let mut_missing: u64 = 0u64
+    let out: str = "{\"schema\":\"bleedwire.lego/v1\",\"of\":${json_escape(name)},\"kind\":${json_escape(target.kind)},\"found\":1,\"target\":${json_escape(tname)},\"ops_count\":${ops.len()},\"done\":"
+    let mut_ops_json: str = ""
+    for oi in 0..ops.len() {
+        let o: LgOp = ops[oi]
+        let ib: str = lg_impl_by_for(provs, o.key)
+        let done: u64 = if ib.len() > 0u64 { 1u64 } else { 0u64 }
+        if done == 1u64 { mut_done += 1u64 } else { mut_missing += 1u64 }
+        if oi > 0u64 { mut_ops_json.push(",") }
+        let ibs: Vec<str> = if ib.len() > 0u64 { ib.split(",") } else { Vec.new() }
+        mut_ops_json.push("{\"name\":${json_escape(o.name)},\"done\":${done},\"impl_by\":[")
+        for bi in 0..ibs.len() {
+            if bi > 0u64 { mut_ops_json.push(",") }
+            mut_ops_json.push(json_escape(ibs[bi]))
+        }
+        mut_ops_json.push("],\"path\":${json_escape(o.path)},\"line\":${o.line},\"sig\":${json_escape(o.sig)}}")
+    }
+    out.push("${mut_done},\"missing\":${mut_missing},\"count\":${ops.len()},\"implementors\":${provs.len()},\"shown\":${shown},\"capped\":${capped},\"counts_floor\":1,\"mode\":\"heuristic-owner+final-name\",\"ops\":[${mut_ops_json}],\"implementors_rows\":[")
+    for pi in 0..shown {
+        if pi > 0u64 { out.push(",") }
+        let p: LgProv = provs[pi]
+        out.push("{\"kind\":${json_escape(p.kind)},\"by\":${json_escape(p.by)},\"display\":${json_escape(p.display)},\"path\":${json_escape(p.path)},\"line\":${p.line},\"members\":[")
+        for mi in 0..p.members.len() {
+            if mi > 0u64 { out.push(",") }
+            let m: LgMember = p.members[mi]
+            out.push("{\"name\":${json_escape(m.name)},\"path\":${json_escape(m.path)},\"line\":${m.line}}")
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}

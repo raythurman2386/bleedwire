@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for heuristic `--doc-drift` missing-symbol claims in `///` docs.
+namespace bleedwire
+
+priv fn ddt_json_balanced(s: str) -> bool {
+    let mut_depth: i64 = 0i64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            mut_depth += 1i64
+        } else if b == '}' || b == ']' {
+            mut_depth -= 1i64
+            if mut_depth < 0i64 { return false }
+        }
+        i += 1u64
+    }
+    mut_depth == 0i64 && !in_str
+}
+
+priv fn ddt_corpus() -> Index {
+    let src: str = "namespace demo\n/// Uses `helper` and `ghost_symbol` for parsing.\n/// Calls other_missing() directly.\npub fn documented(x: u64) -> u64 { helper(x) + x }\n/// Adds values.\npub fn helper(x: u64) -> u64 { x }\n/// Orphan mention: `phantom_type` and `Vec<u64>` and `u64`.\n/// Also calls bogus_call().\n"
+    build([SourceFile { path: "demo.blood", text: src }])
+}
+
+test "docdrift reports missing backticked and call symbols, skips existing and common ones" {
+    let idx: Index = ddt_corpus()
+    let x: str = docdrift_xml(idx, "")
+    assert x.contains("<doc-drift filter='' found='1' drift='4'")
+    assert x.contains("counts_floor='1'")
+    assert x.contains("docs_scanned='4'")
+    assert x.contains("heuristic='backtick+comment-call'")
+    assert x.contains("disclosure")
+    assert x.contains("kind='missing-symbol'")
+    assert x.contains("p='demo.blood' line='4' in='documented' symbol='ghost_symbol' via='backtick'")
+    assert x.contains("p='demo.blood' line='4' in='documented' symbol='other_missing' via='comment-call'")
+    assert x.contains("p='demo.blood' line='7' in='' symbol='phantom_type' via='backtick'")
+    assert x.contains("p='demo.blood' line='8' in='' symbol='bogus_call' via='comment-call'")
+    // Existing symbols and builtin/common names are not drift.
+    assert !x.contains("symbol='helper'")
+    assert !x.contains("symbol='Vec'")
+    assert !x.contains("symbol='u64'")
+    assert !x.contains("symbol='documented'")
+    assert !x.contains("symbol='ghost_symbol' via='comment-call'")
+    assert docdrift_xml(idx, "") == x
+    let j: str = docdrift_json(idx, "")
+    assert ddt_json_balanced(j)
+    assert j.contains("\"drift\":4")
+    assert j.contains("\"docs_scanned\":4")
+    assert j.contains("\"counts_floor\":1")
+    assert j.contains("\"symbol\":\"ghost_symbol\"")
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert parsed.get("rows")?.len() == 4u64
+    assert docdrift_json(idx, "") == j
+}
+
+test "docdrift filter narrows rows by path, documented def name, or symbol" {
+    let idx: Index = ddt_corpus()
+    let by_name: str = docdrift_xml(idx, "documented")
+    assert by_name.contains("drift='2' total_drift='4'")
+    assert by_name.contains("symbol='ghost_symbol'")
+    assert by_name.contains("symbol='other_missing'")
+    assert !by_name.contains("phantom_type") && !by_name.contains("bogus_call")
+    let by_path: str = docdrift_xml(idx, "demo.blood")
+    assert by_path.contains("drift='4'")
+    let by_sym: str = docdrift_xml(idx, "ghost")
+    assert by_sym.contains("drift='1'")
+    assert by_sym.contains("symbol='ghost_symbol'")
+    let none: str = docdrift_xml(idx, "no_such_filter_value")
+    assert none.contains("drift='0'") && none.contains("found='0'")
+    assert none.contains("total_drift='4'")
+    assert none.contains("docs_scanned='4'")
+    let nonej: str = docdrift_json(idx, "no_such_filter_value")
+    assert ddt_json_balanced(nonej)
+    assert nonej.contains("\"drift\":0")
+    assert nonej.contains("\"found\":0")
+    assert nonej.contains("\"total_drift\":4")
+}
+
+test "docdrift handles empty index and source without docs" {
+    let files: Vec<SourceFile> = Vec.new()
+    let idx: Index = build(files)
+    let x: str = docdrift_xml(idx, "")
+    assert x.contains("found='0'")
+    assert x.contains("drift='0'")
+    assert x.contains("docs_scanned='0'")
+    assert x.contains("claims_checked='0'")
+    assert x.contains("counts_floor='1'")
+    let j: str = docdrift_json(idx, "")
+    assert ddt_json_balanced(j)
+    assert j.contains("\"drift\":0")
+    assert j.contains("\"docs_scanned\":0")
+    let plain_src: str = "namespace d\n// plain comment `not_a_doc`\npub fn plain() -> u64 { 1u64 }\n"
+    let plain: Index = build([SourceFile { path: "plain.blood", text: plain_src }])
+    let px: str = docdrift_xml(plain, "")
+    assert px.contains("found='0'") && px.contains("drift='0'")
+    assert px.contains("docs_scanned='0'") && px.contains("claims_checked='0'")
+    assert !px.contains("not_a_doc")
+}
+
+test "docdrift resolves qualified suffixes and only scans doc-comment lines" {
+    let src: str = "namespace demo\n/// Calls `demo.helper` and `demo.absent`; also `std.json.Value`.\npub fn helper(x: u64) -> u64 { x }\npub fn user(x: u64) -> u64 { helper(x) }\n// `plain_missing` outside a doc comment\n"
+    let idx: Index = build([SourceFile { path: "q.blood", text: src }])
+    let x: str = docdrift_xml(idx, "")
+    assert x.contains("drift='1'")
+    assert x.contains("symbol='demo.absent'")
+    assert x.contains("in='helper'")
+    assert !x.contains("symbol='demo.helper'")
+    assert !x.contains("symbol='std.json.Value'")
+    assert !x.contains("plain_missing")
+}
