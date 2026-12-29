@@ -199,6 +199,33 @@ test "phase1 blood test planner sibling naming inline tests and all_reaching" {
     assert !saw_indirect_again
     assert blood_test_plan_note(false).contains("1-hop")
     assert blood_test_plan_note(true).contains("transitively")
+
+    // all-reaching extras get shortest witness paths; local-plan tests stay unannotated.
+    let (all_with_paths, paths) = blood_test_plan_with_paths(idx, [leaf])
+    assert all_with_paths.len() == all.len()
+    assert paths.len() == 2u64
+    let saw_inline_path: bool = false
+    let saw_cross_path: bool = false
+    for p in paths {
+        if idx.defs[p.id].name == "inline indirect leaf" {
+            saw_inline_path = true
+            assert p.hops == 2u64
+            assert p.path == "inline indirect leaf -> mid -> leaf"
+        }
+        if idx.defs[p.id].name == "cross file" {
+            saw_cross_path = true
+            assert p.hops == 2u64
+            assert p.path == "cross file -> mid -> leaf"
+        }
+    }
+    assert saw_inline_path && saw_cross_path
+    let gate_xml: str = render_tests_with_paths(idx, "leaf", all_with_paths.clone(), true, paths.clone())
+    assert gate_xml.contains("hops='2' path='inline indirect leaf -&gt; mid -&gt; leaf'")
+    assert gate_xml.contains("hops='2' path='cross file -&gt; mid -&gt; leaf'")
+    assert !gate_xml.contains("hops='1'")
+    let gate_json: str = render_tests_json_with_paths(idx, "leaf", all_with_paths, paths)
+    assert gate_json.contains("\"hops\":2,\"path\":\"inline indirect leaf -> mid -> leaf\"")
+    assert gate_json.contains("\"hops\":2,\"path\":\"cross file -> mid -> leaf\"")
 }
 
 

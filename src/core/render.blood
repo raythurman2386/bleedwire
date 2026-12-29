@@ -375,16 +375,28 @@ pub fn render_for(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> str {
     out
 }
 
-pub fn render_tests(idx: Index, name: str, tests: Vec<u64>, gate: bool) -> str {
+pub fn render_tests_with_paths(idx: Index, name: str, tests: Vec<u64>, gate: bool, paths: Vec<TestPath>) -> str {
     let out: str = ""
     let tag: str = if gate { "test-gate" } else { "tests" }
     out.push("<${tag} of='${xml_escape(name)}' count='${tests.len()}' rules='${xml_escape(blood_test_plan_note(true))}' counts_floor='1'>\n")
     for id in source_order(idx, tests) {
         let d: Def = idx.defs[id]
-        out.push("<s t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'/>\n")
+        out.push("<s t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'")
+        for p in paths {
+            if p.id == id {
+                out.push(" hops='${p.hops}' path='${xml_escape(p.path)}'")
+                break
+            }
+        }
+        out.push("/>\n")
     }
     out.push("</${tag}>\n")
     out
+}
+
+pub fn render_tests(idx: Index, name: str, tests: Vec<u64>, gate: bool) -> str {
+    let empty: Vec<TestPath> = Vec.new()
+    render_tests_with_paths(idx, name, tests, gate, empty)
 }
 
 pub fn render_dead(idx: Index, ids: Vec<u64>) -> str {
@@ -574,16 +586,28 @@ pub fn render_for_json(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> s
     out
 }
 
-pub fn render_tests_json(idx: Index, name: str, tests: Vec<u64>) -> str {
+pub fn render_tests_json_with_paths(idx: Index, name: str, tests: Vec<u64>, paths: Vec<TestPath>) -> str {
     let out: str = "{\"of\":${json_escape(name)},\"count\":${tests.len()},\"tests\":["
     let ordered: Vec<u64> = source_order(idx, tests)
     for i in 0..ordered.len() {
         if i > 0u64 { out.push(",") }
         let d: Def = idx.defs[ordered[i]]
-        out.push("{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}}")
+        out.push("{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}")
+        for p in paths {
+            if p.id == ordered[i] {
+                out.push(",\"hops\":${p.hops},\"path\":${json_escape(p.path)}")
+                break
+            }
+        }
+        out.push("}")
     }
     out.push("]}\n")
     out
+}
+
+pub fn render_tests_json(idx: Index, name: str, tests: Vec<u64>) -> str {
+    let empty: Vec<TestPath> = Vec.new()
+    render_tests_json_with_paths(idx, name, tests, empty)
 }
 
 pub fn render_dead_json(idx: Index, ids: Vec<u64>) -> str {
