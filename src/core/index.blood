@@ -1041,6 +1041,76 @@ pub fn blood_test_plan_note(all_reaching: bool) -> str {
     }
 }
 
+/// Shortest witness path for a test added by all-reaching test planning.
+pub struct TestPath {
+    pub id: u64,
+    pub hops: u64,
+    pub path: str,
+}
+
+/// Shortest call path from each requested test to any target over resolved call edges.
+/// Returns path rows in `tests` order; tests without a path are omitted. The path is written
+/// test -> ... -> target using definition names; ties are resolved deterministically by
+/// sorted targets and sorted adjacency order.
+pub fn blood_test_paths(idx: Index, targets: Vec<u64>, tests: Vec<u64>) -> Vec<TestPath> {
+    let n: u64 = idx.defs.len()
+    let dist: Vec<u64> = Vec.filled(n, u64.MAX)
+    let next: Vec<u64> = Vec.filled(n, u64.MAX)
+    let queue: Vec<u64> = Vec.new()
+    let seeds: Vec<u64> = targets.clone()
+    seeds.sort()
+    for t in seeds {
+        if t < n && dist[t] == u64.MAX {
+            dist[t] = 0u64
+            next[t] = t
+            queue.push(t)
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u: u64 = queue[head]
+        head += 1u64
+        for p in idx.in_adj[u] {
+            if p < n && dist[p] == u64.MAX {
+                dist[p] = dist[u] + 1u64
+                next[p] = u
+                queue.push(p)
+            }
+        }
+    }
+    let out: Vec<TestPath> = Vec.new()
+    for tid in tests {
+        if tid < n && dist[tid] != u64.MAX {
+            let hops: u64 = dist[tid]
+            let path: str = ""
+            let cur: u64 = tid
+            let step: u64 = 0u64
+            while step <= hops {
+                if step > 0u64 { path.push(" -> ") }
+                path.push(idx.defs[cur].name.clone())
+                if cur == next[cur] { break }
+                cur = next[cur]
+                step += 1u64
+            }
+            out.push(TestPath { id: tid, hops, path })
+        }
+    }
+    out
+}
+
+/// All-reaching plan plus shortest witness paths only for tests added beyond the local plan.
+pub fn blood_test_plan_with_paths(idx: Index, targets: Vec<u64>) -> (Vec<u64>, Vec<TestPath>) {
+    let base: Vec<u64> = blood_test_plan(idx, targets, false)
+    let all: Vec<u64> = blood_test_plan(idx, targets, true)
+    let extras: Vec<u64> = Vec.new()
+    for i in 0..all.len() {
+        let id: u64 = all[i]
+        if !contains_u64(base, id) { extras.push(id) }
+    }
+    let paths: Vec<TestPath> = blood_test_paths(idx, targets, extras)
+    (all, paths)
+}
+
 /// Blood-aligned test planner approximation. Returns sorted test def ids (kind == "test").
 /// Rules (documented in `blood_test_plan_note`):
 ///   - a target that is itself a test is selected;

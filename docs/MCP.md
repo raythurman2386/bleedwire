@@ -88,9 +88,10 @@ With `"json": true` in the tool arguments, `text` is the JSON document string (c
 decode the inner `text` string separately). The same renderers as the CLI are used, so XML/
 JSON answers match the CLI for the same verb and parameters, with these differences:
 
-- The CLI's Blood-planner `--test-gate` (1-hop + sibling tests, `--all-reaching`) is **not**
-  used by `bleedwire_test_gate`; the MCP tool uses legacy transitive reverse-call
-  reachability (`reaching_tests`) and has no `all_reaching` argument.
+- The CLI's Blood-planner `--test-gate` (1-hop + sibling tests, `--all-reaching`, and its
+  shortest witness `hops`/`path` annotations for all-reaching extras) is **not** used by
+  `bleedwire_test_gate`; the MCP tool uses legacy transitive reverse-call reachability
+  (`reaching_tests`), has no `all_reaching` argument, and emits no path fields.
 - `bleedwire_edit_check_strong` and `bleedwire_edit_safety` target the **first** match;
   the CLI loops over every match.
 - `bleedwire_arch` takes rule text inline via `rules`; the CLI `--arch=FILE` reads a file.

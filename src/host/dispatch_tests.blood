@@ -66,6 +66,14 @@ test "main: target modes dispatch defs/callers/impact/test-gate/expand and edit 
     assert rc9 == 1u8 && out9.contains("error='has-callers'")
     let (rc10, out10) = mt_capture_target(idx, ["--replace-symbol-body=orphan"], "")
     assert rc10 == 1u8 && out10.contains("error='missing-payload'")
+
+    let chain: Index = build([SourceFile { path: "c.blood", text: "pub fn leaf() -> u64 { 1u64 }\npub fn helper() -> u64 { leaf() }\ntest \"via helper\" { helper() }\n" }])
+    let (rc11, out11) = mt_capture_target(chain, ["--test-gate=leaf", "--all-reaching"], "")
+    assert rc11 == 4u8 && out11.contains("hops='2'") && out11.contains("path='via helper -&gt; helper -&gt; leaf'")
+    let (rc12, out12) = mt_capture_target(chain, ["--test-gate=leaf"], "")
+    assert rc12 == 0u8 && !out12.contains("hops=")
+    let (rc13, out13) = mt_capture_target(chain, ["--test-gate=leaf", "--all-reaching", "--json"], "")
+    assert rc13 == 4u8 && out13.contains("\"hops\":2,\"path\":\"via helper -> helper -> leaf\"")
 }
 
 test "main: edit apply writes through MemFs and ambiguous targets are refused" {

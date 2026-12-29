@@ -81,9 +81,13 @@ files and pure/boundary tests separated:
   package manifests, and the split files.
 - `--affected=src/host/main.blood` → `defs='6' tests='2'`; the split host companion files
   `src/host/cli.blood` and `src/host/dispatch.blood` report `tests='8'` and `tests='7'`
-  respectively, confirming CLI-layer tests. `--test-gate=parse_opts` exits `4` (4 tests).
-  Sibling-test attribution now resolves the split MCP modules: `--test-gate=mcp_tool_map`
-  reports 6 tests, `mcp_arg_str` 3, and `handle_request` 7.
+  respectively, confirming CLI-layer tests. `--test-gate=parse_opts` exits `4` (4 tests);
+  with `--all-reaching` it expands to 8 tests and annotates the 4 extra rows with their
+  shortest witness paths, e.g. the cache test row carries
+  `hops='2' path='... -> run_cli_with_cache -> parse_opts'`, and the dispatch tests show
+  `... -> mt_capture_modes -> parse_opts`. Local-plan tests (sibling/direct) stay
+  unannotated. Sibling-test attribution also resolves the split MCP modules:
+  `--test-gate=mcp_tool_map` reports 6 tests, `mcp_arg_str` 3, and `handle_request` 7.
 - `--quality-panel --json` → **343 risky rows** (before split: 344); signals: `many_callers` 152
   (before 153), `high_complexity` 200, `high_fan_out` 69, `long_body` 68, `untested` 0,
   `dead_candidate` 0. Untested did not regress.

@@ -213,7 +213,7 @@ generated-from-`@derive` marks.
 | Default ranked map | PageRank + deterministic XML/JSON | done |
 | `--defs`, `--callers`, `--callees`, `--impact`, `--expand`, `--grep`, `--dead-code` | same, Blood-aware kinds (fields, variants, traits, impls, tests) | done |
 | `--for`, `--exemplar`, `--pack-task`, `--recall` | lexical + PPR; exemplar = nearest callee/type; pack-task = quota-governed map + bodies + tests; recall over index/docs | done (pack-task v2, recall lexical) |
-| `--test-gate`, `--affected` | Blood-aligned 1-hop/sibling planner (`--all-reaching`), `*_tests.blood` naming | done (heuristic graph approximation) |
+| `--test-gate`, `--affected` | Blood-aligned 1-hop/sibling planner (`--all-reaching`) with shortest witness paths for extra tests, `*_tests.blood` naming | done (heuristic graph approximation) |
 | `--uses` (read/write/import) | call sites + whole-word textual mentions; typed uses from K2 | call/textual done; typed uses future |
 | `--quality-panel`, `--hotspots`, `--clones`, `--lint`, `--metrics` | approximate complexity, signals, Tarjan cycles, token-skeleton clones | quality-panel/hotspots/metrics/clones done; `--lint` not a bleedwire verb |
 | `--quality-delta`, `--edit-check`, `--replace-symbol-body` | deterministic snapshots, span edits validated by exact parser, strong edit checks/safety | done (syntax validation only; no post-apply compiler check) |

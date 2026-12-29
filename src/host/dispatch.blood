@@ -244,8 +244,20 @@ priv fn run_nav_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8
 
 priv fn run_check_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "test-gate" {
-        let tests: Vec<u64> = blood_test_plan(idx, targets, o.all_reaching)
-        let out: str = if o.json { render_tests_json(idx, o.query, tests) } else { render_tests(idx, o.query, tests.clone(), true) }
+        let tests: Vec<u64> = Vec.new()
+        let paths: Vec<TestPath> = Vec.new()
+        if o.all_reaching {
+            let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
+            tests = all_tests
+            paths = all_paths
+        } else {
+            tests = blood_test_plan(idx, targets, false)
+        }
+        let out: str = if o.json {
+            render_tests_json_with_paths(idx, o.query, tests.clone(), paths)
+        } else {
+            render_tests_with_paths(idx, o.query, tests.clone(), true, paths)
+        }
         let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
         return Option<u8>.Some(emit_out(out, o, base))
     }
