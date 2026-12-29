@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure query trace answer and deterministic token estimate helper.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 12. from-trace
+
+priv struct QTraceFrame {
+    path: str,
+    line: u64,
+}
+
+priv struct QTraceRow {
+    resolved: bool,
+    def_id: u64,
+    raw_path: str,
+    raw_line: u64,
+}
+
+priv fn q_parse_uint_at(s: str, start: u64) -> (u64, u64) {
+    let v: u64 = 0u64
+    let i: u64 = start
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { break }
+        let d: u64 = (b - '0').to_u64()
+        if v < 1000000000000u64 { v = v * 10u64 + d }
+        i += 1u64
+    }
+    (v, i)
+}
+
+priv fn q_parse_trace_frames(trace: str) -> Vec<QTraceFrame> {
+    let frames: Vec<QTraceFrame> = Vec.new()
+    let lines: Vec<str> = trace.split("\n")
+    for li in 0..lines.len() {
+        let line: str = lines[li].clone()
+        let i: u64 = 0u64
+        while i + 6u64 <= line.len() {
+            if q_sub_eq(line, i, ".blood") {
+                let mut_back: u64 = i
+                while mut_back > 0u64 && q_trace_path_byte(line.byte(mut_back - 1u64)) {
+                    mut_back -= 1u64
+                }
+                let path_end: u64 = i + 6u64
+                let path: str = line[mut_back..path_end].clone()
+                let mut_ln: u64 = 1u64
+                let mut_k: u64 = path_end
+                if mut_k < line.len() && line.byte(mut_k) == ':' {
+                    let (num, after) = q_parse_uint_at(line, mut_k + 1u64)
+                    if after > mut_k + 1u64 {
+                        mut_ln = num
+                        mut_k = after
+                    }
+                } else if mut_k < line.len() && line.byte(mut_k) == '(' {
+                    let (num, after) = q_parse_uint_at(line, mut_k + 1u64)
+                    if after > mut_k + 1u64 {
+                        mut_ln = num
+                        mut_k = after
+                    }
+                }
+                frames.push(QTraceFrame { path, line: mut_ln })
+                i = if mut_k > i { mut_k } else { i + 6u64 }
+                continue
+            }
+            i += 1u64
+        }
+    }
+    frames
+}
+
+/// Compare `a[as..as+n]` with `b[bs..bs+n]`.
+priv fn q_slice_eq(a: str, as_: u64, b: str, bs: u64, n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if a.byte(as_ + i) != b.byte(bs + i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn q_paths_compatible(a: str, b: str) -> bool {
+    let as_: u64 = q_rel_start(a)
+    let bs: u64 = q_rel_start(b)
+    let alen: u64 = a.len() - as_
+    let blen: u64 = b.len() - bs
+    if alen == blen { return q_slice_eq(a, as_, b, bs, alen) }
+    if alen > blen && blen > 0u64 {
+        let off: u64 = alen - blen
+        if a.byte(as_ + off - 1u64) == '/' && q_slice_eq(a, as_ + off, b, bs, blen) {
+            return true
+        }
+    }
+    if blen > alen && alen > 0u64 {
+        let off: u64 = blen - alen
+        if b.byte(bs + off - 1u64) == '/' && q_slice_eq(b, bs + off, a, as_, alen) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn q_match_file_path(idx: Index, trace_path: str) -> Option<str> {
+    let mut_best: Option<str> = Option<str>.None
+    let mut_best_len: u64 = 0u64
+    for f in idx.files {
+        if q_paths_compatible(f.path, trace_path) {
+            let flen: u64 = f.path.len() - q_rel_start(f.path)
+            if mut_best.is_none() || flen > mut_best_len {
+                mut_best = Option<str>.Some(f.path.clone())
+                mut_best_len = flen
+            }
+        }
+    }
+    mut_best
+}
+
+priv fn q_trace_rows(idx: Index, trace: str) -> Vec<QTraceRow> {
+    let frames: Vec<QTraceFrame> = q_parse_trace_frames(trace)
+    let rows: Vec<QTraceRow> = Vec.new()
+    let mut_prev: Option<u64> = Option<u64>.None
+    for fr in frames {
+        let fp: Option<str> = q_match_file_path(idx, fr.path.clone())
+        let mut_resolved: bool = false
+        let mut_id: u64 = u64.MAX
+        match fp {
+            Option.Some(p) => {
+                let found: Option<u64> = def_at(idx, p, fr.line)
+                match found {
+                    Option.Some(id) => {
+                        if mut_prev is Option.Some(pid) {
+                            if pid == id {
+                                continue
+                            }
+                        }
+                        mut_resolved = true
+                        mut_id = id
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        if mut_resolved {
+            mut_prev = Option.Some(mut_id)
+        } else {
+            mut_prev = Option<u64>.None
+        }
+        rows.push(QTraceRow {
+            resolved: mut_resolved,
+            def_id: mut_id,
+            raw_path: fr.path.clone(),
+            raw_line: fr.line,
+        })
+    }
+    rows
+}
+
+/// Stack-trace frames mapped to definitions in input order, as XML.
+pub fn from_trace_xml(idx: Index, trace: str) -> str {
+    let rows: Vec<QTraceRow> = q_trace_rows(idx, trace)
+    let mut_resolved: u64 = 0u64
+    for r in rows { if r.resolved { mut_resolved += 1u64 } }
+    let found_attr: str = if mut_resolved > 0u64 { "1" } else { "0" }
+    let out: str = ""
+    out.push("<from-trace frames='${rows.len()}' resolved='${mut_resolved}' found='${found_attr}' counts_floor='1'>\n")
+    for r in rows {
+        if r.resolved {
+            let d: Def = idx.defs[r.def_id]
+            out.push("<frame t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}' line='${d.line}' callers='${idx.in_adj[r.def_id].len()}' resolved='1' raw='${xml_escape(r.raw_path)}:${r.raw_line}'/>\n")
+        } else {
+            out.push("<frame t='' n='' p='${xml_escape(r.raw_path)}' line='${r.raw_line}' callers='0' resolved='0' raw='${xml_escape(r.raw_path)}:${r.raw_line}'/>\n")
+        }
+    }
+    out.push("</from-trace>\n")
+    out
+}
+
+/// Stack-trace frames mapped to definitions in input order, as JSON.
+pub fn from_trace_json(idx: Index, trace: str) -> str {
+    let rows: Vec<QTraceRow> = q_trace_rows(idx, trace)
+    let mut_resolved: u64 = 0u64
+    for r in rows { if r.resolved { mut_resolved += 1u64 } }
+    let found_attr: str = if mut_resolved > 0u64 { "1" } else { "0" }
+    let out: str = "{\"frames\":${rows.len()},\"resolved\":${mut_resolved},\"found\":${found_attr},\"counts_floor\":1,\"rows\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: QTraceRow = rows[i]
+        if r.resolved {
+            let d: Def = idx.defs[r.def_id]
+            out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"callers\":${idx.in_adj[r.def_id].len()},\"resolved\":1,\"raw\":${json_escape(r.raw_path)},")
+        } else {
+            out.push("{\"t\":\"\",\"n\":\"\",\"p\":${json_escape(r.raw_path)},\"line\":${r.raw_line},\"callers\":0,\"resolved\":0,\"raw\":${json_escape(r.raw_path)},")
+        }
+        out.push("\"raw_line\":${r.raw_line}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 13. estimate_tokens
+
+/// Approximate token count for a string: `bytes * 10 / 23` (about 2.3 bytes per token),
+/// rounded down. Documented and deterministic; used for pack-task headers.
+pub fn estimate_tokens(s: str) -> u64 {
+    (s.len() * 10u64) / 23u64
+}

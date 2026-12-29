@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host mode dispatch tests for `dispatch.blood` (map/target/history/edit modes).
+namespace bleedwire
+
+test "main: map, report, neighbor, and pack modes capture expected output and exit codes" {
+    let idx: Index = mt_index()
+    let (rc0, out0) = mt_capture_modes(idx, ["--top-k=2"])
+    assert rc0 == 0u8 && out0.contains("schema='bleedwire.map/v1'")
+    let (rc1, out1) = mt_capture_modes(idx, ["--for=caller target", "--json"])
+    assert rc1 == 0u8 && out1.contains("\"task\":\"caller target\"")
+    let (rc2, out2) = mt_capture_modes(idx, ["--grep=target"])
+    assert rc2 == 0u8 && out2.contains("<grep pattern='target'")
+    let (rc3, out3) = mt_capture_modes(idx, ["--dead-code"])
+    assert rc3 == 0u8 && out3.contains("<dead ")
+    let (rc4, out4) = mt_capture_modes(idx, ["--outline"])
+    assert rc4 == 0u8 && out4.contains("<outline ")
+    let (rc5, out5) = mt_capture_modes(idx, ["--tree", "--json"])
+    assert rc5 == 0u8 && out5.contains("\"dirs\":")
+    let (rc6, out6) = mt_capture_modes(idx, ["--metrics"])
+    assert rc6 == 0u8 && out6.contains("<metrics ")
+    let (rc7, out7) = mt_capture_modes(idx, ["--quality-panel"])
+    assert rc7 == 0u8 && out7.contains("<quality-panel ")
+    let (rc8, out8) = mt_capture_modes(idx, ["--path=caller->target"])
+    assert rc8 == 0u8 && out8.contains("found='1'")
+    let (rc9, out9) = mt_capture_modes(idx, ["--path=target->caller"])
+    assert rc9 == 1u8 && out9.contains("found='0'")
+    let (rc10, out10) = mt_capture_modes(idx, ["--connect=caller,target"])
+    assert rc10 == 0u8 && out10.contains("reason='ok'")
+    let (rc11, out11) = mt_capture_modes(idx, ["--around=target"])
+    assert rc11 == 0u8 && out11.contains("<around of='target'")
+    let (rc12, out12) = mt_capture_modes(idx, ["--uses=target"])
+    assert rc12 == 0u8 && out12.contains("<uses of='target'")
+    let (rc13, out13) = mt_capture_modes(idx, ["--exemplar=caller target", "--top-k=2"])
+    assert rc13 == 0u8 && out13.contains("<exemplar ")
+    let (rc14, out14) = mt_capture_modes(idx, ["--pack-task=caller target", "--max-bytes=900"])
+    assert rc14 == 0u8 && out14.contains("<pack-task ")
+    let (rc15, out15) = mt_capture_modes(idx, ["--affected=a.blood"])
+    assert rc15 == 0u8 && out15.contains("<affected path='a.blood'")
+    let (rc16, out16) = mt_capture_modes(idx, ["--from-trace=a.blood:4"])
+    assert rc16 == 0u8 && out16.contains("<from-trace ")
+}
+
+test "main: target modes dispatch defs/callers/impact/test-gate/expand and edit planning" {
+    let idx: Index = mt_index()
+    let (rc0, out0) = mt_capture_target(idx, ["--defs=target"], "")
+    assert rc0 == 0u8 && out0.contains("<defs name='target'")
+    let (rc1, out1) = mt_capture_target(idx, ["--callers=target"], "")
+    assert rc1 == 0u8 && out1.contains("n='caller'")
+    let (rc2, out2) = mt_capture_target(idx, ["--callees=caller"], "")
+    assert rc2 == 0u8 && out2.contains("<callees of='caller'")
+    let (rc3, out3) = mt_capture_target(idx, ["--impact=target", "--json"], "")
+    assert rc3 == 0u8 && out3.contains("\"of\":\"target\"")
+    let (rc4, out4) = mt_capture_target(idx, ["--test-gate=target", "--json"], "")
+    assert rc4 == 4u8 && out4.contains("\"tests\"")
+    let (rc5, out5) = mt_capture_target(idx, ["--expand=target"], "")
+    assert rc5 == 0u8 && out5.contains("pub fn target")
+    let (rc6, out6) = mt_capture_target(idx, ["--edit-check=target"], "")
+    assert rc6 == 0u8 && out6.contains("<edit-check of='target'")
+    let (rc7, out7) = mt_capture_target(idx, ["--nope=none"], "")
+    assert rc7 == 1u8 && out7.contains("no definition matches")
+    let payload: str = "pub fn orphan() -> u64 {\n    7u64\n}\n"
+    let (rc8, out8) = mt_capture_target(idx, ["--replace-symbol-body=orphan", "--edit-payload=-"], payload)
+    assert rc8 == 0u8 && out8.contains("<edit path='a.blood'") && out8.contains("7u64")
+    let (rc9, out9) = mt_capture_target(idx, ["--safe-delete=target"], "")
+    assert rc9 == 1u8 && out9.contains("error='has-callers'")
+    let (rc10, out10) = mt_capture_target(idx, ["--replace-symbol-body=orphan"], "")
+    assert rc10 == 1u8 && out10.contains("error='missing-payload'")
+}
+
+test "main: edit apply writes through MemFs and ambiguous targets are refused" {
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("new_text=")
+        let written: str = std.sys.Fs.read_text("a.blood") ?? ""
+        assert written.contains("pub fn orphan() -> u64 { 9u64 }")
+    }
+    let dup_a: str = "pub fn same() -> u64 { 1u64 }\n"
+    let dup_b: str = "pub fn same() -> u64 { 2u64 }\n"
+    let dup_idx: Index = build([SourceFile { path: "x.blood", text: dup_a }, SourceFile { path: "y.blood", text: dup_b }])
+    let (rc, out) = mt_capture_target(dup_idx, ["--safe-delete=same"], "")
+    assert rc == 1u8 && out.contains("error='ambiguous-target'")
+}
+
+test "main: history snapshot/delta dispatch and git-unavailable handling" {
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let o: Opts = parse_opts(["--quality-snapshot=snap.json"])
+        let rc: u8 = run_history_modes(idx, o) ?? 99u8
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("<quality-snapshot path='snap.json'")
+        let snap: str = std.sys.Fs.read_text("snap.json") ?? ""
+        assert snap.contains("\"schema\":\"bleedwire.quality/v1\"")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let o: Opts = parse_opts(["--quality-delta=missing.json"])
+        let rc: u8 = run_history_modes(idx, o) ?? 99u8
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("error='bad-baseline'")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let o: Opts = parse_opts(["--hotspots=5"])
+        let rc: u8 = run_history_modes(idx, o) ?? 99u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc == 0u8 || (rc == 1u8 && (out.contains("<hotspots ") || out.contains("git-unavailable")))
+    }
+}
+

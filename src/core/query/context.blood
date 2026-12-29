@@ -1,0 +1,314 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure query context answers: around-target summary and symbol uses (XML/JSON).
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 5. around
+
+priv fn q_caller_pos(rows: Vec<CallerRow>) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.with_capacity<u64, u64>(rows.len())
+    for i in 0..rows.len() { m.insert(rows[i].def_id, i) }
+    m
+}
+
+priv fn q_caller_lines(rows: Vec<CallerRow>, pos: Map<u64, u64>, cid: u64) -> Vec<u64> {
+    if pos.lookup(cid) is Option.Some(ri) { return rows[ri].lines.clone() }
+    Vec.new<u64>()
+}
+
+/// Target summary with callers, callees, reaching tests and namespace-neighbor count, as XML.
+pub fn around_xml(idx: Index, name: str) -> str {
+    let ids: Vec<u64> = find_defs(idx, name)
+    if ids.len() == 0u64 {
+        return "<around of='${xml_escape(name)}' found='0' matches='0' counts_floor='1'/>\n"
+    }
+    let id: u64 = ids[0]
+    let d: Def = idx.defs[id]
+    let tgt: Vec<u64> = Vec.new()
+    tgt.push(id)
+    let rows: Vec<CallerRow> = caller_rows(idx, tgt)
+    let pos: Map<u64, u64> = q_caller_pos(rows)
+    let caller_ids: Vec<u64> = Vec.new()
+    for r in rows { caller_ids.push(r.def_id) }
+    let ordered_callers: Vec<u64> = source_order(idx, caller_ids)
+    let callee_ids: Vec<u64> = Vec.new()
+    for c in idx.out_adj[id] {
+        if !q_contains_u64(callee_ids, c) { callee_ids.push(c) }
+    }
+    let ordered_callees: Vec<u64> = source_order(idx, callee_ids)
+    let tests: Vec<u64> = reaching_tests(idx, tgt)
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let mut_neighbors: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if i == id { continue }
+        if !is_printable_kind(idx.defs[i].kind) { continue }
+        if idx.defs[i].ns == d.ns { mut_neighbors += 1u64 }
+    }
+    let out: str = ""
+    out.push("<around of='${xml_escape(name)}' found='1' matches='${ids.len()}' counts_floor='1'>\n")
+    out.push("<target t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}' line='${d.line}' end_line='${d.end_line}' vis='${xml_escape(d.vis)}' sig='${xml_escape(d.sig)}' doc='${xml_escape(d.doc)}'/>\n")
+    out.push("<callers count='${ordered_callers.len()}'>\n")
+    for cid in ordered_callers {
+        let cd: Def = idx.defs[cid]
+        let mut_sites: Vec<u64> = q_caller_lines(rows, pos, cid)
+        out.push("<s t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}' sites_at='${join_lines(mut_sites)}'/>\n")
+    }
+    out.push("</callers>\n")
+    out.push("<callees count='${ordered_callees.len()}'>\n")
+    for cid in ordered_callees {
+        let cd: Def = idx.defs[cid]
+        out.push("<s t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}'/>\n")
+    }
+    out.push("</callees>\n")
+    out.push("<tests count='${ordered_tests.len()}'>\n")
+    for tid in ordered_tests {
+        let td: Def = idx.defs[tid]
+        out.push("<s t='test' n='${xml_escape(td.name)}' p='${xml_escape(td.path)}:${td.line}'/>\n")
+    }
+    out.push("</tests>\n")
+    out.push("<neighbors count='${mut_neighbors}' scope='namespace'/>\n")
+    out.push("</around>\n")
+    out
+}
+
+/// Target summary with callers, callees, reaching tests and namespace-neighbor count, as JSON.
+pub fn around_json(idx: Index, name: str) -> str {
+    let ids: Vec<u64> = find_defs(idx, name)
+    if ids.len() == 0u64 {
+        return "{\"of\":${json_escape(name)},\"found\":0,\"matches\":0,\"counts_floor\":1}\n"
+    }
+    let id: u64 = ids[0]
+    let d: Def = idx.defs[id]
+    let tgt: Vec<u64> = Vec.new()
+    tgt.push(id)
+    let rows: Vec<CallerRow> = caller_rows(idx, tgt)
+    let pos: Map<u64, u64> = q_caller_pos(rows)
+    let caller_ids: Vec<u64> = Vec.new()
+    for r in rows { caller_ids.push(r.def_id) }
+    let ordered_callers: Vec<u64> = source_order(idx, caller_ids)
+    let callee_ids: Vec<u64> = Vec.new()
+    for c in idx.out_adj[id] {
+        if !q_contains_u64(callee_ids, c) { callee_ids.push(c) }
+    }
+    let ordered_callees: Vec<u64> = source_order(idx, callee_ids)
+    let tests: Vec<u64> = reaching_tests(idx, tgt)
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let mut_neighbors: u64 = 0u64
+    for i in 0..idx.defs.len() {
+        if i == id { continue }
+        if !is_printable_kind(idx.defs[i].kind) { continue }
+        if idx.defs[i].ns == d.ns { mut_neighbors += 1u64 }
+    }
+    let out: str = "{\"of\":${json_escape(name)},\"found\":1,\"matches\":${ids.len()},\"counts_floor\":1,\"target\":{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"vis\":${json_escape(d.vis)},\"sig\":${json_escape(d.sig)},\"doc\":${json_escape(d.doc)}},\"callers\":["
+    for ci in 0..ordered_callers.len() {
+        if ci > 0u64 { out.push(",") }
+        let cid: u64 = ordered_callers[ci]
+        let cd: Def = idx.defs[cid]
+        let mut_sites: Vec<u64> = q_caller_lines(rows, pos, cid)
+        mut_sites.sort()
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":[")
+        for si in 0..mut_sites.len() {
+            if si > 0u64 { out.push(",") }
+            out.push("${mut_sites[si]}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"callees\":[")
+    for ci in 0..ordered_callees.len() {
+        if ci > 0u64 { out.push(",") }
+        let cd: Def = idx.defs[ordered_callees[ci]]
+        out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line}}")
+    }
+    out.push("],\"tests\":[")
+    for ti in 0..ordered_tests.len() {
+        if ti > 0u64 { out.push(",") }
+        let td: Def = idx.defs[ordered_tests[ti]]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(td.name)},\"p\":${json_escape(td.path)},\"line\":${td.line}}")
+    }
+    out.push("],\"neighbors\":{\"count\":${mut_neighbors},\"scope\":\"namespace\"}}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. uses
+
+priv struct QUsesRow {
+    kind: str,
+    has_def: bool,
+    def_id: u64,
+    def_name: str,
+    path: str,
+    line: u64,
+    text: str,
+}
+
+impl std.Eq for QUsesRow {
+    @inline fn eq(a: Self, b: Self) -> bool {
+        a.path == b.path && a.line == b.line && a.kind == b.kind
+            && a.def_name == b.def_name && a.text == b.text
+    }
+}
+
+impl std.Ord for QUsesRow {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.path != b.path { return std.Ord.cmp(a.path, b.path) }
+        if a.line != b.line { return if a.line < b.line { Ordering.Less } else { Ordering.Greater } }
+        if a.kind != b.kind { return std.Ord.cmp(a.kind, b.kind) }
+        if a.def_name != b.def_name { return std.Ord.cmp(a.def_name, b.def_name) }
+        std.Ord.cmp(a.text, b.text)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn q_def_at_in(idx: Index, ids: Vec<u64>, line: u64) -> Option<u64> {
+    let best: Option<u64> = Option<u64>.None
+    let best_line: u64 = 0u64
+    for i in ids {
+        let d: Def = idx.defs[i]
+        if d.line <= line && line <= d.end_line && d.line >= best_line && d.kind != "field" && d.kind != "variant" {
+            best = Option<u64>.Some(i)
+            best_line = d.line
+        }
+    }
+    best
+}
+
+priv fn q_defs_by_path(idx: Index) -> Map<str, Vec<u64>> {
+    let m: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(idx.files.len())
+    for i in 0..idx.defs.len() {
+        q_map_add_id(mut m, idx.defs[i].path, i)
+    }
+    m
+}
+
+priv fn q_uses_rows(idx: Index, target: u64) -> (Vec<QUsesRow>, Map<str, u64>) {
+    let d: Def = idx.defs[target]
+    let final: str = d.final_name.clone()
+    let rows: Vec<QUsesRow> = Vec.new()
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    let file_idx: Map<str, u64> = q_file_index(idx)
+    let def_groups: Map<str, Vec<u64>> = q_defs_by_path(idx)
+    let call_lines: Map<u64, u64> = Map.new<u64, u64>()
+    // Call sites from the resolved index.
+    for s in idx.sites {
+        if s.to != target { continue }
+        if call_lines.lookup(s.line) is Option.None { call_lines.insert(s.line, 1u64) }
+        let fd: Def = idx.defs[s.from]
+        let key: str = "${s.from}|${s.line}|call"
+        let exists: Option<u64> = seen.lookup_str(key)
+        match exists {
+            Option.Some(_) => {}
+            Option.None => {
+                seen.insert_str_view(key, 1u64)
+                rows.push(QUsesRow {
+                    kind: "call".clone(),
+                    has_def: true,
+                    def_id: s.from,
+                    def_name: fd.name.clone(),
+                    path: fd.path.clone(),
+                    line: s.line,
+                    text: q_line_text(idx, fd.path, s.line, file_idx),
+                })
+            }
+        }
+    }
+    // Textual whole-word mentions of the final name.
+    for f in idx.files {
+        let bs: [u8] = f.text
+        let text: str = f.text
+        let len: u64 = text.len()
+        let group: Vec<u64> = def_groups.lookup_str(f.path) ?? Vec.new<u64>()
+        let mut_start: u64 = 0u64
+        let mut_line: u64 = 1u64
+        loop {
+            let mut_i: u64 = mut_start
+            while mut_i < len && bs[mut_i] != 10u8 { mut_i += 1u64 }
+            let line: str = text[mut_start..mut_i]
+            let line_no: u64 = mut_line
+            mut_line += 1u64
+            mut_start = mut_i + 1u64
+            let done: bool = mut_i >= len
+            if f.path == d.path && line_no >= d.line && line_no <= d.end_line { if done { break }; continue }
+            if q_is_comment_line(line) || !q_line_has_word(line, final) { if done { break }; continue }
+            let enc: Option<u64> = q_def_at_in(idx, group, line_no)
+            let mut_has: bool = false
+            let mut_did: u64 = u64.MAX
+            let mut_dname: str = "".clone()
+            match enc {
+                Option.Some(x) => {
+                    mut_has = true
+                    mut_did = x
+                    mut_dname = idx.defs[x].name.clone()
+                }
+                Option.None => {}
+            }
+            let is_call: bool = match enc {
+                Option.Some(fid) => seen.contains_str("${fid}|${line_no}|call"),
+                Option.None => call_lines.lookup(line_no) is Option.Some(_)
+            }
+            let kind: str = if is_call { "call".clone() } else { "text".clone() }
+            let def_key: str = if mut_has { "${mut_did}" } else { "x:${f.path}" }
+            let key: str = "${def_key}|${line_no}|${kind}"
+            let exists: Option<u64> = seen.lookup_str(key)
+            match exists {
+                Option.Some(_) => {}
+                Option.None => {
+                    seen.insert_str_view(key, 1u64)
+                    rows.push(QUsesRow {
+                        kind,
+                        has_def: mut_has,
+                        def_id: mut_did,
+                        def_name: mut_dname,
+                        path: f.path.clone(),
+                        line: line_no,
+                        text: line.trim().clone(),
+                    })
+                }
+            }
+            if done { break }
+        }
+    }
+    rows.sort()
+    (rows, seen)
+}
+
+/// Call sites plus whole-word textual mentions of a symbol, as XML.
+pub fn uses_xml(idx: Index, name: str) -> str {
+    let ids: Vec<u64> = find_defs(idx, name)
+    if ids.len() == 0u64 {
+        return "<uses of='${xml_escape(name)}' found='0' matches='0' count='0' counts_floor='1'/>\n"
+    }
+    let target: u64 = ids[0]
+    let d: Def = idx.defs[target]
+    let (rows, _seen) = q_uses_rows(idx, target)
+    let out: str = ""
+    out.push("<uses of='${xml_escape(name)}' final='${xml_escape(d.final_name)}' found='1' matches='${ids.len()}' count='${rows.len()}' counts_floor='1'>\n")
+    for r in rows {
+        let t_attr: str = if r.has_def { xml_escape(idx.defs[r.def_id].kind) } else { "".clone() }
+        out.push("<u kind='${xml_escape(r.kind)}' in='${xml_escape(r.def_name)}' in_t='${t_attr}' p='${xml_escape(r.path)}:${r.line}' line='${r.line}' text='${xml_escape(r.text)}'/>\n")
+    }
+    out.push("</uses>\n")
+    out
+}
+
+/// Call sites plus whole-word textual mentions of a symbol, as JSON.
+pub fn uses_json(idx: Index, name: str) -> str {
+    let ids: Vec<u64> = find_defs(idx, name)
+    if ids.len() == 0u64 {
+        return "{\"of\":${json_escape(name)},\"found\":0,\"matches\":0,\"count\":0,\"counts_floor\":1,\"rows\":[]}\n"
+    }
+    let target: u64 = ids[0]
+    let d: Def = idx.defs[target]
+    let (rows, _seen) = q_uses_rows(idx, target)
+    let out: str = "{\"of\":${json_escape(name)},\"final\":${json_escape(d.final_name)},\"found\":1,\"matches\":${ids.len()},\"count\":${rows.len()},\"counts_floor\":1,\"rows\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r: QUsesRow = rows[i]
+        let t_attr: str = if r.has_def { idx.defs[r.def_id].kind.clone() } else { "".clone() }
+        out.push("{\"kind\":${json_escape(r.kind)},\"in\":${json_escape(r.def_name)},\"in_t\":${json_escape(t_attr)},\"path\":${json_escape(r.path)},\"line\":${r.line},\"text\":${json_escape(r.text)}}")
+    }
+    out.push("]}\n")
+    out
+}
+

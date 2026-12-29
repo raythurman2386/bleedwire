@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Exact parser text, span, doc, attribute, and surface helpers.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Line / span / string helpers
+
+priv fn ex_line_starts(src: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src.byte(i) == '\n' { starts.push(i + 1u64) }
+        i += 1u64
+    }
+    starts
+}
+
+priv fn ex_line_of(starts: [u64], off: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if starts[mid] <= off { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { 1u64 } else { lo }
+}
+
+priv fn ex_line_at(starts: [u64], off: u32) -> u64 {
+    ex_line_of(starts, off.to_u64())
+}
+
+priv fn ex_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ex_skip_ws(src: str, i: u64, hi: u64) -> u64 {
+    let k: u64 = i
+    while k < hi {
+        let b: u8 = src.byte(k)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { k += 1u64 } else { break }
+    }
+    k
+}
+
+/// Start of the declaration keyword (skips `pub`/`priv`/`linear` before it, matching M0 sigs).
+priv fn ex_keyword_start(src: str, at: u64, hi: u64) -> u64 {
+    let i: u64 = ex_skip_ws(src, at, hi)
+    let mut_k: u64 = i
+    while mut_k < hi {
+        let w: str = ex_word_at(src, mut_k, hi)
+        if w == "pub" || w == "priv" || w == "linear" {
+            let nxt: u64 = ex_skip_ws(src, mut_k + w.len(), hi)
+            if nxt >= hi { break }
+            mut_k = nxt
+            i = nxt
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn ex_word_at(src: str, at: u64, hi: u64) -> str {
+    if at >= hi { return "" }
+    let b: u8 = src.byte(at)
+    if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return "" }
+    let end: u64 = at + 1u64
+    while end < hi && ex_is_word_byte(src.byte(end)) { end += 1u64 }
+    src[at..end].clone()
+}
+
+
+/// First body `{` of an item, skipping clause braces after needs/fails/ensures/from and string
+/// literals / comments. Returns `hi` when the item is bodyless.
+priv fn ex_body_brace(src: str, start: u64, hi: u64) -> u64 {
+    let i: u64 = start
+    let paren: u64 = 0u64
+    let bracket: u64 = 0u64
+    let clause: bool = false
+    while i < hi {
+        let b: u8 = src.byte(i)
+        if b == '/' && i + 1u64 < hi && src.byte(i + 1u64) == '/' {
+            while i < hi && src.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '"' {
+            i += 1u64
+            while i < hi {
+                if src.byte(i) == '\\' && i + 1u64 < hi { i += 2u64; continue }
+                if src.byte(i) == '"' { i += 1u64; break }
+                i += 1u64
+            }
+            clause = false
+            continue
+        }
+        if b == '\'' {
+            // char literal: 'x', '\n', or a lifetime-like tick; skip a short literal safely
+            if i + 2u64 < hi && src.byte(i + 2u64) == '\'' { i += 3u64; clause = false; continue }
+            if i + 3u64 < hi && src.byte(i + 1u64) == '\\' && src.byte(i + 3u64) == '\'' { i += 4u64; clause = false; continue }
+            i += 1u64
+            continue
+        }
+        if b == '(' { paren += 1u64; i += 1u64; clause = false; continue }
+        if b == ')' { if paren > 0u64 { paren -= 1u64 }; i += 1u64; clause = false; continue }
+        if b == '[' { bracket += 1u64; i += 1u64; continue }
+        if b == ']' { if bracket > 0u64 { bracket -= 1u64 }; i += 1u64; clause = false; continue }
+        if b == '{' {
+            if paren > 0u64 || bracket > 0u64 || clause {
+                // skip balanced group
+                let mut_depth: u64 = 1u64
+                i += 1u64
+                while i < hi && mut_depth > 0u64 {
+                    let c: u8 = src.byte(i)
+                    if c == '{' { mut_depth += 1u64 }
+                    else if c == '}' { mut_depth -= 1u64 }
+                    else if c == '"' {
+                        i += 1u64
+                        while i < hi {
+                            if src.byte(i) == '\\' && i + 1u64 < hi { i += 2u64; continue }
+                            if src.byte(i) == '"' { break }
+                            i += 1u64
+                        }
+                    }
+                    i += 1u64
+                }
+                clause = false
+                continue
+            }
+            return i
+        }
+        if b == '}' { return hi }
+        if ex_is_word_byte(b) && !(b >= '0' && b <= '9') {
+            let w: str = ex_word_at(src, i, hi)
+            if w.len() > 0u64 {
+                if w == "needs" || w == "fails" || w == "ensures" || w == "from" { clause = true }
+                else { clause = false }
+                i += w.len()
+                continue
+            }
+        }
+        clause = false
+        i += 1u64
+    }
+    hi
+}
+
+priv fn ex_slice_trim(src: str, lo: u64, hi: u64) -> str {
+    let a: u64 = lo
+    let b: u64 = hi
+    if a > src.len { return "" }
+    let b2: u64 = if b > src.len { src.len } else { b }
+    let mut_a: u64 = a
+    let mut_b: u64 = b2
+    while mut_a < mut_b && (src.byte(mut_a) == ' ' || src.byte(mut_a) == '\t' || src.byte(mut_a) == '\r' || src.byte(mut_a) == '\n') { mut_a += 1u64 }
+    while mut_b > mut_a && (src.byte(mut_b - 1u64) == ' ' || src.byte(mut_b - 1u64) == '\t' || src.byte(mut_b - 1u64) == '\r' || src.byte(mut_b - 1u64) == '\n') { mut_b -= 1u64 }
+    src[mut_a..mut_b].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Docs / visibility / attrs
+
+priv fn ex_vis(v: blood.Vis) -> str {
+    match v {
+        .Public => "pub".clone(),
+        .Private => "priv".clone(),
+        .Bare => "".clone(),
+    }
+}
+
+priv fn ex_clean_doc_line(raw: str) -> str {
+    let i: u64 = 0u64
+    while i < raw.len() && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\r') { i += 1u64 }
+    if i + 3u64 <= raw.len() && raw.byte(i) == '/' && raw.byte(i + 1u64) == '/' && raw.byte(i + 2u64) == '/' {
+        return ex_slice_trim(raw, i + 3u64, raw.len())
+    }
+    ex_slice_trim(raw, i, raw.len())
+}
+
+priv fn ex_target_matches(target: u32, span_lo: u32, head: u32, attrs: Vec<blood.SurfaceAttr>) -> bool {
+    if target == span_lo || target == head { return true }
+    for a in attrs {
+        if a.span.lo == target { return true }
+    }
+    false
+}
+
+priv fn ex_item_doc(tree: blood.Surface, item: blood.SurfaceItem) -> str {
+    if tree.docs.len() == 0u64 { return "" }
+    let out: str = ""
+    let mut_seen: bool = false
+    for d in tree.docs {
+        if ex_target_matches(d.target, item.span.lo, item.head, item.attrs) {
+            let line: str = ex_clean_doc_line(d.text.clone())
+            if mut_seen { out.push("\n") }
+            out.push(line)
+            mut_seen = true
+        }
+    }
+    out
+}
+
+priv fn ex_attrs_paths(item: blood.SurfaceItem) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for a in item.attrs { out.push(a.path.clone()) }
+    out
+}
+

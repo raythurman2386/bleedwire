@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// MCP schema and argument-validation tests (`schema.blood`).
+namespace bleedwire
+
+test "mcp tools/list advertises the bleedwire tool surface" {
+    let idx: Index = mcp_test_index()
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    let resp: str = handle_request(idx, req) ?? ""
+    let v: std.json.Value = std.json.decode<std.json.Value>(resp)?
+    let tools: std.json.Value = v.get("result")?.get("tools")?
+    let names: Vec<str> = Vec.new()
+    let len: u64 = tools.len()
+    assert len == 38u64
+    for i in 0..len {
+        let tool: std.json.Value = tools.at(i)?
+        let name_val: std.json.Value = tool.get("name")?
+        let name: str = match name_val {
+            std.json.Value.Str { value } => value.clone(),
+            _ => "",
+        }
+        names.push(name)
+        assert tool.get("description")? is std.json.Value.Str { .. }
+        let schema: std.json.Value = tool.get("inputSchema")?
+        assert schema.get("type")? == std.json.Value.Str { value: "object" }
+        assert schema.get("properties")? is std.json.Value.Object { .. }
+        assert schema.get("required")? is std.json.Value.List { .. }
+    }
+    for expected in ["bleedwire_map", "bleedwire_defs", "bleedwire_callers", "bleedwire_callees", "bleedwire_impact", "bleedwire_for", "bleedwire_grep", "bleedwire_dead_code", "bleedwire_test_gate", "bleedwire_expand", "bleedwire_outline", "bleedwire_tree", "bleedwire_path", "bleedwire_connect", "bleedwire_around", "bleedwire_uses", "bleedwire_exemplar", "bleedwire_pack_task", "bleedwire_metrics", "bleedwire_quality_panel", "bleedwire_affected", "bleedwire_from_trace", "bleedwire_deps", "bleedwire_external_surface", "bleedwire_graph_query", "bleedwire_clones", "bleedwire_pack_signatures", "bleedwire_skeleton", "bleedwire_slice", "bleedwire_arch", "bleedwire_pack_task_budget", "bleedwire_recall", "bleedwire_lego", "bleedwire_doc_drift", "bleedwire_detail", "bleedwire_explain_rank", "bleedwire_edit_check_strong", "bleedwire_edit_safety"] {
+        assert names.contains(expected)
+    }
+}
+
+test "mcp tools/call validates arguments for pure query verbs" {
+    let idx: Index = mcp_test_index()
+
+    let path_no_dst: str = mcp_test_call(idx, "bleedwire_path", "{\"src\":\"caller\"}")
+    assert mcp_test_is_error(path_no_dst)?
+    assert mcp_test_content_text(path_no_dst)?.contains("dst")
+    let path_bad_src: str = mcp_test_call(idx, "bleedwire_path", "{\"src\":5,\"dst\":\"target\"}")
+    assert mcp_test_is_error(path_bad_src)?
+    let path_empty: str = mcp_test_call(idx, "bleedwire_path", "{\"src\":\"\",\"dst\":\"target\"}")
+    assert mcp_test_is_error(path_empty)?
+
+    let conn_missing: str = mcp_test_call(idx, "bleedwire_connect", "{}")
+    assert mcp_test_is_error(conn_missing)?
+    let conn_bad: str = mcp_test_call(idx, "bleedwire_connect", "{\"names\":[\"a\",5]}")
+    assert mcp_test_is_error(conn_bad)?
+    let conn_empty: str = mcp_test_call(idx, "bleedwire_connect", "{\"names\":[]}")
+    assert mcp_test_is_error(conn_empty)?
+
+    let around_missing: str = mcp_test_call(idx, "bleedwire_around", "{}")
+    assert mcp_test_is_error(around_missing)?
+    let uses_bad: str = mcp_test_call(idx, "bleedwire_uses", "{\"name\":7}")
+    assert mcp_test_is_error(uses_bad)?
+
+    let ex_missing: str = mcp_test_call(idx, "bleedwire_exemplar", "{}")
+    assert mcp_test_is_error(ex_missing)?
+    let ex_bad_k: str = mcp_test_call(idx, "bleedwire_exemplar", "{\"task\":\"widget\",\"top_k\":-1}")
+    assert mcp_test_is_error(ex_bad_k)?
+
+    let pack_missing: str = mcp_test_call(idx, "bleedwire_pack_task", "{}")
+    assert mcp_test_is_error(pack_missing)?
+    let pack_bad_bytes: str = mcp_test_call(idx, "bleedwire_pack_task", "{\"task\":\"widget\",\"max_bytes\":\"big\"}")
+    assert mcp_test_is_error(pack_bad_bytes)?
+
+    let aff_missing: str = mcp_test_call(idx, "bleedwire_affected", "{}")
+    assert mcp_test_is_error(aff_missing)?
+    let trace_missing: str = mcp_test_call(idx, "bleedwire_from_trace", "{}")
+    assert mcp_test_is_error(trace_missing)?
+
+    let bad_json: str = mcp_test_call(idx, "bleedwire_outline", "{\"json\":\"yes\"}")
+    assert mcp_test_is_error(bad_json)?
+    let bad_json_tree: str = mcp_test_call(idx, "bleedwire_tree", "{\"json\":1}")
+    assert mcp_test_is_error(bad_json_tree)?
+    let bad_json_metrics: str = mcp_test_call(idx, "bleedwire_metrics", "{\"json\":null}")
+    assert mcp_test_is_error(bad_json_metrics)?
+    let bad_json_qp: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"json\":[]}")
+    assert mcp_test_is_error(bad_json_qp)?
+}
+
+test "mcp tools/call validates arguments for extended verbs" {
+    let idx: Index = mcp_test_rich_index()
+
+    let deps_bad: str = mcp_test_call(idx, "bleedwire_deps", "{\"json\":\"yes\"}")
+    assert mcp_test_is_error(deps_bad)?
+    let ext_bad: str = mcp_test_call(idx, "bleedwire_external_surface", "{\"json\":1}")
+    assert mcp_test_is_error(ext_bad)?
+    let sk_bad: str = mcp_test_call(idx, "bleedwire_skeleton", "{\"json\":null}")
+    assert mcp_test_is_error(sk_bad)?
+
+    let gq_missing: str = mcp_test_call(idx, "bleedwire_graph_query", "{}")
+    assert mcp_test_is_error(gq_missing)?
+    assert mcp_test_content_text(gq_missing)?.contains("expr")
+    let gq_bad: str = mcp_test_call(idx, "bleedwire_graph_query", "{\"expr\":5}")
+    assert mcp_test_is_error(gq_bad)?
+    let gq_empty: str = mcp_test_call(idx, "bleedwire_graph_query", "{\"expr\":\"\"}")
+    assert mcp_test_is_error(gq_empty)?
+
+    let cl_bad: str = mcp_test_call(idx, "bleedwire_clones", "{\"min_lines\":-1}")
+    assert mcp_test_is_error(cl_bad)?
+    let cl_bad2: str = mcp_test_call(idx, "bleedwire_clones", "{\"min_lines\":\"x\"}")
+    assert mcp_test_is_error(cl_bad2)?
+
+    let ps_bad: str = mcp_test_call(idx, "bleedwire_pack_signatures", "{\"top_k\":-1}")
+    assert mcp_test_is_error(ps_bad)?
+    let ps_bad2: str = mcp_test_call(idx, "bleedwire_pack_signatures", "{\"top_k\":\"x\"}")
+    assert mcp_test_is_error(ps_bad2)?
+
+    let sl_missing: str = mcp_test_call(idx, "bleedwire_slice", "{}")
+    assert mcp_test_is_error(sl_missing)?
+    assert mcp_test_content_text(sl_missing)?.contains("spec")
+    let sl_bad: str = mcp_test_call(idx, "bleedwire_slice", "{\"spec\":7}")
+    assert mcp_test_is_error(sl_bad)?
+
+    let ar_missing: str = mcp_test_call(idx, "bleedwire_arch", "{}")
+    assert mcp_test_is_error(ar_missing)?
+    assert mcp_test_content_text(ar_missing)?.contains("rules")
+    let ar_bad: str = mcp_test_call(idx, "bleedwire_arch", "{\"rules\":9}")
+    assert mcp_test_is_error(ar_bad)?
+
+    let ptb_missing: str = mcp_test_call(idx, "bleedwire_pack_task_budget", "{}")
+    assert mcp_test_is_error(ptb_missing)?
+    let ptb_bad: str = mcp_test_call(idx, "bleedwire_pack_task_budget", "{\"task\":\"widget\",\"max_bytes\":\"big\"}")
+    assert mcp_test_is_error(ptb_bad)?
+    let ptb_empty: str = mcp_test_call(idx, "bleedwire_pack_task_budget", "{\"task\":\"\"}")
+    assert mcp_test_is_error(ptb_empty)?
+
+    let rc_missing: str = mcp_test_call(idx, "bleedwire_recall", "{}")
+    assert mcp_test_is_error(rc_missing)?
+    let rc_bad: str = mcp_test_call(idx, "bleedwire_recall", "{\"query\":7}")
+    assert mcp_test_is_error(rc_bad)?
+    let rc_bad_k: str = mcp_test_call(idx, "bleedwire_recall", "{\"query\":\"widget\",\"top_k\":-1}")
+    assert mcp_test_is_error(rc_bad_k)?
+
+    let lg_missing: str = mcp_test_call(idx, "bleedwire_lego", "{}")
+    assert mcp_test_is_error(lg_missing)?
+    let lg_bad_k: str = mcp_test_call(idx, "bleedwire_lego", "{\"name\":\"Shape\",\"top_k\":-1}")
+    assert mcp_test_is_error(lg_bad_k)?
+
+    let dd_bad: str = mcp_test_call(idx, "bleedwire_doc_drift", "{\"filter\":5}")
+    assert mcp_test_is_error(dd_bad)?
+
+    let dt_missing: str = mcp_test_call(idx, "bleedwire_detail", "{}")
+    assert mcp_test_is_error(dt_missing)?
+    let dt_bad: str = mcp_test_call(idx, "bleedwire_detail", "{\"name\":\"compute\",\"level\":\"x\"}")
+    assert mcp_test_is_error(dt_bad)?
+
+    let er_missing: str = mcp_test_call(idx, "bleedwire_explain_rank", "{}")
+    assert mcp_test_is_error(er_missing)?
+    let er_bad_k: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper\",\"top_k\":-1}")
+    assert mcp_test_is_error(er_bad_k)?
+    let er_default: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\"}")
+    assert !mcp_test_is_error(er_default)?
+
+    let ec_missing_arg: str = mcp_test_call(idx, "bleedwire_edit_check_strong", "{}")
+    assert mcp_test_is_error(ec_missing_arg)?
+    let ec_bad_type: str = mcp_test_call(idx, "bleedwire_edit_check_strong", "{\"name\":5}")
+    assert mcp_test_is_error(ec_bad_type)?
+    let ec_missing: str = mcp_test_call(idx, "bleedwire_edit_check_strong", "{\"name\":\"nope_xyz\"}")
+    assert mcp_test_is_error(ec_missing)?
+    assert mcp_test_content_text(ec_missing)? == "no definition matches 'nope_xyz'"
+
+    let es_missing_arg: str = mcp_test_call(idx, "bleedwire_edit_safety", "{}")
+    assert mcp_test_is_error(es_missing_arg)?
+    let es_bad_type: str = mcp_test_call(idx, "bleedwire_edit_safety", "{\"name\":7}")
+    assert mcp_test_is_error(es_bad_type)?
+    let es_missing: str = mcp_test_call(idx, "bleedwire_edit_safety", "{\"name\":\"nope_xyz\",\"json\":true}")
+    assert mcp_test_is_error(es_missing)?
+    assert mcp_test_content_text(es_missing)? == "no definition matches 'nope_xyz'"
+}
+

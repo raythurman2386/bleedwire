@@ -1,0 +1,627 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Exact parser reference recording, receiver hints, and expression walkers.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Ref recording
+
+priv fn ex_add_ref(mut st: ExactState, name: str, kind: str, line: u64, recv: str, qual: str, lo: u64, hi: u64) {
+    if name.len() == 0u64 { return }
+    let key: str = "${st.cur_from}|${kind}|${name}|${line}|${recv}|${qual}|${lo}"
+    if st.seen_refs.insert(key) {
+        st.refs.push(Ref {
+            from: st.cur_from,
+            name: name.clone(),
+            kind: kind.clone(),
+            line,
+            recv: recv.clone(),
+            qual: qual.clone(),
+            span_lo: lo,
+            span_hi: hi,
+        })
+    }
+}
+
+/// Written path spelling of an expression (`std.sys.Fs` for a Path/Field chain), or "".
+priv fn ex_expr_path_name(tree: blood.Surface, id: blood.SurfaceExprId) -> str {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return "" }
+    match tree.exprs[ix].kind {
+        .Path { name } => name.clone(),
+        .Applied { base, type_args } => ex_expr_path_name(tree, base),
+        .Field { base, name } => {
+            let b: str = ex_expr_path_name(tree, base)
+            if b.len() > 0u64 { "${b}.${name}" } else { name.clone() }
+        }
+        .Pinned { name, pin } => name.clone(),
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiver type hints for dot calls
+
+priv fn ex_owner_short(st: ExactState) -> str {
+    if st.cur_owner.len() == 0u64 { return "" }
+    final_segment(st.cur_owner)
+}
+
+priv fn ex_field_hint(st: ExactState, name: str) -> str {
+    if name.len() == 0u64 { return "" }
+    if st.cur_owner.len() > 0u64 {
+        let key1: str = "${st.cur_owner}.${name}"
+        if st.field_types.lookup_str(key1) is Option.Some(v) { return v }
+        let short: str = final_segment(st.cur_owner)
+        let key2: str = "${short}.${name}"
+        if st.field_types.lookup_str(key2) is Option.Some(v) { return v }
+    }
+    if st.field_types.lookup_str(name.clone()) is Option.Some(v) { return v }
+    ""
+}
+
+priv fn ex_path_recv_hint(st: ExactState, name: str) -> str {
+    if name.len() == 0u64 { return "" }
+    if name == "Self" || name == "self" {
+        let short: str = ex_owner_short(st)
+        if short.len() > 0u64 { return short }
+        return ""
+    }
+    if st.cur_env.lookup_str(name.clone()) is Option.Some(v) { return v }
+    let fh: str = ex_field_hint(st, name.clone())
+    if fh.len() > 0u64 { return fh }
+    let seg: str = final_segment(name.clone())
+    if seg.len() > 0u64 {
+        let c: u8 = seg.byte(0u64)
+        if c >= 'A' && c <= 'Z' && seg != "Self" { return seg }
+    }
+    if name.contains(".") {
+        let seg2: str = final_segment(name)
+        return ex_path_recv_hint(st, seg2)
+    }
+    ""
+}
+
+priv fn ex_recv_hint(tree: blood.Surface, id: blood.SurfaceExprId, st: ExactState) -> str {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return "" }
+    match tree.exprs[ix].kind {
+        .Path { name } => ex_path_recv_hint(st, name),
+        .Field { base, name } => ex_field_hint(st, name),
+        .Applied { base, type_args } => ex_recv_hint(tree, base, st),
+        .Pinned { name, pin } => ex_path_recv_hint(st, name),
+        .ImplicitVariant { name } => "",
+        _ => "".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Body hint pre-scan (let annotations, closure params, for binders)
+
+priv fn ex_scan_hints(tree: blood.Surface, id: blood.SurfaceExprId, owner_type: str, mut env: Map<str, str>, mut seen: Set<u32>) {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return }
+    let mark: u32 = ix.to_u32()
+    if !seen.insert(mark) { return }
+    let e = tree.exprs[ix]
+    match e.kind {
+        .Let { name, ty, value, body } => {
+            if ty is Option.Some(t) {
+                let h: str = ex_type_hint(tree, t, owner_type)
+                if h.len() > 0u64 && name != "_" { env.insert(name.clone(), h) }
+            }
+            ex_scan_hints(tree, value, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .LetPat { pat, ty, value, otherwise, body } => {
+            ex_scan_hints(tree, value, owner_type, mut env, mut seen)
+            if otherwise is Option.Some(o) { ex_scan_hints(tree, o, owner_type, mut env, mut seen) }
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Closure { params, ret, body } => {
+            for p in params {
+                if p.ty is Option.Some(t) {
+                    let h: str = ex_type_hint(tree, t, owner_type)
+                    if h.len() > 0u64 && p.name != "_" { env.insert(p.name.clone(), h) }
+                }
+            }
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Block { stmts, tail } => {
+            for s in stmts { ex_scan_hints(tree, s, owner_type, mut env, mut seen) }
+            if tail is Option.Some(t) { ex_scan_hints(tree, t, owner_type, mut env, mut seen) }
+        }
+        .If { cond, then_branch, else_branch } => {
+            ex_scan_hints(tree, cond, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, then_branch, owner_type, mut env, mut seen)
+            if else_branch is Option.Some(e2) { ex_scan_hints(tree, e2, owner_type, mut env, mut seen) }
+        }
+        .Match { scrutinee, arms } => {
+            ex_scan_hints(tree, scrutinee, owner_type, mut env, mut seen)
+            for a in arms { ex_scan_hints(tree, a.body, owner_type, mut env, mut seen) }
+        }
+        .Try { body, arms, pass_on } => {
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+            for a in arms { ex_scan_hints(tree, a.body, owner_type, mut env, mut seen) }
+        }
+        .For { pat, ty, access, start, end, body, otherwise } => {
+            if ty is Option.Some(t) {
+                let h: str = ex_type_hint(tree, t, owner_type)
+                let _ = h
+            }
+            ex_scan_hints(tree, start, owner_type, mut env, mut seen)
+            if end is Option.Some(en) { ex_scan_hints(tree, en, owner_type, mut env, mut seen) }
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+            if otherwise is Option.Some(o) { ex_scan_hints(tree, o, owner_type, mut env, mut seen) }
+        }
+        .TailLoop { init, body } => {
+            for it in init {
+                if it.ty is Option.Some(t) {
+                    let h: str = ex_type_hint(tree, t, owner_type)
+                    if h.len() > 0u64 && it.name != "_" { env.insert(it.name.clone(), h) }
+                }
+                ex_scan_hints(tree, it.value, owner_type, mut env, mut seen)
+            }
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .While { cond, body } => {
+            ex_scan_hints(tree, cond, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Binary { op, lhs, rhs } => {
+            ex_scan_hints(tree, lhs, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, rhs, owner_type, mut env, mut seen)
+        }
+        .Unary { op, operand } => ex_scan_hints(tree, operand, owner_type, mut env, mut seen),
+        .Call { callee, type_args, args } => {
+            ex_scan_hints(tree, callee, owner_type, mut env, mut seen)
+            for a in args { ex_scan_hints(tree, a.value, owner_type, mut env, mut seen) }
+        }
+        .DotCall { recv, member, member_hi, type_args, args } => {
+            ex_scan_hints(tree, recv, owner_type, mut env, mut seen)
+            for a in args { ex_scan_hints(tree, a.value, owner_type, mut env, mut seen) }
+        }
+        .Field { base, name } => ex_scan_hints(tree, base, owner_type, mut env, mut seen),
+        .Index { base, index } => {
+            ex_scan_hints(tree, base, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, index, owner_type, mut env, mut seen)
+        }
+        .ByteSlice { base, lo, hi } => {
+            ex_scan_hints(tree, base, owner_type, mut env, mut seen)
+            if lo is Option.Some(l) { ex_scan_hints(tree, l, owner_type, mut env, mut seen) }
+            if hi is Option.Some(h) { ex_scan_hints(tree, h, owner_type, mut env, mut seen) }
+        }
+        .Is { value, pat } => ex_scan_hints(tree, value, owner_type, mut env, mut seen),
+        .Provide { items, body } => {
+            for it in items { ex_scan_hints(tree, it.value, owner_type, mut env, mut seen) }
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Applied { base, type_args } => ex_scan_hints(tree, base, owner_type, mut env, mut seen),
+        .Return { value } => if value is Option.Some(v) { ex_scan_hints(tree, v, owner_type, mut env, mut seen) },
+        .Quote { body } => ex_scan_hints(tree, body, owner_type, mut env, mut seen),
+        .Splice { expr } => ex_scan_hints(tree, expr, owner_type, mut env, mut seen),
+        .SpliceList { expr } => ex_scan_hints(tree, expr, owner_type, mut env, mut seen),
+        .QuoteRecord { head, fields } => {
+            ex_scan_hints(tree, head, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, fields, owner_type, mut env, mut seen)
+        }
+        .SpliceField { base, name } => {
+            ex_scan_hints(tree, base, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, name, owner_type, mut env, mut seen)
+        }
+        .QuoteMatch { scrutinee, arms } => {
+            ex_scan_hints(tree, scrutinee, owner_type, mut env, mut seen)
+            for a in arms {
+                match a {
+                    .Arm { arm } => ex_scan_hints(tree, arm.body, owner_type, mut env, mut seen),
+                    .Splice { expr } => ex_scan_hints(tree, expr, owner_type, mut env, mut seen),
+                }
+            }
+        }
+        .TryResult { operand } => ex_scan_hints(tree, operand, owner_type, mut env, mut seen),
+        .Construct { head, fields, update } => {
+            ex_scan_hints(tree, head, owner_type, mut env, mut seen)
+            for f in fields { ex_scan_hints(tree, f.value, owner_type, mut env, mut seen) }
+            if update is Option.Some(u) { ex_scan_hints(tree, u, owner_type, mut env, mut seen) }
+        }
+        .Propagate { operand } => ex_scan_hints(tree, operand, owner_type, mut env, mut seen),
+        .Fail { value } => ex_scan_hints(tree, value, owner_type, mut env, mut seen),
+        .Default { operand, fallback } => {
+            ex_scan_hints(tree, operand, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, fallback, owner_type, mut env, mut seen)
+        }
+        .Assign { place, value } => {
+            ex_scan_hints(tree, place, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, value, owner_type, mut env, mut seen)
+        }
+        .List { items } => for it in items { ex_scan_hints(tree, it, owner_type, mut env, mut seen) },
+        .Comprehension { item, pat, ty, access, source, end, filter } => {
+            ex_scan_hints(tree, item, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, source, owner_type, mut env, mut seen)
+            if end is Option.Some(en) { ex_scan_hints(tree, en, owner_type, mut env, mut seen) }
+            if filter is Option.Some(f) { ex_scan_hints(tree, f, owner_type, mut env, mut seen) }
+        }
+        .Repeat { value, len } => ex_scan_hints(tree, value, owner_type, mut env, mut seen),
+        .Tuple { items } => for it in items { ex_scan_hints(tree, it, owner_type, mut env, mut seen) },
+        .Recur { args } => for a in args { ex_scan_hints(tree, a, owner_type, mut env, mut seen) },
+        .Break { value } => if value is Option.Some(v) { ex_scan_hints(tree, v, owner_type, mut env, mut seen) },
+        .Assert { cond } => ex_scan_hints(tree, cond, owner_type, mut env, mut seen),
+        .Defer { action, body } => {
+            ex_scan_hints(tree, action, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Errdefer { action, body } => {
+            ex_scan_hints(tree, action, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Scope { max_concurrency, body } => ex_scan_hints(tree, body, owner_type, mut env, mut seen),
+        .All { arms } => for a in arms { ex_scan_hints(tree, a, owner_type, mut env, mut seen) },
+        .Race { arms, ok_only } => for a in arms { ex_scan_hints(tree, a, owner_type, mut env, mut seen) },
+        .Fork { body } => ex_scan_hints(tree, body, owner_type, mut env, mut seen),
+        .WithTimeout { duration, body } => {
+            ex_scan_hints(tree, duration, owner_type, mut env, mut seen)
+            ex_scan_hints(tree, body, owner_type, mut env, mut seen)
+        }
+        .Move { value } => ex_scan_hints(tree, value, owner_type, mut env, mut seen),
+        .Format { spelling, parts } => ex_scan_hints_parts(tree, parts, owner_type, mut env, mut seen),
+        .TaggedFormat { tag, spelling, parts } => {
+            ex_scan_hints(tree, tag, owner_type, mut env, mut seen)
+            ex_scan_hints_parts(tree, parts, owner_type, mut env, mut seen)
+        }
+        .Hole { name, ty } => (),
+        .Lit { spelling } => (),
+        .Path { name } => (),
+        .Pinned { name, pin } => (),
+        .ImplicitVariant { name } => (),
+    }
+}
+
+priv fn ex_scan_hints_parts(tree: blood.Surface, parts: Vec<blood.SurfaceStringPart>, owner_type: str, mut env: Map<str, str>, mut seen: Set<u32>) {
+    for p in parts {
+        match p {
+            .Text { decoded } => (),
+            .Hole { expr } => ex_scan_hints(tree, expr, owner_type, mut env, mut seen),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Expression walker
+
+priv fn ex_walk_expr(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return }
+    if st.expr_marks[ix] == st.stamp { return }
+    st.expr_marks[ix] = st.stamp
+    ex_walk_expr_kind(tree, mut st, id)
+}
+
+priv fn ex_walk_opt_type(tree: blood.Surface, ty: Option<blood.SurfaceTyId>, mut st: ExactState) {
+    if ty is Option.Some(t) { ex_walk_type(tree, t, mut st) }
+}
+
+priv fn ex_walk_opt_expr(tree: blood.Surface, id: Option<blood.SurfaceExprId>, mut st: ExactState) {
+    if id is Option.Some(v) { ex_walk_expr(tree, mut st, v) }
+}
+
+priv fn ex_walk_expr_kind(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .Lit { .. } | .Path { .. } | .Pinned { .. } | .ImplicitVariant { .. }
+        | .Unary { .. } | .Field { .. } | .Is { .. } | .TryResult { .. }
+        | .Propagate { .. } | .Fail { .. } | .Move { .. } | .Assert { .. }
+        | .Repeat { .. } | .Quote { .. } | .Splice { .. } | .SpliceList { .. }
+        | .Scope { .. } | .Fork { .. } | .Return { .. } | .Break { .. } =>
+            ex_walk_expr_atom(tree, mut st, id),
+        .Format { .. } | .TaggedFormat { .. } | .Closure { .. }
+        | .Applied { .. } | .Hole { .. } => ex_walk_expr_format(tree, mut st, id),
+        .Call { .. } | .DotCall { .. } | .Construct { .. } =>
+            ex_walk_expr_calls(tree, mut st, id),
+        .Binary { .. } | .Index { .. } | .ByteSlice { .. } | .Assign { .. }
+        | .Default { .. } | .Defer { .. } | .Errdefer { .. } | .WithTimeout { .. }
+        | .QuoteRecord { .. } | .SpliceField { .. } => ex_walk_expr_pairs(tree, mut st, id),
+        .List { .. } | .Tuple { .. } | .Recur { .. } | .All { .. }
+        | .Race { .. } | .Provide { .. } => ex_walk_expr_lists(tree, mut st, id),
+        .Let { .. } | .LetPat { .. } | .Block { .. } | .For { .. }
+        | .TailLoop { .. } | .Comprehension { .. } | .While { .. } =>
+            ex_walk_expr_bindings(tree, mut st, id),
+        .If { .. } | .Match { .. } | .Try { .. } | .QuoteMatch { .. } =>
+            ex_walk_expr_branches(tree, mut st, id),
+    }
+}
+
+priv fn ex_walk_expr_atom(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .Lit { .. } | .Path { .. } | .Pinned { .. } | .ImplicitVariant { .. } => (),
+        .Unary { operand } => ex_walk_expr(tree, mut st, operand),
+        .Field { base, name } => ex_walk_expr(tree, mut st, base),
+        .Is { value, pat } => ex_walk_expr(tree, mut st, value),
+        .TryResult { operand } => ex_walk_expr(tree, mut st, operand),
+        .Propagate { operand } => ex_walk_expr(tree, mut st, operand),
+        .Fail { value } => ex_walk_expr(tree, mut st, value),
+        .Move { value } => ex_walk_expr(tree, mut st, value),
+        .Assert { cond } => ex_walk_expr(tree, mut st, cond),
+        .Repeat { value, len } => ex_walk_expr(tree, mut st, value),
+        .Quote { body } => ex_walk_expr(tree, mut st, body),
+        .Splice { expr } => ex_walk_expr(tree, mut st, expr),
+        .SpliceList { expr } => ex_walk_expr(tree, mut st, expr),
+        .Scope { max_concurrency, body } => ex_walk_expr(tree, mut st, body),
+        .Fork { body } => ex_walk_expr(tree, mut st, body),
+        .Return { value } => ex_walk_opt_expr(tree, value, mut st),
+        .Break { value } => ex_walk_opt_expr(tree, value, mut st),
+        _ => ()
+    }
+}
+
+priv fn ex_walk_expr_format(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .Format { spelling, parts } => ex_walk_parts(tree, parts, mut st),
+        .TaggedFormat { tag, spelling, parts } => {
+            ex_walk_expr(tree, mut st, tag)
+            ex_walk_parts(tree, parts, mut st)
+        },
+        .Closure { params, ret, body } => {
+            for p in params { ex_walk_opt_type(tree, p.ty, mut st) }
+            ex_walk_opt_type(tree, ret, mut st)
+            ex_walk_expr(tree, mut st, body)
+        },
+        .Applied { base, type_args } => {
+            ex_walk_expr(tree, mut st, base)
+            for t in type_args { ex_walk_type(tree, t, mut st) }
+        },
+        .Hole { name, ty } => ex_walk_opt_type(tree, ty, mut st),
+        _ => ()
+    }
+}
+
+priv fn ex_walk_expr_calls(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    let sp: blood.TextSpan = e.span
+    match e.kind {
+        .Call { callee, type_args, args } => ex_walk_call(tree, mut st, callee, type_args, args),
+        .DotCall { recv, member, member_hi, type_args, args } =>
+            ex_walk_dot_call(tree, mut st, sp, recv, member, member_hi, type_args, args),
+        .Construct { head, fields, update } => ex_walk_construct(tree, mut st, head, fields, update),
+        _ => ()
+    }
+}
+
+priv fn ex_walk_call(
+    tree: blood.Surface,
+    mut st: ExactState,
+    callee: blood.SurfaceExprId,
+    type_args: Vec<blood.SurfaceTyId>,
+    args: Vec<blood.SurfaceArg>,
+) {
+    ex_add_call_ref(tree, mut st, callee)
+    ex_walk_expr(tree, mut st, callee)
+    for t in type_args { ex_walk_type(tree, t, mut st) }
+    for a in args { ex_walk_expr(tree, mut st, a.value) }
+}
+
+priv fn ex_add_call_ref(tree: blood.Surface, mut st: ExactState, callee: blood.SurfaceExprId) {
+    let cix: u64 = callee.index()
+    if cix < tree.exprs.len() {
+        let cspan: blood.TextSpan = tree.exprs[cix].span
+        match tree.exprs[cix].kind {
+            .Path { name } => ex_add_dotted_call_ref(mut st, name, cspan),
+            _ => ()
+        }
+    }
+}
+
+priv fn ex_add_dotted_call_ref(mut st: ExactState, name: str, span: blood.TextSpan) {
+    let line: u64 = ex_line_at(st.starts.view_of(), span.lo)
+    if contains_dot(name) {
+        let member: str = final_segment(name.clone())
+        let prefix: str = prefix_before_last_dot(name)
+        let recv: str = ex_path_recv_hint(st, final_segment(prefix))
+        ex_add_ref(mut st, member, "dot", line, recv, name.clone(), span.lo.to_u64(), span.hi.to_u64())
+    } else {
+        ex_add_ref(mut st, name.clone(), "call", line, "", name.clone(), span.lo.to_u64(), span.hi.to_u64())
+    }
+}
+
+priv fn ex_walk_dot_call(
+    tree: blood.Surface,
+    mut st: ExactState,
+    span: blood.TextSpan,
+    recv: blood.SurfaceExprId,
+    member: str,
+    member_hi: u32,
+    type_args: Vec<blood.SurfaceTyId>,
+    args: Vec<blood.SurfaceArg>,
+) {
+    let lo: u64 = span.lo.to_u64()
+    let hi: u64 = span.hi.to_u64()
+    let recv_hint: str = ex_recv_hint(tree, recv, st)
+    let line_off: u64 = if member_hi > 0u32 { (member_hi - 1u32).to_u64() } else { lo }
+    let line: u64 = ex_line_of(st.starts.view_of(), line_off)
+    let recv_qual: str = ex_expr_path_name(tree, recv)
+    let qual: str = if recv_qual.len() > 0u64 { "${recv_qual}.${member}" } else { member.clone() }
+    ex_add_ref(mut st, member.clone(), "dot", line, recv_hint, qual, lo, hi)
+    ex_walk_expr(tree, mut st, recv)
+    for t in type_args { ex_walk_type(tree, t, mut st) }
+    for a in args { ex_walk_expr(tree, mut st, a.value) }
+}
+
+priv fn ex_walk_construct(
+    tree: blood.Surface,
+    mut st: ExactState,
+    head: blood.SurfaceExprId,
+    fields: Vec<blood.SurfaceExprField>,
+    update: Option<blood.SurfaceExprId>,
+) {
+    ex_emit_construct_ref(tree, mut st, head)
+    ex_walk_expr(tree, mut st, head)
+    for f in fields { ex_walk_expr(tree, mut st, f.value) }
+    ex_walk_opt_expr(tree, update, mut st)
+}
+
+priv fn ex_emit_construct_ref(tree: blood.Surface, mut st: ExactState, head: blood.SurfaceExprId) {
+    let hix: u64 = head.index()
+    if hix < tree.exprs.len() {
+        let he = tree.exprs[hix]
+        match he.kind {
+            .Path { name } => ex_emit_upper_seg_ref(mut st, name, he.span),
+            .Applied { base, type_args } => ex_emit_applied_construct_ref(tree, mut st, base),
+            _ => ()
+        }
+    }
+}
+
+priv fn ex_emit_applied_construct_ref(tree: blood.Surface, mut st: ExactState, base: blood.SurfaceExprId) {
+    let bix: u64 = base.index()
+    if bix < tree.exprs.len() {
+        let bspan: blood.TextSpan = tree.exprs[bix].span
+        match tree.exprs[bix].kind {
+            .Path { name } => ex_emit_upper_seg_ref(mut st, name, bspan),
+            _ => ()
+        }
+    }
+}
+
+priv fn ex_emit_upper_seg_ref(mut st: ExactState, name: str, span: blood.TextSpan) {
+    let seg: str = final_segment(name)
+    if seg != "Self" && seg.len() > 0u64 {
+        let c: u8 = seg.byte(0u64)
+        if c >= 'A' && c <= 'Z' {
+            let line: u64 = ex_line_at(st.starts.view_of(), span.lo)
+            ex_add_ref(mut st, seg, "type", line, "", "", span.lo.to_u64(), span.hi.to_u64())
+        }
+    }
+}
+
+priv fn ex_walk_expr_pairs(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .Binary { op, lhs, rhs } => { ex_walk_expr(tree, mut st, lhs); ex_walk_expr(tree, mut st, rhs) },
+        .Index { base, index } => { ex_walk_expr(tree, mut st, base); ex_walk_expr(tree, mut st, index) },
+        .ByteSlice { base, lo: blo, hi: bhi } => {
+            ex_walk_expr(tree, mut st, base)
+            ex_walk_opt_expr(tree, blo, mut st)
+            ex_walk_opt_expr(tree, bhi, mut st)
+        },
+        .Assign { place, value } => { ex_walk_expr(tree, mut st, place); ex_walk_expr(tree, mut st, value) },
+        .Default { operand, fallback } => { ex_walk_expr(tree, mut st, operand); ex_walk_expr(tree, mut st, fallback) },
+        .Defer { action, body } => { ex_walk_expr(tree, mut st, action); ex_walk_expr(tree, mut st, body) },
+        .Errdefer { action, body } => { ex_walk_expr(tree, mut st, action); ex_walk_expr(tree, mut st, body) },
+        .WithTimeout { duration, body } => { ex_walk_expr(tree, mut st, duration); ex_walk_expr(tree, mut st, body) },
+        .QuoteRecord { head, fields } => { ex_walk_expr(tree, mut st, head); ex_walk_expr(tree, mut st, fields) },
+        .SpliceField { base, name } => { ex_walk_expr(tree, mut st, base); ex_walk_expr(tree, mut st, name) },
+        _ => ()
+    }
+}
+
+priv fn ex_walk_expr_lists(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .List { items } => for it in items { ex_walk_expr(tree, mut st, it) },
+        .Tuple { items } => for it in items { ex_walk_expr(tree, mut st, it) },
+        .Recur { args } => for a in args { ex_walk_expr(tree, mut st, a) },
+        .All { arms } => for a in arms { ex_walk_expr(tree, mut st, a) },
+        .Race { arms, ok_only } => for a in arms { ex_walk_expr(tree, mut st, a) },
+        .Provide { items, body } => {
+            for it in items { ex_walk_expr(tree, mut st, it.value) }
+            ex_walk_expr(tree, mut st, body)
+        },
+        _ => ()
+    }
+}
+
+priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .Let { name, ty, value, body } => {
+            ex_walk_opt_type(tree, ty, mut st)
+            ex_walk_expr(tree, mut st, value)
+            ex_walk_expr(tree, mut st, body)
+        },
+        .LetPat { pat, ty, value, otherwise, body } => {
+            ex_walk_opt_type(tree, ty, mut st)
+            ex_walk_expr(tree, mut st, value)
+            ex_walk_opt_expr(tree, otherwise, mut st)
+            ex_walk_expr(tree, mut st, body)
+        },
+        .Block { stmts, tail } => {
+            for s in stmts { ex_walk_expr(tree, mut st, s) }
+            ex_walk_opt_expr(tree, tail, mut st)
+        },
+        .For { pat, ty, access, start, end, body, otherwise } => {
+            ex_walk_opt_type(tree, ty, mut st)
+            ex_walk_expr(tree, mut st, start)
+            ex_walk_opt_expr(tree, end, mut st)
+            ex_walk_expr(tree, mut st, body)
+            ex_walk_opt_expr(tree, otherwise, mut st)
+        },
+        .TailLoop { init, body } => {
+            for it in init {
+                ex_walk_opt_type(tree, it.ty, mut st)
+                ex_walk_expr(tree, mut st, it.value)
+            }
+            ex_walk_expr(tree, mut st, body)
+        },
+        .Comprehension { item, pat, ty, access, source, end, filter } => {
+            ex_walk_opt_type(tree, ty, mut st)
+            ex_walk_expr(tree, mut st, item)
+            ex_walk_expr(tree, mut st, source)
+            ex_walk_opt_expr(tree, end, mut st)
+            ex_walk_opt_expr(tree, filter, mut st)
+        },
+        .While { cond, body } => {
+            ex_walk_expr(tree, mut st, cond)
+            ex_walk_expr(tree, mut st, body)
+        },
+        _ => ()
+    }
+}
+
+priv fn ex_walk_expr_branches(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId) {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        .If { cond, then_branch, else_branch } => {
+            ex_walk_expr(tree, mut st, cond)
+            ex_walk_expr(tree, mut st, then_branch)
+            ex_walk_opt_expr(tree, else_branch, mut st)
+        },
+        .Match { scrutinee, arms } => {
+            ex_walk_expr(tree, mut st, scrutinee)
+            for a in arms {
+                ex_walk_opt_expr(tree, a.guard, mut st)
+                ex_walk_expr(tree, mut st, a.body)
+            }
+        },
+        .Try { body, arms, pass_on } => {
+            ex_walk_expr(tree, mut st, body)
+            for a in arms {
+                ex_walk_opt_expr(tree, a.guard, mut st)
+                ex_walk_expr(tree, mut st, a.body)
+            }
+        },
+        .QuoteMatch { scrutinee, arms } => {
+            ex_walk_expr(tree, mut st, scrutinee)
+            for a in arms {
+                match a {
+                    .Arm { arm } => {
+                        ex_walk_opt_expr(tree, arm.guard, mut st)
+                        ex_walk_expr(tree, mut st, arm.body)
+                    },
+                    .Splice { expr } => ex_walk_expr(tree, mut st, expr),
+                }
+            }
+        },
+        _ => ()
+    }
+}
+
+priv fn ex_walk_parts(tree: blood.Surface, parts: Vec<blood.SurfaceStringPart>, mut st: ExactState) {
+    for p in parts {
+        match p {
+            .Text { decoded } => (),
+            .Hole { expr } => ex_walk_expr(tree, mut st, expr),
+        }
+    }
+}
+

@@ -6,7 +6,7 @@ awareness (`package.blood`/`workspace.blood`), external/unresolved split, weight
 with edge provenance and `amb=` disclosure, Blood-aligned test planner, per-file BLAKE3 parse
 cache, row-shaped `--max-tokens` map/`--for`, quota-governed pack-task v2, 60+ flags, 38
 read-only MCP tools, 38 batch verbs, git history, exact-parser-validated edit planning, 151
-tests across 24 test files, 0 lint findings, and a four-package workspace split (pure core,
+tests across 28 test files, 0 lint findings, and a four-package workspace split (pure core,
 host CLI, MCP, vendored parser). Still open: typed/K2 resolution, parallel
 parse, manifest/graph cache and prune, post-apply compiler gate, HTTP MCP, evals/bench gates.
 

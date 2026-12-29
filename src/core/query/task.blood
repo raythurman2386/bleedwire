@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure query task answers: exemplar ranking and classic pack-task bundles.
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// 7. exemplar
+
+/// Non-test definitions ranked for a task with signature, callees and caller count, as XML.
+pub fn exemplar_xml(idx: Index, task: str, k: u64) -> str {
+    let scores: Vec<f64> = rank_for(idx, task)
+    let items: Vec<RankItem> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+        items.push(RankItem { key, id: i })
+    }
+    items.sort()
+    let top_k: u64 = if k == 0u64 { 10u64 } else { k }
+    let shown: u64 = q_min_u64(top_k, items.len())
+    let found_attr: str = if shown > 0u64 { "1" } else { "0" }
+    let out: str = ""
+    out.push("<exemplar task='${xml_escape(task)}' top_k='${top_k}' found='${found_attr}' count='${shown}'>\n")
+    for i in 0..shown {
+        let id: u64 = items[i].id
+        let d: Def = idx.defs[id]
+        let callees_sorted: Vec<u64> = source_order(idx, idx.out_adj[id])
+        let lim: u64 = q_min_u64(5u64, callees_sorted.len())
+        let callee_names: str = ""
+        for ci in 0..lim {
+            if ci > 0u64 { callee_names.push(" ") }
+            callee_names.push(idx.defs[callees_sorted[ci]].name)
+        }
+        out.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' k='${fmt4(scores[id])}' sig='${xml_escape(d.sig)}' callers='${idx.in_adj[id].len()}' callees='${xml_escape(callee_names)}'/>\n")
+    }
+    out.push("</exemplar>\n")
+    out
+}
+
+/// Non-test definitions ranked for a task with signature, callees and caller count, as JSON.
+pub fn exemplar_json(idx: Index, task: str, k: u64) -> str {
+    let scores: Vec<f64> = rank_for(idx, task)
+    let items: Vec<RankItem> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+        items.push(RankItem { key, id: i })
+    }
+    items.sort()
+    let top_k: u64 = if k == 0u64 { 10u64 } else { k }
+    let shown: u64 = q_min_u64(top_k, items.len())
+    let found_attr: str = if shown > 0u64 { "1" } else { "0" }
+    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"found\":${found_attr},\"count\":${shown},\"rows\":["
+    for i in 0..shown {
+        if i > 0u64 { out.push(",") }
+        let id: u64 = items[i].id
+        let d: Def = idx.defs[id]
+        let callees_sorted: Vec<u64> = source_order(idx, idx.out_adj[id])
+        let lim: u64 = q_min_u64(5u64, callees_sorted.len())
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"sig\":${json_escape(d.sig)},\"callers\":${idx.in_adj[id].len()},\"callees\":[")
+        for ci in 0..lim {
+            if ci > 0u64 { out.push(",") }
+            out.push(json_escape(idx.defs[callees_sorted[ci]].name))
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. pack-task
+
+priv struct QPackRow {
+    id: u64,
+    body: str,
+    body_capped: bool,
+    body_bytes: u64,
+}
+
+@derive(Copy)
+priv struct QPackStats {
+    symbols_total: u64,
+    symbols_included: u64,
+    bodies_included: u64,
+    bodies_capped: u64,
+    truncated: bool,
+    payload_bytes: u64,
+}
+
+priv fn q_pack_block(idx: Index, row: QPackRow, json_mode: bool) -> str {
+    let id: u64 = row.id
+    let d: Def = idx.defs[id]
+    let tgt: Vec<u64> = Vec.new()
+    tgt.push(id)
+    let rows: Vec<CallerRow> = caller_rows(idx, tgt)
+    let pos: Map<u64, u64> = q_caller_pos(rows)
+    let caller_ids: Vec<u64> = Vec.new()
+    for r in rows { caller_ids.push(r.def_id) }
+    let ordered_callers: Vec<u64> = source_order(idx, caller_ids)
+    let tests: Vec<u64> = reaching_tests(idx, tgt)
+    let ordered_tests: Vec<u64> = source_order(idx, tests)
+    let cap_shown: u64 = 20u64
+    let callers_shown: u64 = q_min_u64(cap_shown, ordered_callers.len())
+    let tests_shown: u64 = q_min_u64(cap_shown, ordered_tests.len())
+    if json_mode {
+        let out: str = "{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"sig\":${json_escape(d.sig)},\"callers_total\":${ordered_callers.len()},\"tests_total\":${ordered_tests.len()},\"callers_shown\":${callers_shown},\"tests_shown\":${tests_shown},\"body_capped\":"
+        if row.body_capped { out.push("1") } else { out.push("0") }
+        out.push(",\"body_bytes\":${row.body_bytes},\"callers\":[")
+        for ci in 0..callers_shown {
+            if ci > 0u64 { out.push(",") }
+            let cid: u64 = ordered_callers[ci]
+            let cd: Def = idx.defs[cid]
+            let mut_sites: Vec<u64> = q_caller_lines(rows, pos, cid)
+            mut_sites.sort()
+            out.push("{\"t\":${json_escape(cd.kind)},\"n\":${json_escape(cd.name)},\"p\":${json_escape(cd.path)},\"line\":${cd.line},\"sites_at\":[")
+            for si in 0..mut_sites.len() {
+                if si > 0u64 { out.push(",") }
+                out.push("${mut_sites[si]}")
+            }
+            out.push("]}")
+        }
+        out.push("],\"tests\":[")
+        for ti in 0..tests_shown {
+            if ti > 0u64 { out.push(",") }
+            let td: Def = idx.defs[ordered_tests[ti]]
+            out.push("{\"t\":\"test\",\"n\":${json_escape(td.name)},\"p\":${json_escape(td.path)},\"line\":${td.line}}")
+        }
+        out.push("],\"body\":")
+        if row.body_capped {
+            out.push("\"\"")
+        } else {
+            out.push(json_escape(row.body))
+        }
+        out.push("}")
+        return out
+    }
+    let out: str = ""
+    out.push("<s t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' sig='${xml_escape(d.sig)}' callers_total='${ordered_callers.len()}' callers_shown='${callers_shown}' tests_total='${ordered_tests.len()}' tests_shown='${tests_shown}' body_capped='")
+    if row.body_capped { out.push("1") } else { out.push("0") }
+    out.push("' body_bytes='${row.body_bytes}'>\n")
+    for ci in 0..callers_shown {
+        let cid: u64 = ordered_callers[ci]
+        let cd: Def = idx.defs[cid]
+        let mut_sites: Vec<u64> = q_caller_lines(rows, pos, cid)
+        out.push("<caller t='${xml_escape(cd.kind)}' n='${xml_escape(cd.name)}' p='${xml_escape(cd.path)}:${cd.line}' sites_at='${join_lines(mut_sites)}'/>\n")
+    }
+    for ti in 0..tests_shown {
+        let td: Def = idx.defs[ordered_tests[ti]]
+        out.push("<test t='test' n='${xml_escape(td.name)}' p='${xml_escape(td.path)}:${td.line}'/>\n")
+    }
+    if row.body_capped {
+        out.push("<body capped='1' note='body does not fit remaining budget'/>\n")
+    } else {
+        out.push("<body>${xml_escape(row.body)}</body>\n")
+    }
+    out.push("</s>\n")
+    out
+}
+
+priv fn q_pack_plan(idx: Index, task: str, max_bytes: u64, json_mode: bool) -> (Vec<QPackRow>, QPackStats) {
+    let limit: u64 = if max_bytes == 0u64 { 12000u64 } else { max_bytes }
+    let reserve: u64 = if limit > 700u64 { 600u64 } else { 0u64 }
+    let content_limit: u64 = if limit > reserve { limit - reserve } else { 0u64 }
+    let scores: Vec<f64> = rank_for(idx, task)
+    let items: Vec<RankItem> = Vec.new()
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
+        items.push(RankItem { key, id: i })
+    }
+    items.sort()
+    let rows: Vec<QPackRow> = Vec.new()
+    let stats: QPackStats = QPackStats {
+        symbols_total: items.len(),
+        symbols_included: 0u64,
+        bodies_included: 0u64,
+        bodies_capped: 0u64,
+        truncated: false,
+        payload_bytes: 0u64,
+    }
+    let used: u64 = 0u64
+    let it: u64 = 0u64
+    while it < items.len() {
+        let id: u64 = items[it].id
+        let src: str = expand_text(idx, id)
+        let full: QPackRow = QPackRow { id, body: src.clone(), body_capped: false, body_bytes: src.len() }
+        let full_len: u64 = q_pack_block(idx, full, json_mode).len()
+        if used + full_len <= content_limit {
+            rows.push(QPackRow { id, body: src.clone(), body_capped: false, body_bytes: src.len() })
+            used += full_len
+            stats.symbols_included += 1u64
+            stats.bodies_included += 1u64
+            it += 1u64
+            continue
+        }
+        let capped: QPackRow = QPackRow { id, body: "".clone(), body_capped: true, body_bytes: src.len() }
+        let cap_len: u64 = q_pack_block(idx, capped, json_mode).len()
+        if used + cap_len <= content_limit {
+            rows.push(QPackRow { id, body: "".clone(), body_capped: true, body_bytes: src.len() })
+            used += cap_len
+            stats.symbols_included += 1u64
+            stats.bodies_capped += 1u64
+            stats.truncated = true
+            it += 1u64
+            continue
+        }
+        stats.truncated = true
+        break
+    }
+    if stats.symbols_included < stats.symbols_total {
+        stats.truncated = true
+    }
+    stats.payload_bytes = used
+    (rows, stats)
+}
+
+/// Budgeted task bundle of ranked symbols, bodies, callers and reaching tests, as XML.
+pub fn pack_task_xml(idx: Index, task: str, max_bytes: u64) -> str {
+    let limit: u64 = if max_bytes == 0u64 { 12000u64 } else { max_bytes }
+    let (rows, stats) = q_pack_plan(idx, task, max_bytes, false)
+    let content: str = ""
+    for i in 0..rows.len() {
+        content.push(q_pack_block(idx, rows[i], false))
+    }
+    let used: u64 = content.len()
+    let trunc_attr: str = if stats.truncated { "1" } else { "0" }
+    let out: str = ""
+    out.push("<pack-task task='${xml_escape(task)}' bytes_used='${used}' bytes_limit='${limit}' est_tokens='${estimate_tokens(content)}' symbols_total='${stats.symbols_total}' symbols_included='${stats.symbols_included}' bodies_included='${stats.bodies_included}' bodies_capped='${stats.bodies_capped}' truncated='${trunc_attr}' counts_floor='1'>\n")
+    out.push(content)
+    out.push("</pack-task>\n")
+    out
+}
+
+/// Budgeted task bundle of ranked symbols, bodies, callers and reaching tests, as JSON.
+pub fn pack_task_json(idx: Index, task: str, max_bytes: u64) -> str {
+    let limit: u64 = if max_bytes == 0u64 { 12000u64 } else { max_bytes }
+    let (rows, stats) = q_pack_plan(idx, task, max_bytes, true)
+    let content: str = ""
+    for i in 0..rows.len() {
+        if i > 0u64 { content.push(",") }
+        content.push(q_pack_block(idx, rows[i], true))
+    }
+    let used: u64 = content.len()
+    let trunc_attr: str = if stats.truncated { "1" } else { "0" }
+    let out: str = "{\"task\":${json_escape(task)},\"bytes_used\":${used},\"bytes_limit\":${limit},\"est_tokens\":${estimate_tokens(content)},\"symbols_total\":${stats.symbols_total},\"symbols_included\":${stats.symbols_included},\"bodies_included\":${stats.bodies_included},\"bodies_capped\":${stats.bodies_capped},\"truncated\":${trunc_attr},\"counts_floor\":1,\"rows\":["
+    out.push(content)
+    out.push("]}\n")
+    out
+}
+

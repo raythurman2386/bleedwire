@@ -128,7 +128,7 @@ BLAKE3(format version `1`, parser mode `exact-first+m0-fallback`, path, source c
 stored as `<root>/v1/parse/<first2hex>/<64hex>.cache`. Manifests are read each run and never parse-cached.
 Hits, misses, stores, and corrupt/unreadable entries (`load_errors`, which are reparsed and
 rewritten) are shown by `--cache-stats`:
-`bleedwire: cache enabled=1 hits=57 misses=0 stores=0 load_errors=0` (stderr). There is no
+`bleedwire: cache enabled=1 hits=72 misses=0 stores=0 load_errors=0` (stderr). There is no
 cache prune or parallel parse; old entries stay until removed manually. Cached and uncached
 outputs are byte-identical.
 

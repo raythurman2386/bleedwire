@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host CLI option parsing tests for `cli.blood`.
+namespace bleedwire
+
+test "main: option flags parse into modes, knobs, excludes, and bad flags" {
+    provide { std.sys.Stdio.Capture } {
+        let o0: Opts = parse_opts(["."])
+        assert o0.mode == "map" && o0.root == "." && o0.top_k == 200u64 && !o0.json
+        let o1: Opts = parse_opts(["src", "--for=widget parser task", "--top-k=7", "--json", "--exclude=vendor", "--exclude=target", "--depth=9", "--max-tokens=100"])
+        assert o1.mode == "for" && o1.root == "src" && o1.query == "widget parser task"
+        assert o1.top_k == 7u64 && o1.depth == 9u64 && o1.max_tokens == 100u64 && o1.json
+        assert o1.excludes.len() == 2u64 && o1.excludes[0] == "vendor" && o1.excludes[1] == "target"
+        let o2: Opts = parse_opts(["--defs", "target"])
+        assert o2.mode == "defs" && o2.query == "target"
+        assert parse_opts(["--callers=x"]).mode == "callers"
+        assert parse_opts(["--impact=x"]).mode == "impact"
+        assert parse_opts(["--path=a->b"]).mode == "path" && parse_opts(["--connect=a,b"]).mode == "connect"
+        assert parse_opts(["--around=x"]).mode == "around" && parse_opts(["--uses=x"]).mode == "uses"
+        assert parse_opts(["--exemplar=x"]).mode == "exemplar" && parse_opts(["--pack-task=x"]).mode == "pack-task"
+        assert parse_opts(["--affected=x"]).mode == "affected" && parse_opts(["--from-trace=x"]).mode == "from-trace"
+        assert parse_opts(["--outline"]).mode == "outline" && parse_opts(["--tree"]).mode == "tree"
+        assert parse_opts(["--metrics"]).mode == "metrics" && parse_opts(["--quality-panel"]).mode == "quality-panel"
+        assert parse_opts(["--hotspots=5"]).mode == "hotspots" && parse_opts(["--hotspots"]).mode == "hotspots"
+        assert parse_opts(["--cochange=a"]).mode == "cochange" && parse_opts(["--owners=a"]).mode == "owners"
+        assert parse_opts(["--pr-context=HEAD~1"]).mode == "pr-context"
+        assert parse_opts(["--quality-snapshot=s"]).mode == "quality-snapshot"
+        assert parse_opts(["--quality-delta=s"]).mode == "quality-delta"
+        assert parse_opts(["--edit-check=x"]).mode == "edit-check"
+        let er: Opts = parse_opts(["--replace-symbol-body=x", "--edit-payload=p", "--apply", "--force"])
+        assert er.mode == "replace" && er.edit_payload == "p" && er.apply && er.force
+        let dr: Opts = parse_opts(["--apply", "--dry-run"])
+        assert !dr.apply && parse_opts(["--insert-before-symbol=x"]).mode == "insert-before"
+        assert parse_opts(["--insert-after-symbol=x"]).mode == "insert-after" && parse_opts(["--safe-delete=x"]).mode == "safe-delete"
+        assert parse_opts(["--mcp"]).mcp && parse_opts(["--batch=f.txt"]).batch_path == "f.txt"
+        assert parse_opts(["--help"]).mode == "help" && parse_opts(["-h"]).mode == "help"
+        assert parse_opts(["--version"]).mode == "version"
+        assert parse_opts(["--batch="]).mode == "bad"
+        assert parse_opts(["--not-a-flag"]).mode == "bad"
+        assert parse_opts(["--max-bytes=99"]).max_bytes == 99u64
+        assert parse_opts(["--json-output"]).json
+        let co: Opts = parse_opts(["--no-cache", "--cache-stats", "--cache=/tmp/bwc"])
+        assert co.no_cache && co.cache_stats && co.cache_dir == "/tmp/bwc"
+        let cd: Opts = parse_opts(["."])
+        assert !cd.no_cache && !cd.cache_stats && cd.cache_dir == ""
+        assert parse_opts(["--cache="]).mode == "bad"
+        let _bad: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+    }
+}
+

@@ -270,17 +270,17 @@ edits, agent configs remains future work.
 
 Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT syntax parser):
 
-- `src/core/lex.blood`, `src/core/parse.blood`, `src/core/parse_exact.blood`, `vendor/blood-syntax/**` — exact-first
+- `src/core/lex.blood`, `src/core/parse.blood`, `src/core/parse_exact.blood` + `parse_exact/{syntax,types,expr,item}.blood`, `vendor/blood-syntax/**` — exact-first
   Blood parser with M0 fallback, byte spans, attrs, docs, receiver/owner hints.
 - `src/core/manifest.blood` — pure-data `package.blood`/`workspace.blood` reader (names, entries, deps, members).
 - `src/core/index.blood` — tiered resolution with manifest ownership (same file → namespace → owner
   type → package/workspace → all), `external` vs `unresolved` split, edge provenance and weights,
   weighted + personalized PageRank, `amb` counts, Blood-aligned test planner (`blood_test_plan`),
   core queries.
-- `src/core/query.blood` — outline, tree, path, connect, around, uses, exemplar, classic pack-task,
-  metrics, quality-panel, affected, from-trace.
-- `src/core/budget.blood` — row-shaped map/`--for` (`--max-tokens`), signature pack, skeleton, detail,
-  explain-rank, quota-governed pack-task v2.
+- `src/core/query.blood` + `query/{graph,context,task,quality,trace}.blood` — outline, tree, path,
+  connect, around, uses, exemplar, classic pack-task, metrics, quality-panel, affected, from-trace.
+- `src/core/budget.blood` + `budget/{packs,task_pack}.blood` — row-shaped map/`--for`
+  (`--max-tokens`), signature pack, skeleton, detail, explain-rank, quota-governed pack-task v2.
 - `src/core/insights.blood` — pure `--deps`, `--external-surface`, `--skipped`, `--graph-query`;
   `src/host/doctor.blood` adds the git-aware `--doctor` checks.
 - `src/core/clones.blood`, `src/core/slice.blood`, `src/core/recall.blood`, `src/core/lego.blood`, `src/core/docdrift.blood`,
@@ -307,17 +307,17 @@ Verification with Blood 0.0.25 (current wave snapshot):
 
 - `blood check .` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 151 tests passed, 0 failed across
-  24 test files (exact/M0 differential, manifests, cache format/self-heal, shaping/budget, new
+  28 test files (exact/M0 differential, manifests, cache format/self-heal, shaping/budget, new
   analysis verbs, temp-git-repo history, validated edits, MCP stdio capture, batch, optimization
   regressions, host CLI capture; pure core tests use no host capabilities)
 - `blood lint .` (or each package `bleedwire`, `bleedwire.host`, `bleedwire.mcp`, `blood-syntax`)
   → 0 findings
 - release build `--release --opt 3 --lto full` → one ~3.4 MB binary
-- self-dogfood on `src --exclude=vendor/blood-syntax` (60 indexed files: 57 parsed sources plus
-  3 package manifests, including 24 test files; the vendored parser package lives outside `src/`):
-  1,177 printable symbols, 2,584 edges, 1,432 unresolved, 5,615 external, 0 ambiguous, 0 capped;
+- self-dogfood on `src --exclude=vendor/blood-syntax` (75 indexed files: 72 parsed sources plus
+  3 package manifests, including 28 test files; the vendored parser package lives outside `src/`):
+  1,177 printable symbols, 2,584 edges, 1,473 unresolved, 5,574 external, 0 ambiguous, 0 capped;
   `--dead-code` 0; `--doc-drift` 45 candidates; `--clones` 55 groups; cache cold→warm
-  round-trip (57 misses/stores → 57 hits) produces byte-identical stdout.
+  round-trip (72 misses/stores → 72 hits) produces byte-identical stdout.
 
 Historical measurements below predate the cache and newer verbs (re-measure before citing as
 current release numbers; see `docs/RELEASE.md` for the benchmark template). They were taken on
