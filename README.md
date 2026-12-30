@@ -1,7 +1,7 @@
 # bleedwire
 
 A ripwire-style code map and change-safety toolkit for **Blood source trees**, written in pure
-**Blood** (0.0.26). One binary, no daemon, no network server, no network, no telemetry, Blood-only.
+**Blood** (0.0.28). One binary, no daemon, no network server, no network, no telemetry, Blood-only.
 
 Documentation:
 
@@ -20,7 +20,7 @@ Documentation:
 
 ```sh
 export BLOOD_CC="$(command -v clang)"   # clang required by the Blood toolchain
-blood check .                            # workspace: all packages, Blood 0.0.26
+blood check .                            # workspace: all packages, Blood 0.0.28
 BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 151 tests, fresh
 blood lint bleedwire                     # 0 lint findings (also lint bleedwire.host,
                                          # bleedwire.mcp, blood-syntax, or `blood lint .`)
@@ -133,7 +133,7 @@ Batch mode uses `1` for any errored line (unknown verb, missing definition, or `
 
 ## Layout
 
-The repository is a Blood workspace (`workspace.blood`, `toolchain: "0.0.26"`) with four
+The repository is a Blood workspace (`workspace.blood`, `toolchain: "0.0.28"`) with four
 packages and a one-way dependency DAG:
 `blood-syntax` (vendored, `caps: []`) ← `bleedwire` core (`caps: []`) ←
 `bleedwire.mcp` (`caps: [.Stdio]`) ← `bleedwire.host` (`caps: [.Fs, .Stdio, .Env, .Process]`,
@@ -209,5 +209,5 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   quality snapshot/delta, actual edit verbs, batch, `--doctor`, `--skipped`, and cache flags are
   CLI-only. No HTTP transport, auth, pagination, or tool annotations.
 - **quality-delta** compares only against this tool's deterministic snapshot format (v1).
-- **Tests/behavior:** 151 tests pass with Blood 0.0.26 across 28 test files (`blood lint .` or
+- **Tests/behavior:** 151 tests pass with Blood 0.0.28 across 28 test files (`blood lint .` or
   each package name reports 0 findings).
