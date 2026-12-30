@@ -1,0 +1,67 @@
+# Deploy the static marketing site in site/ to GitHub Pages.
+#
+# One-time setup in the repository:
+#   Settings -> Pages -> Build and deployment -> Source: GitHub Actions
+# (or run: gh api -X POST repos/raythurman2386/bleedwire/pages -f build_type=workflow)
+#
+# After that, every push to main that touches site/ (or this workflow), plus
+# manual runs from the Actions tab, publishes:
+#   https://raythurman2386.github.io/bleedwire/
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check static site
+        run: |
+          set -euo pipefail
+          test -f site/index.html
+          test -f site/styles.css
+          test -f site/app.js
+          test -f site/assets/favicon.svg
+          test -f site/assets/card.png
+          test -f site/assets/fonts/Anton-400.woff2
+          test -f site/assets/fonts/IBMPlexMono-400.woff2
+          test -f site/assets/fonts/IBMPlexMono-500.woff2
+          test -f site/assets/fonts/IBMPlexMono-600.woff2
+          ! grep -RIn 'src="https\?://' site/index.html
+          ! grep -RIn 'href="https\?://[^"]*\.css' site/index.html
+          echo "site ok"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

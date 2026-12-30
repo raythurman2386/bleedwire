@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bleedwire: a code map for Blood source trees</title>
+<meta name="description" content="bleedwire is a ripwire-style ranked code map and change-safety toolkit for Blood source trees, written in pure Blood. one binary, 38 read-only MCP tools, no daemon, no network, no telemetry.">
+<meta name="theme-color" content="#090909">
+<link rel="canonical" href="https://raythurman2386.github.io/bleedwire/">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="bleedwire">
+<meta property="og:url" content="https://raythurman2386.github.io/bleedwire/">
+<meta property="og:title" content="bleedwire: a code map for Blood source trees">
+<meta property="og:description" content="a stupidly fast, honest, edit-aware code map for Blood. pure Blood, one binary, no network.">
+<meta property="og:image" content="https://raythurman2386.github.io/bleedwire/assets/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="bleedwire — a code map for Blood source trees">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://raythurman2386.github.io/bleedwire/assets/card.png">
+<link rel="stylesheet" href="styles.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"bleedwire","description":"a ripwire-style ranked code map and change-safety toolkit for Blood source trees, written in pure Blood.","url":"https://github.com/raythurman2386/bleedwire","codeRepository":"https://github.com/raythurman2386/bleedwire","programmingLanguage":"Blood","license":"https://opensource.org/licenses/MIT"}</script>
+</head>
+<body>
+<a class="skip" href="#main">skip to content</a>
+
+<!-- inline SVG ink filters, reused by the wordmark and the red stamps -->
+<svg width="0" height="0" class="ink-defs" aria-hidden="true" focusable="false">
+  <filter id="bs-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"></feTurbulence>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+  </filter>
+  <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+  </filter>
+  <filter id="bs-stamp-ink-2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="19" result="n"></feTurbulence>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+  </filter>
+  <filter id="bs-stamp-ink-3" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="31" result="n"></feTurbulence>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+  </filter>
+  <filter id="bs-stamp-ink-4" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="43" result="n"></feTurbulence>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+  </filter>
+</svg>
+
+<div class="grain" aria-hidden="true"></div>
+<div class="grain paper" aria-hidden="true"></div>
+
+<nav class="corner" aria-label="primary">
+  <a class="corner-btn" href="https://github.com/raythurman2386/bleedwire/blob/main/CHANGELOG.md" target="_blank" rel="noopener">changelog</a>
+  <span class="corner-rule" aria-hidden="true"></span>
+  <a class="corner-btn" href="https://github.com/raythurman2386/bleedwire" target="_blank" rel="noopener">github <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+</nav>
+
+<main id="main" class="page">
+
+  <!-- ============================== HERO ============================== -->
+  <header id="top" class="hero">
+    <div class="ink-field" aria-hidden="true"><canvas id="wirefield"></canvas></div>
+
+    <div class="lockup-wrap">
+      <div class="lockup" role="img" aria-label="bleedwire">
+        <svg class="drop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true">
+          <path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"></path>
+        </svg>
+        <span class="wordmark" aria-hidden="true">bleedwire</span>
+      </div>
+    </div>
+
+    <h1 class="sr-only">bleedwire: a code map for Blood source trees</h1>
+
+    <div class="hero-sub">
+      <p class="hero-lead">
+        a <a class="stamp" href="#proof">stupidly fast</a> code map for <a class="stamp" href="https://blood-lang.org" target="_blank" rel="noopener">Blood</a> source trees.<br>
+        <a class="stamp" href="#map">graph-ranked</a>, <a class="stamp" href="#honest">honest</a>, <a class="stamp" href="#safety">edit-aware</a>.<br>
+        one binary. no daemon. no network. no telemetry.
+      </p>
+
+      <p class="hero-warning"><strong>early 0.1.0.</strong> resolution is heuristic and edit checks are syntax-only. build from source on Blood 0.0.28.</p>
+
+      <div class="install" data-tabs>
+        <div class="install-bar">
+          <div class="tabs" role="tablist" aria-label="Start with an agent or a terminal">
+            <button class="tab" role="tab" id="start-tab-agent" aria-controls="start-panel-agent" aria-selected="true" tabindex="0">agent</button>
+            <button class="tab" role="tab" id="start-tab-terminal" aria-controls="start-panel-terminal" aria-selected="false" tabindex="-1">terminal</button>
+          </div>
+        </div>
+        <div class="tab-panels">
+          <div class="tab-panel" role="tabpanel" id="start-panel-agent" aria-labelledby="start-tab-agent">
+            <button type="button" class="command start-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.28, and read README.md before using it." aria-label="Copy the setup prompt for a coding agent">
+              <span class="cmd-text">Set up bleedwire from <span class="url">https://github.com/<wbr>raythurman2386/<wbr>bleedwire</span>, build it from source on Blood 0.0.28, and read README.md before using it.</span>
+              <span class="copy">copy</span>
+            </button>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="start-panel-terminal" aria-labelledby="start-tab-terminal" hidden>
+            <button type="button" class="command start-command terminal-command" data-copy="git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire&#10;export BLOOD_CC=&quot;$(command -v clang)&quot;&#10;blood check . &amp;&amp; blood test . --all-reaching&#10;blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire&#10;./target/bleedwire . --top-k=10" aria-label="Copy the terminal commands">
+              <span class="cmd-text"><span class="prompt">$</span> git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire<br>
+              <span class="prompt">$</span> export BLOOD_CC="$(command -v clang)"<br>
+              <span class="prompt">$</span> blood check . &amp;&amp; blood test . --all-reaching<br>
+              <span class="prompt">$</span> blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire<br>
+              <span class="prompt">$</span> ./target/bleedwire . --top-k=10</span>
+              <span class="copy">copy</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <a class="star-link" href="https://github.com/raythurman2386/bleedwire" target="_blank" rel="noopener" aria-label="Star bleedwire on GitHub">
+          <span class="star-gem" aria-hidden="true">
+            <svg viewBox="0 0 100 100" aria-hidden="true">
+              <defs>
+                <linearGradient id="star-ruby" x2=".4" y2="1">
+                  <stop stop-color="#ff7c83"></stop><stop offset=".46" stop-color="#ff1739"></stop><stop offset="1" stop-color="#80031f"></stop>
+                </linearGradient>
+              </defs>
+              <g transform="rotate(7 50 50)" stroke-linejoin="round">
+                <path fill="url(#star-ruby)" stroke="#ed2344" stroke-width="3" d="M50 19 59 39 81 41 64 56 69 78 50 67 31 78 36 56 19 41 41 39Z"></path>
+                <path fill="#860322" d="M50 19 59 39 50 51 81 41 64 56 50 51 69 78 50 67 50 51 31 78 36 56 50 51 19 41 41 39 50 51Z"></path>
+                <path fill="none" stroke="#ffddd4" stroke-width="2.3" stroke-linecap="round" d="M47 27 41 40 26 42"></path>
+              </g>
+            </svg>
+          </span>
+          Star on GitHub
+        </a>
+        <a class="action-link" href="https://github.com/raythurman2386/bleedwire#readme" target="_blank" rel="noopener">read the docs <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+        <a class="action-link" href="https://blood-lang.org" target="_blank" rel="noopener">blood lang <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============================== PROOF ============================== -->
+  <section id="proof" class="band" aria-labelledby="proof-h">
+    <div class="rail">
+      <h2 id="proof-h">really honest</h2>
+      <p>no hand-picked demo repo. numbers are from running bleedwire 0.1.0 on its own tree or its release checks.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/DOGFOOD.md" target="_blank" rel="noopener">self-scan report <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="headline-stack">
+        <p><span class="stamp">0 ambiguous</span> edges on its own 1,182-symbol graph.</p>
+        <p><span class="stamp">38 tools</span> read-only stdio MCP, same renderers as the CLI.</p>
+        <p><span class="stamp">151 tests</span> across 28 test files. 0 lint findings on Blood 0.0.28.</p>
+        <p><span class="stamp">3.4 MB</span> one release binary. no daemon, no network, no telemetry.</p>
+      </div>
+
+      <div class="demo-board" data-tabs>
+        <div class="chart-head">
+          <div class="tabs chart-tabs" role="tablist" aria-label="Self-scan outputs">
+            <button class="tab" role="tab" id="proof-tab-map" aria-controls="proof-panel-map" aria-selected="true" tabindex="0">map</button>
+            <button class="tab" role="tab" id="proof-tab-metrics" aria-controls="proof-panel-metrics" aria-selected="false" tabindex="-1">metrics</button>
+            <button class="tab" role="tab" id="proof-tab-doctor" aria-controls="proof-panel-doctor" aria-selected="false" tabindex="-1">doctor</button>
+            <button class="tab" role="tab" id="proof-tab-gate" aria-controls="proof-panel-gate" aria-selected="false" tabindex="-1">test-gate</button>
+          </div>
+          <span class="board-run">./target/bleedwire . --exclude=vendor/blood-syntax</span>
+        </div>
+
+        <div class="tab-panels terminal">
+          <div class="tab-panel" role="tabpanel" id="proof-panel-map" aria-labelledby="proof-tab-map">
+<pre class="term-out"><span class="c-dim">&lt;!-- ranked map, top 5, excerpt --&gt;</span>
+<span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'76'</span> symbols=<span class="c-gold">'1182'</span>
+   edges=<span class="c-gold">'2594'</span> unresolved=<span class="c-gold">'1482'</span> external=<span class="c-gold">'5605'</span>
+   ambiguous=<span class="c-gold">'0'</span> capped=<span class="c-gold">'0'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:453'</span> k=<span class="c-gold">'0.0069'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'xml_escape'</span>  p=<span class="c-gold">'src/core/render.blood:6'</span>   k=<span class="c-gold">'0.0049'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0042'</span> vis=<span class="c-gold">'priv'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 3 more rows</span>
+<span class="c-red">&lt;/r&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="proof-panel-metrics" aria-labelledby="proof-tab-metrics" hidden>
+<pre class="term-out"><span class="c-dim">$ ./target/bleedwire . --metrics --json</span>
+{
+  <span class="c-gold">"defs"</span>: <span class="c-white">1182</span>, <span class="c-gold">"lines"</span>: <span class="c-white">20853</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">5272</span>,
+  <span class="c-gold">"counts_floor"</span>: <span class="c-white">1</span>,
+  <span class="c-gold">"by_kind"</span>: [
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"const"</span>,  <span class="c-gold">"defs"</span>: <span class="c-white">35</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">35</span>,    <span class="c-gold">"complexity"</span>: <span class="c-white">5</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"fn"</span>,     <span class="c-gold">"defs"</span>: <span class="c-white">906</span>, <span class="c-gold">"lines"</span>: <span class="c-white">15794</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">4641</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"struct"</span>, <span class="c-gold">"defs"</span>: <span class="c-white">90</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">638</span>,   <span class="c-gold">"complexity"</span>: <span class="c-white">8</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"test"</span>,   <span class="c-gold">"defs"</span>: <span class="c-white">151</span>, <span class="c-gold">"lines"</span>: <span class="c-white">4386</span>,  <span class="c-gold">"complexity"</span>: <span class="c-white">618</span> }
+  ]
+}</pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="proof-panel-doctor" aria-labelledby="proof-tab-doctor" hidden>
+<pre class="term-out"><span class="c-dim">&lt;!-- 10 checks, excerpt --&gt;</span>
+<span class="c-red">&lt;doctor</span> root=<span class="c-gold">'.'</span> check_count=<span class="c-gold">'10'</span> ok=<span class="c-gold">'8'</span> warn=<span class="c-gold">'0'</span> info=<span class="c-gold">'2'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'files_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'76 source files indexed'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'symbols_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'1677 definitions indexed (1182 printable symbols)'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'edges'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'2594 resolved call edges'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'dead_defs'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'0 unreferenced private functions'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 6 more checks, 0 warnings</span>
+<span class="c-red">&lt;/doctor&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="proof-panel-gate" aria-labelledby="proof-tab-gate" hidden>
+<pre class="term-out"><span class="c-dim">$ ./target/bleedwire . --test-gate=parse_opts</span>
+<span class="c-red">&lt;test-gate</span> of=<span class="c-gold">'parse_opts'</span> count=<span class="c-gold">'4'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span> p=<span class="c-gold">'src/host/cli_tests.blood:6'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: edit apply writes through MemFs and ambiguous targets are refused'</span> p=<span class="c-gold">'src/host/dispatch_tests.blood:79'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 2 more tests</span>
+<span class="c-red">&lt;/test-gate&gt;</span>
+
+<span class="c-red">exit 4</span> <span class="c-dim">— tests to run</span></pre>
+          </div>
+        </div>
+        <p class="board-caption" role="status">1,182 symbols. 2,594 call edges. 0 ambiguous, 0 capped. the 1,482 unresolved refs are disclosed, not hidden.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== MAP ============================== -->
+  <section id="map" class="band" aria-labelledby="map-h">
+    <div class="rail">
+      <h2 id="map-h">map first</h2>
+      <p>one command answers what to read next. ranked by weighted PageRank, shaped to a budget, and disclosed when the graph doesn't know.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/COMMANDS.md" target="_blank" rel="noopener">command reference <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="explorer" data-tabs>
+        <div class="chart-head">
+          <div class="tabs chart-tabs" role="tablist" aria-label="Bleedwire queries">
+            <button class="tab" role="tab" id="map-tab-for" aria-controls="map-panel-for" aria-selected="true" tabindex="0">--for</button>
+            <button class="tab" role="tab" id="map-tab-impact" aria-controls="map-panel-impact" aria-selected="false" tabindex="-1">--impact</button>
+            <button class="tab" role="tab" id="map-tab-budget" aria-controls="map-panel-budget" aria-selected="false" tabindex="-1">--max-tokens</button>
+            <button class="tab" role="tab" id="map-tab-pack" aria-controls="map-panel-pack" aria-selected="false" tabindex="-1">--pack-task</button>
+          </div>
+          <span class="board-run">real excerpts · ./target/bleedwire . --exclude=vendor/blood-syntax</span>
+        </div>
+
+        <div class="tab-panels terminal">
+          <div class="tab-panel" role="tabpanel" id="map-panel-for" aria-labelledby="map-tab-for">
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --for='parse Blood source' --top-k=5</div>
+<pre class="term-out"><span class="c-red">&lt;for</span> task=<span class="c-gold">'parse Blood source'</span> top_k=<span class="c-gold">'5'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0086'</span> sig=<span class="c-gold">'fn ex_walk_expr(tree: blood.Surface, mut st: ExactState, id: blood.SurfaceExprId)'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr_kind'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:307'</span> k=<span class="c-gold">'0.0075'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'parse_source_exact'</span> p=<span class="c-gold">'src/core/parse_exact.blood:26'</span> k=<span class="c-gold">'0.0035'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 2 more rows</span>
+<span class="c-red">&lt;/for&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="map-panel-impact" aria-labelledby="map-tab-impact" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --impact=parse_opts --depth=1</div>
+<pre class="term-out"><span class="c-red">&lt;impact</span> of=<span class="c-gold">'parse_opts'</span> defs=<span class="c-gold">'1'</span> count=<span class="c-gold">'7'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'run_cli_with_cache'</span> p=<span class="c-gold">'src/host/main.blood:24'</span> depth=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'mt_capture_modes'</span> p=<span class="c-gold">'src/host/main_tests.blood:12'</span> depth=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span> p=<span class="c-gold">'src/host/cli_tests.blood:6'</span> depth=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 4 more callers</span>
+<span class="c-red">&lt;/impact&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="map-panel-budget" aria-labelledby="map-tab-budget" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --max-tokens=260 --top-k=5</div>
+<pre class="term-out"><span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'76'</span> symbols=<span class="c-gold">'1182'</span> edges=<span class="c-gold">'2594'</span>
+   est_tokens=<span class="c-gold">'228'</span> max_tokens=<span class="c-gold">'260'</span> fit_bytes=<span class="c-gold">'598'</span>
+   shown=<span class="c-gold">'3'</span> withheld=<span class="c-gold">'2'</span> total=<span class="c-gold">'5'</span> over_ceiling=<span class="c-gold">'0'</span>
+   counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:453'</span> k=<span class="c-gold">'0.0069'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'xml_escape'</span> p=<span class="c-gold">'src/core/render.blood:6'</span> k=<span class="c-gold">'0.0049'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0042'</span> vis=<span class="c-gold">'priv'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;/r&gt;</span>
+
+<span class="c-dim">whole rows omitted · never a mid-document cut · exit 3 if rows are withheld</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="map-panel-pack" aria-labelledby="map-tab-pack" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --pack-task='parse Blood source' --max-bytes=900</div>
+<pre class="term-out"><span class="c-red">&lt;pack-task</span> schema=<span class="c-gold">'bleedwire.pack-task/v2'</span> task=<span class="c-gold">'parse Blood source'</span>
+   bytes_used=<span class="c-gold">'873'</span> bytes_limit=<span class="c-gold">'900'</span> est_tokens=<span class="c-gold">'379'</span>
+   quotas=<span class="c-gold">'sigs:45,callers:20,tests:8,bodies:25,reserve:2'</span>
+   symbols_total=<span class="c-gold">'1031'</span> sigs_shown=<span class="c-gold">'1'</span> sigs_capped=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;sigs</span> shown=<span class="c-gold">'1'</span> total=<span class="c-gold">'1031'</span> capped=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;m</span> r=<span class="c-gold">'1'</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0086'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;/sigs&gt;</span>
+<span class="c-red">&lt;/pack-task&gt;</span></pre>
+          </div>
+        </div>
+        <p class="board-caption">excerpts from the same self-scan. <code>--max-tokens</code> shapes only <code>map</code> and <code>--for</code>; <code>--pack-task</code> has its own 16,000-byte budget (sigs 45% · callers 20% · tests 8% · bodies 25% · reserve 2%).</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature">
+          <h3><code>--for='task words'</code></h3>
+          <p>lexical seeds (name ×4, doc ×2, signature ×1, path ×1) drive a personalized weighted PageRank. default top 25.</p>
+        </article>
+        <article class="feature">
+          <h3><code>--pack-task='task'</code></h3>
+          <p>a quota-governed context bundle with signatures, callers, tests, and bodies — or a marker document when the header alone is over budget.</p>
+        </article>
+        <article class="feature">
+          <h3><code>--max-tokens=N</code></h3>
+          <p>whole rows omitted, never cut mid-document. <code>shown</code>, <code>withheld</code>, <code>over_ceiling</code> and exit 3 keep the budget honest.</p>
+        </article>
+        <article class="feature">
+          <h3><code>--defs</code> · <code>--callers</code> · <code>--impact</code></h3>
+          <p>name a symbol, get its definition, one-hop callers, or the full transitive blast radius. also <code>--callees</code>, <code>--uses</code>, <code>--around</code>, <code>--expand</code>.</p>
+        </article>
+        <article class="feature">
+          <h3><code>--path='A-&gt;B'</code> · <code>--graph-query</code></h3>
+          <p>BFS over the same adjacency, or a tiny query grammar: <code>callers(NAME)</code>, <code>impact(NAME,2)</code>, <code>path(A,B)</code>, <code>dead()</code>, <code>defs(SUBSTR)</code>.</p>
+        </article>
+        <article class="feature">
+          <h3><code>--outline</code> · <code>--skeleton</code> · <code>--exemplar</code></h3>
+          <p>shape the whole tree, read ranked signatures, or pull existing code worth imitating. <code>--detail</code> and <code>--explain-rank</code> show the working.</p>
+        </article>
+      </div>
+      <p class="also">also on the CLI: <code>--recall=QUERY --docs-dir=DIR</code> · <code>--lego=NAME</code> · <code>--from-trace=FILE</code> · <code>--quality-panel</code> · <code>--clones</code> · <code>--slice='FUNC VAR'</code> · <code>--deps</code> · <code>--external-surface</code> · <code>--doc-drift</code> · <code>--arch=FILE</code></p>
+    </div>
+  </section>
+
+  <!-- ============================== SAFETY ============================== -->
+  <section id="safety" class="band" aria-labelledby="safety-h">
+    <div class="rail">
+      <h2 id="safety-h">change safely</h2>
+      <p>dry-run by default. edits are span-exact and parsed before anything is written — syntax only, so run <code>blood check</code> after.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/README.md#use" target="_blank" rel="noopener">edit verbs <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="explorer" data-tabs>
+        <div class="chart-head">
+          <div class="tabs chart-tabs" role="tablist" aria-label="Change-safety commands">
+            <button class="tab" role="tab" id="safe-tab-check" aria-controls="safe-panel-check" aria-selected="true" tabindex="0">--edit-check</button>
+            <button class="tab" role="tab" id="safe-tab-safety" aria-controls="safe-panel-safety" aria-selected="false" tabindex="-1">--edit-safety</button>
+            <button class="tab" role="tab" id="safe-tab-gate" aria-controls="safe-panel-gate" aria-selected="false" tabindex="-1">--test-gate</button>
+            <button class="tab" role="tab" id="safe-tab-reject" aria-controls="safe-panel-reject" aria-selected="false" tabindex="-1">parse-rejected</button>
+          </div>
+          <span class="board-run">real excerpts · ./target/bleedwire . --exclude=vendor/blood-syntax</span>
+        </div>
+
+        <div class="tab-panels terminal">
+          <div class="tab-panel" role="tabpanel" id="safe-panel-check" aria-labelledby="safe-tab-check">
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --edit-check=parse_opts</div>
+<pre class="term-out"><span class="c-red">&lt;edit-check</span> of=<span class="c-gold">'parse_opts'</span> p=<span class="c-gold">'src/host/cli.blood'</span> line=<span class="c-gold">'214'</span> end_line=<span class="c-gold">'252'</span>
+   params=<span class="c-gold">'1'</span> params_known=<span class="c-gold">'1'</span> sig_missing=<span class="c-gold">'0'</span> count=<span class="c-gold">'7'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;callers-to-recheck</span> count=<span class="c-gold">'7'</span> arity_checked=<span class="c-gold">'0'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;caller</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span> p=<span class="c-gold">'src/host/cli_tests.blood'</span> line=<span class="c-gold">'6'</span> in_test_file=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;caller</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'run_cli_with_cache'</span> p=<span class="c-gold">'src/host/main.blood'</span> line=<span class="c-gold">'24'</span> in_test_file=<span class="c-gold">'0'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 5 more callers, with exact call-site line lists</span>
+<span class="c-red">&lt;/edit-check&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="safe-panel-safety" aria-labelledby="safe-tab-safety" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --edit-safety=parse_opts</div>
+<pre class="term-out"><span class="c-red">&lt;edit-safety</span> of=<span class="c-gold">'parse_opts'</span> t=<span class="c-gold">'fn'</span> p=<span class="c-gold">'src/host/cli.blood'</span> line=<span class="c-gold">'214'</span>
+   end_line=<span class="c-gold">'252'</span> has_callers=<span class="c-gold">'7'</span> is_pub=<span class="c-gold">'0'</span> tested_by=<span class="c-gold">'8'</span>
+   dead_candidate=<span class="c-gold">'0'</span> count=<span class="c-gold">'1'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="safe-panel-gate" aria-labelledby="safe-tab-gate" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --test-gate=parse_opts --all-reaching</div>
+<pre class="term-out"><span class="c-red">&lt;test-gate</span> of=<span class="c-gold">'parse_opts'</span> count=<span class="c-gold">'8'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: cache flags, run_cli_with_cache default/dir/no-cache, and output byte identity'</span>
+   p=<span class="c-gold">'src/host/cache_io_tests.blood:255'</span> hops=<span class="c-gold">'2'</span>
+   path=<span class="c-gold">'... -&gt; run_cli_with_cache -&gt; parse_opts'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span>
+   p=<span class="c-gold">'src/host/cli_tests.blood:6'</span><span class="c-red">/&gt;</span>
+<span class="c-dim">... 6 more tests, with shortest witness paths</span>
+<span class="c-red">&lt;/test-gate&gt;</span>
+
+<span class="c-red">exit 4</span> <span class="c-dim">— 8 tests to run</span></pre>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="safe-panel-reject" aria-labelledby="safe-tab-reject" hidden>
+            <div class="cmd-line"><span class="prompt">$</span> printf 'fn parse_opts(args: Vec&lt;str&gt;) -&gt; Opts {\n' | ./target/bleedwire . --replace-symbol-body=parse_opts --edit-payload=-</div>
+<pre class="term-out"><span class="c-red">&lt;edit</span> error=<span class="c-red">'parse-rejected'</span> detail=<span class="c-gold">'parse-rejected'</span> diff=<span class="c-gold">'--- src/host/cli.blood</span>
+<span class="c-gold">+++ src/host/cli.blood</span>
+<span class="c-gold">@@ -214,39 +214,1 @@</span>
+<span class="c-gold">-priv fn parse_opts(args: Vec&lt;str&gt;) -&gt; Opts needs { std.sys.Stdio } {</span>
+<span class="c-gold">-    let o: Opts = Opts { root: ".", ... }</span>
+<span class="c-dim">... 80-line diff preview cap</span>
+<span class="c-white">nothing written. dry-run is the default.</span></pre>
+          </div>
+        </div>
+        <p class="board-caption">a rejected payload never reaches disk. add <code>--apply</code> to write; it is non-atomic and has no backup, so commit first.</p>
+      </div>
+
+      <div class="feature-grid three">
+        <article class="feature">
+          <h3>edit verbs</h3>
+          <p><code>--replace-symbol-body</code>, <code>--insert-before-symbol</code>, <code>--insert-after-symbol</code>, <code>--safe-delete</code>. ambiguous targets and missing payloads refuse.</p>
+        </article>
+        <article class="feature">
+          <h3>quality gates</h3>
+          <p><code>--quality-snapshot=FILE</code> then <code>--quality-delta=FILE</code> exits 2 when metrics worsened. <code>--arch=FILE</code> exits 2 on a denied call edge.</p>
+        </article>
+        <article class="feature">
+          <h3>git history</h3>
+          <p><code>--hotspots</code>, <code>--cochange=PATH</code>, <code>--owners=PATH</code>, <code>--pr-context=BASE</code>. last 500 commits for churn, 300 for co-change.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== HONEST ============================== -->
+  <section id="honest" class="band" aria-labelledby="honest-h">
+    <div class="rail">
+      <h2 id="honest-h">honest by construction</h2>
+      <p>a zero means <em>none found</em>, never <em>none exists</em>. every answer carries its own uncertainty in the XML or JSON.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/SECURITY.md" target="_blank" rel="noopener">threat model <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <dl class="ledger">
+        <div class="ledger-row">
+          <dt><code>counts_floor='1'</code></dt>
+          <dd>counts are call-graph floors. a zero means none found, never none exists.</dd>
+        </div>
+        <div class="ledger-row">
+          <dt><code>unresolved='1482'</code></dt>
+          <dd>in-tree evidence, no resolved call edge. reported as a floor, not an error.</dd>
+        </div>
+        <div class="ledger-row">
+          <dt><code>external='5605'</code></dt>
+          <dd>calls matching std, builtins, or manifest deps by qualifier heuristic — not type-checked.</dd>
+        </div>
+        <div class="ledger-row">
+          <dt><code>ambiguous='0'</code> · <code>amb='K'</code></dt>
+          <dd>fan-out split across candidates is reported per symbol. never silently guessed.</dd>
+        </div>
+        <div class="ledger-row">
+          <dt><code>capped='0'</code></dt>
+          <dd>references truncated at the fan-out cap of 16 are counted, not dropped.</dd>
+        </div>
+        <div class="ledger-row">
+          <dt><code>shown</code> · <code>withheld</code> · <code>over_ceiling</code></dt>
+          <dd>budget shaping discloses exactly what was left out, and exits 3.</dd>
+        </div>
+      </dl>
+
+      <div class="exit-strip" aria-label="Exit codes">
+        <span><b>0</b> answer</span>
+        <span><b>1</b> refusal / no match / git error</span>
+        <span><b>2</b> bad usage / quality debt / arch violation</span>
+        <span><b>3</b> budget withheld rows</span>
+        <span><b>4</b> test gate found tests</span>
+      </div>
+
+      <p class="determinism">deterministic XML and JSON: byte-identical across flag spellings, repeated runs, cache hits, and a corrupted cache entry. same tree in, same bytes out.</p>
+    </div>
+  </section>
+
+  <!-- ============================== BUILT IN BLOOD ============================== -->
+  <section id="built" class="band" aria-labelledby="built-h">
+    <div class="rail">
+      <h2 id="built-h">built in blood</h2>
+      <p>pure Blood 0.0.28. a capability-isolated core, a thin host, and the compiler's own syntax parser vendored under MIT.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/RESEARCH.md" target="_blank" rel="noopener">design notes <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="dag" role="img" aria-label="Four-package dependency DAG: blood-syntax vendored parser, then bleedwire pure core, then bleedwire.mcp stdio server, then bleedwire.host CLI entry.">
+        <div class="dag-node">
+          <span class="dag-caps">caps: [] · MIT</span>
+          <strong>blood-syntax</strong>
+          <span class="dag-role">vendored compiler syntax parser · 28 files + 2 shims · fallback scanner on rejected files</span>
+        </div>
+        <span class="dag-arrow" aria-hidden="true">←</span>
+        <div class="dag-node core">
+          <span class="dag-caps">caps: []</span>
+          <strong>bleedwire</strong>
+          <span class="dag-role">pure core: parse, resolve, graph, rank, queries, edits, cache codec, render</span>
+        </div>
+        <span class="dag-arrow" aria-hidden="true">←</span>
+        <div class="dag-node">
+          <span class="dag-caps">caps: [.Stdio]</span>
+          <strong>bleedwire.mcp</strong>
+          <span class="dag-role">newline-delimited JSON-RPC 2.0 · 38 read-only tools · 4 MiB line bound</span>
+        </div>
+        <span class="dag-arrow" aria-hidden="true">←</span>
+        <div class="dag-node">
+          <span class="dag-caps">caps: [.Fs, .Stdio, .Env, .Process]</span>
+          <strong>bleedwire.host</strong>
+          <span class="dag-role">CLI entry <code>bleedwire.main</code> · filesystem crawl, git history, cache I/O</span>
+        </div>
+      </div>
+
+      <div class="fact-grid">
+        <article class="fact">
+          <span class="fact-k">exact parser, with a fallback</span>
+          <p>a Blood parser adapter over the vendored compiler syntax parser produces byte spans, docs, attributes, fields, variants, traits, services, layers, impls, tests and props. malformed files fall back to a structural scanner instead of vanishing.</p>
+        </article>
+        <article class="fact">
+          <span class="fact-k">per-file blake3 parse cache</span>
+          <p>content-hash keyed, strict versioned entries, corrupt entries self-heal, and cached stdout is byte-identical to uncached. <code>--no-cache</code>, <code>--cache=DIR</code>, <code>--cache-stats</code>.</p>
+        </article>
+        <article class="fact">
+          <span class="fact-k">151 tests · 0 lint · MIT</span>
+          <p>tested with Blood 0.0.28 across 28 test files, including pure-core tests with no host capabilities. <code>blood check .</code> clean, <code>blood lint .</code> zero findings.</p>
+        </article>
+        <article class="fact">
+          <span class="fact-k">one binary, no daemon</span>
+          <p>the release build is ~3.4 MB with <code>--release --opt 3 --lto full</code>. no network calls, no telemetry, no runtime to install beyond the binary itself.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== AGENTS ============================== -->
+  <section id="agents" class="band" aria-labelledby="agents-h">
+    <div class="rail">
+      <h2 id="agents-h">give it to your agent</h2>
+      <p>the CLI is primary. batch is 38 verbs over one index. MCP is 38 read-only tools over stdio — no HTTP, no auth, no edits.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/MCP.md" target="_blank" rel="noopener">mcp reference <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="explorer" data-tabs>
+        <div class="chart-head">
+          <div class="tabs chart-tabs" role="tablist" aria-label="Agent integration">
+            <button class="tab" role="tab" id="agent-tab-prompt" aria-controls="agent-panel-prompt" aria-selected="true" tabindex="0">agent prompt</button>
+            <button class="tab" role="tab" id="agent-tab-mcp" aria-controls="agent-panel-mcp" aria-selected="false" tabindex="-1">mcp config</button>
+            <button class="tab" role="tab" id="agent-tab-batch" aria-controls="agent-panel-batch" aria-selected="false" tabindex="-1">batch</button>
+          </div>
+          <span class="board-run">copy, paste, build, map</span>
+        </div>
+
+        <div class="tab-panels terminal">
+          <div class="tab-panel" role="tabpanel" id="agent-panel-prompt" aria-labelledby="agent-tab-prompt">
+            <button type="button" class="command block-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.28, and read README.md and docs/COMMANDS.md before using it." aria-label="Copy the agent setup prompt">
+<pre class="term-out">Set up bleedwire from <span class="c-red">https://github.com/raythurman2386/bleedwire</span>,
+build it from source on <span class="c-white">Blood 0.0.28</span>, and read
+<span class="c-gold">README.md</span> and <span class="c-gold">docs/COMMANDS.md</span> before using it.</pre>
+              <span class="copy">copy</span>
+            </button>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="agent-panel-mcp" aria-labelledby="agent-tab-mcp" hidden>
+            <button type="button" class="command block-command" data-copy='{
+  "mcpServers": {
+    "bleedwire": {
+      "command": "/absolute/path/to/bleedwire",
+      "args": ["/absolute/path/to/repo", "--exclude=vendor/blood-syntax", "--mcp"]
+    }
+  }
+}' aria-label="Copy the MCP server configuration">
+<pre class="term-out">{
+  <span class="c-gold">"mcpServers"</span>: {
+    <span class="c-gold">"bleedwire"</span>: {
+      <span class="c-gold">"command"</span>: <span class="c-red">"/absolute/path/to/bleedwire"</span>,
+      <span class="c-gold">"args"</span>: [<span class="c-red">"/absolute/path/to/repo"</span>, <span class="c-red">"--exclude=vendor/blood-syntax"</span>, <span class="c-red">"--mcp"</span>]
+    }
+  }
+}</pre>
+              <span class="copy">copy</span>
+            </button>
+          </div>
+          <div class="tab-panel" role="tabpanel" id="agent-panel-batch" aria-labelledby="agent-tab-batch" hidden>
+            <button type="button" class="command block-command" data-copy='map
+defs VERSION
+test-gate parse_opts
+quality-panel
+' aria-label="Copy the batch example">
+<pre class="term-out"><span class="c-dim">$ cat queries.txt</span>
+map
+defs VERSION
+test-gate parse_opts
+quality-panel
+
+<span class="c-dim">$ ./target/bleedwire . --batch=queries.txt --json</span>
+<span class="c-gold">{"results":[...]}</span>  <span class="c-dim">— 38 verbs, one index, one process</span></pre>
+              <span class="copy">copy</span>
+            </button>
+          </div>
+        </div>
+        <p class="board-caption">MCP builds the index once at startup. restart after edits. git history, snapshots, edit verbs, batch, doctor and cache flags are CLI-only.</p>
+      </div>
+
+      <div class="chip-row" aria-label="Sample MCP tools">
+        <code>bleedwire_map</code><code>bleedwire_for</code><code>bleedwire_pack_task</code><code>bleedwire_defs</code><code>bleedwire_callers</code><code>bleedwire_impact</code><code>bleedwire_test_gate</code><code>bleedwire_expand</code><code>bleedwire_edit_check_strong</code><code>bleedwire_edit_safety</code><code>bleedwire_quality_panel</code><code>bleedwire_graph_query</code><code>bleedwire_from_trace</code><code>bleedwire_recall</code><code>… 24 more</code>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== GET IT ============================== -->
+  <section id="get" class="band" aria-labelledby="get-h">
+    <div class="rail">
+      <h2 id="get-h">get it</h2>
+      <p>no installer or prebuilt release yet. clone it, build it with Blood 0.0.28 and clang, then point it at your tree.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire" target="_blank" rel="noopener">clone on github <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <button type="button" class="command big-command" data-copy="git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire
+export BLOOD_CC=&quot;$(command -v clang)&quot;
+blood check .
+BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching
+blood lint .
+mkdir -p target
+blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
+./target/bleedwire --version
+./target/bleedwire [PATH] --for='where is the parser' --top-k=10
+./target/bleedwire [PATH] --mcp" aria-label="Copy the build and first-run commands">
+<pre class="term-out"><span class="c-dim"># requirements: Blood 0.0.28 on PATH · clang for BLOOD_CC · git for history verbs</span>
+<span class="prompt">$</span> git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire
+<span class="prompt">$</span> export BLOOD_CC="$(command -v clang)"
+<span class="prompt">$</span> blood check .
+<span class="prompt">$</span> BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching   <span class="c-dim"># 151 passed, 0 failed</span>
+<span class="prompt">$</span> blood lint .                                 <span class="c-dim"># 0 findings</span>
+<span class="prompt">$</span> mkdir -p target
+<span class="prompt">$</span> blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
+<span class="prompt">$</span> ./target/bleedwire --version                 <span class="c-red">bleedwire 0.1.0</span>
+<span class="prompt">$</span> ./target/bleedwire [PATH] --for='where is the parser' --top-k=10
+<span class="prompt">$</span> ./target/bleedwire [PATH] --mcp</pre>
+        <span class="copy">copy</span>
+      </button>
+
+      <div class="req-row">
+        <span><b>blood 0.0.28</b> pinned toolchain</span>
+        <span><b>clang</b> via <code>BLOOD_CC</code></span>
+        <span><b>ubuntu ci</b> clang + lld; macos/windows untested</span>
+        <span><b>mit</b> parser + toolkit</span>
+      </div>
+      <p class="board-caption">full build, release gates, limits and benchmark template live in the repository docs. <a href="https://github.com/raythurman2386/bleedwire/blob/main/docs/RELEASE.md" target="_blank" rel="noopener">release checklist ↗</a></p>
+    </div>
+  </section>
+
+  <!-- ============================== LIMITS ============================== -->
+  <section id="limits" class="band" aria-labelledby="limits-h">
+    <div class="rail">
+      <h2 id="limits-h">limits, disclosed</h2>
+      <p>the parts that are incomplete or heuristic are listed here on purpose. the full list lives in the README.</p>
+      <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/README.md#limits-disclosed" target="_blank" rel="noopener">read the full list <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
+    </div>
+
+    <div class="body">
+      <div class="limits-grid">
+        <article class="limit">
+          <h3>resolution is heuristic</h3>
+          <p>no full type inference, no cross-package visibility enforcement, no compiler K2 store. <code>external</code> vs <code>unresolved</code> is a qualifier, builtin and manifest-dependency heuristic.</p>
+        </article>
+        <article class="limit">
+          <h3>edits are syntax-validated only</h3>
+          <p>the exact parser checks the resulting file, not types. <code>--apply</code> writes the whole file non-atomically with no backup; run <code>blood check</code> and <code>blood test</code> after.</p>
+        </article>
+        <article class="limit">
+          <h3>cache is per-file parse only</h3>
+          <p>no graph or manifest cache, no prune or size cap, no parallel parse, no <code>.gitignore</code> parsing. old cache entries accumulate until removed.</p>
+        </article>
+        <article class="limit">
+          <h3>mcp is read-only and stdio-only</h3>
+          <p>no HTTP, auth, pagination, resources, logging or tool annotations. the index is a startup snapshot; 38 tools, none of them edits.</p>
+        </article>
+        <article class="limit">
+          <h3>budgets are narrow</h3>
+          <p><code>--max-tokens</code> shapes only <code>map</code> and <code>--for</code>. <code>--pack-task</code> has its own 16,000-byte budget; other modes ignore token shaping.</p>
+        </article>
+        <article class="limit">
+          <h3>history is shallow</h3>
+          <p>last 500 commits for churn/hotspots, last 300 for co-change. paths are repo-relative; run from the repo root. <code>--quality-delta</code> only compares its own v1 snapshots.</p>
+        </article>
+        <article class="limit">
+          <h3>analysis is a floor</h3>
+          <p><code>--doc-drift</code>, <code>--clones</code>, <code>--slice</code>, <code>--arch</code>, <code>--recall</code>, <code>--lego</code> and <code>--doctor</code> are labelled heuristics. <code>--test-gate</code> approximates the Blood test planner, not a guarantee.</p>
+        </article>
+        <article class="limit">
+          <h3>no release pipeline yet</h3>
+          <p>tag/publish is manual; no installer, checksums or signed artifacts. pre-1.0 behavior may change, and Blood itself is pre-alpha with no compatibility before 1.0.</p>
+        </article>
+      </div>
+      <p class="also">bleedwire is a source analyzer, not a sandbox. it runs with your privileges, reads in-scope files, and echoes source text in some answers. don't bridge the stdio MCP server to a network without a trusted proxy.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="footer-mark" aria-hidden="true">
+    <svg viewBox="354 297.48 316 450.54" fill="currentColor"><path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"></path></svg>
+  </div>
+  <p class="colophon">©2026 bleedwire contributors · <a href="https://opensource.org/licenses/MIT" target="_blank" rel="noopener">mit</a> · <a href="https://github.com/raythurman2386/bleedwire" target="_blank" rel="noopener">github</a> · <a href="https://github.com/raythurman2386/bleedwire/blob/main/CHANGELOG.md" target="_blank" rel="noopener">changelog</a> · <a href="https://github.com/raythurman2386/bleedwire/tree/main/docs" target="_blank" rel="noopener">docs</a> · <a href="https://github.com/raythurman2386/bleedwire/blob/main/docs/RESEARCH.md" target="_blank" rel="noopener">research</a> · <a href="https://blood-lang.org" target="_blank" rel="noopener">blood-lang.org</a></p>
+  <p class="colophon quiet">built on Blood — a stupidly fast language for building anything.</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
