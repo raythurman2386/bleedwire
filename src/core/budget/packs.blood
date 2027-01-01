@@ -326,58 +326,28 @@ pub fn detail_json(idx: Index, name: str, level: u64) -> str {
 // 4. explain-rank
 
 priv fn bd_explain_method() -> str {
-    "lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)"
+    bm25_method_str()
 }
 
 /// Why-ranked view for the top-k `rank_for(task)` symbols, as XML.
 pub fn explain_rank_xml(idx: Index, task: str, top_k: u64) -> str {
-    let terms: Vec<str> = query_terms(task)
-    let scores: Vec<f64> = rank_for(idx, task)
-    let seeds: Vec<f64> = lexical_weights(idx, task)
-    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let (res, explains) = bm25_explain_for(idx, task, top_k)
     let total: u64 = printable_symbols(idx)
     let out: str = ""
-    out.push("<explain-rank task='${xml_escape(task)}' top_k='${top_k}' shown='${ids.len()}' total='${total}' terms='${xml_escape(bd_join_comma(terms))}' method='${bd_explain_method()}' counts_floor='1'>\n")
-    for ri in 0..ids.len() {
-        let id: u64 = ids[ri]
+    out.push("<explain-rank task='${xml_escape(task)}' top_k='${top_k}' route='${xml_escape(res.route)}' shown='${explains.len()}' total='${total}' terms='${xml_escape(bd_join_comma(res.terms))}' method='${xml_escape(bd_explain_method())}' counts_floor='1'>\n")
+    for ri in 0..explains.len() {
+        let ex: Bm25Explain = explains[ri]
+        let id: u64 = ex.def_id
         let d: Def = idx.defs[id]
-        let low_name: str = ascii_lower(d.name)
-        let low_doc: str = ascii_lower(d.doc)
-        let low_sig: str = ascii_lower(d.sig)
-        let low_path: str = ascii_lower(d.path)
-        let hits: str = ""
-        let lex: f64 = 0.0f64
-        let matched: u64 = 0u64
-        for t in terms {
-            if low_name.contains(t) {
-                hits.push("<hit term='${xml_escape(t)}' field='name' w='4'/>\n")
-                lex += 4.0f64
-                matched += 1u64
-            }
-            if low_doc.contains(t) {
-                hits.push("<hit term='${xml_escape(t)}' field='doc' w='2'/>\n")
-                lex += 2.0f64
-                matched += 1u64
-            }
-            if low_sig.contains(t) {
-                hits.push("<hit term='${xml_escape(t)}' field='sig' w='1'/>\n")
-                lex += 1.0f64
-                matched += 1u64
-            }
-            if low_path.contains(t) {
-                hits.push("<hit term='${xml_escape(t)}' field='path' w='1'/>\n")
-                lex += 1.0f64
-                matched += 1u64
-            }
-        }
         let base: f64 = if id < idx.rank.len() { idx.rank[id] } else { 0.0f64 }
-        let seed: f64 = if id < seeds.len() { seeds[id] } else { 0.0f64 }
-        out.push("<s rank='${ri + 1u64}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' k='${fmt4(scores[id])}' base='${fmt4(base)}' lex='${fmt4(lex)}' seed='${fmt4(seed)}' matched='${matched}'")
-        if matched == 0u64 {
+        out.push("<s rank='${ri + 1u64}' t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' k='${fmt4(ex.total)}' bm25='${fmt4(ex.bm25)}' boost='${fmt4(ex.boost)}' demote='${fmt4(ex.demote)}' base='${fmt4(base)}' name='${fmt4(ex.name_score)}' doc='${fmt4(ex.doc_score)}' sig='${fmt4(ex.sig_score)}' path='${fmt4(ex.path_score)}' body='${fmt4(ex.body_score)}' matched='${ex.matched}'")
+        if ex.hits.len() == 0u64 {
             out.push("/>\n")
         } else {
             out.push(">\n")
-            out.push(hits)
+            for h in ex.hits {
+                out.push("<hit term='${xml_escape(h.term)}' field='${xml_escape(h.field)}' tf='${h.tf}' w='${fmt4(h.weight)}' score='${fmt4(h.score)}'/>\n")
+            }
             out.push("</s>\n")
         }
     }
@@ -387,58 +357,26 @@ pub fn explain_rank_xml(idx: Index, task: str, top_k: u64) -> str {
 
 /// Why-ranked view for the top-k `rank_for(task)` symbols, as JSON.
 pub fn explain_rank_json(idx: Index, task: str, top_k: u64) -> str {
-    let terms: Vec<str> = query_terms(task)
-    let scores: Vec<f64> = rank_for(idx, task)
-    let seeds: Vec<f64> = lexical_weights(idx, task)
-    let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
+    let (res, explains) = bm25_explain_for(idx, task, top_k)
     let total: u64 = printable_symbols(idx)
-    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"shown\":${ids.len()},\"total\":${total},\"terms\":["
-    for ti in 0..terms.len() {
+    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"route\":${json_escape(res.route)},\"shown\":${explains.len()},\"total\":${total},\"terms\":["
+    for ti in 0..res.terms.len() {
         if ti > 0u64 { out.push(",") }
-        out.push(json_escape(terms[ti]))
+        out.push(json_escape(res.terms[ti]))
     }
     out.push("],\"method\":${json_escape(bd_explain_method())},\"counts_floor\":1,\"rows\":[")
-    for ri in 0..ids.len() {
+    for ri in 0..explains.len() {
         if ri > 0u64 { out.push(",") }
-        let id: u64 = ids[ri]
+        let ex: Bm25Explain = explains[ri]
+        let id: u64 = ex.def_id
         let d: Def = idx.defs[id]
-        let low_name: str = ascii_lower(d.name)
-        let low_doc: str = ascii_lower(d.doc)
-        let low_sig: str = ascii_lower(d.sig)
-        let low_path: str = ascii_lower(d.path)
-        let hits: str = ""
-        let lex: f64 = 0.0f64
-        let matched: u64 = 0u64
-        for t in terms {
-            if low_name.contains(t) {
-                if hits.len() > 0u64 { hits.push(",") }
-                hits.push("{\"term\":${json_escape(t)},\"field\":\"name\",\"w\":4}")
-                lex += 4.0f64
-                matched += 1u64
-            }
-            if low_doc.contains(t) {
-                if hits.len() > 0u64 { hits.push(",") }
-                hits.push("{\"term\":${json_escape(t)},\"field\":\"doc\",\"w\":2}")
-                lex += 2.0f64
-                matched += 1u64
-            }
-            if low_sig.contains(t) {
-                if hits.len() > 0u64 { hits.push(",") }
-                hits.push("{\"term\":${json_escape(t)},\"field\":\"sig\",\"w\":1}")
-                lex += 1.0f64
-                matched += 1u64
-            }
-            if low_path.contains(t) {
-                if hits.len() > 0u64 { hits.push(",") }
-                hits.push("{\"term\":${json_escape(t)},\"field\":\"path\",\"w\":1}")
-                lex += 1.0f64
-                matched += 1u64
-            }
-        }
         let base: f64 = if id < idx.rank.len() { idx.rank[id] } else { 0.0f64 }
-        let seed: f64 = if id < seeds.len() { seeds[id] } else { 0.0f64 }
-        out.push("{\"rank\":${ri + 1u64},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(scores[id])},\"base\":${fmt4(base)},\"lex\":${fmt4(lex)},\"seed\":${fmt4(seed)},\"matched\":${matched},\"hits\":[")
-        out.push(hits)
+        out.push("{\"rank\":${ri + 1u64},\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"k\":${fmt4(ex.total)},\"bm25\":${fmt4(ex.bm25)},\"boost\":${fmt4(ex.boost)},\"demote\":${fmt4(ex.demote)},\"base\":${fmt4(base)},\"name\":${fmt4(ex.name_score)},\"doc\":${fmt4(ex.doc_score)},\"sig\":${fmt4(ex.sig_score)},\"path\":${fmt4(ex.path_score)},\"body\":${fmt4(ex.body_score)},\"matched\":${ex.matched},\"hits\":[")
+        for hi in 0..ex.hits.len() {
+            if hi > 0u64 { out.push(",") }
+            let h: Bm25Hit = ex.hits[hi]
+            out.push("{\"term\":${json_escape(h.term)},\"field\":${json_escape(h.field)},\"tf\":${h.tf},\"w\":${fmt4(h.weight)},\"score\":${fmt4(h.score)}}")
+        }
         out.push("]}")
     }
     out.push("]}\n")

@@ -118,7 +118,7 @@ test "mcp tools/call callers, callees, impact, for, grep, dead_code and test_gat
     let for_resp: str = mcp_test_call(idx, "bleedwire_for", "{\"task\":\"widget parser\",\"top_k\":3}")
     assert !mcp_test_is_error(for_resp)?
     let for_text: str = mcp_test_content_text(for_resp)?
-    assert for_text.starts_with("<for task='widget parser' top_k='3'>")
+    assert for_text.starts_with("<for task='widget parser' top_k='3' route='subtoken+body'>")
     assert for_text.contains("widget_parser")
 
     let for_json: str = mcp_test_call(idx, "bleedwire_for", "{\"task\":\"widget parser\",\"top_k\":3,\"json\":true}")

@@ -50,7 +50,7 @@ test "batch XML mode concatenates blocks, preserves argument spaces, and sets ex
     assert res.text.contains("<callers of='target'")
     assert res.text.contains("<callees of='caller'")
     assert res.text.contains("<impact of='target'")
-    assert res.text.contains("<for task='widget parser' top_k='25'>")
+    assert res.text.contains("<for task='widget parser' top_k='25' route='subtoken+body'>")
     assert res.text.contains("<grep pattern='hi'")
     assert res.text.contains("<dead count='1'")
     assert res.text.contains("n='orphan'")
@@ -83,7 +83,7 @@ test "batch strips matching double quotes around arguments" {
     let idx: Index = batch_test_index()
     let res: BatchResult = run_batch(idx, "for \"widget parser\"\ngrep \"hi\"\ndefs \"target\"\n", false)
     assert res.exit_code == 0u8
-    assert res.text.contains("<for task='widget parser' top_k='25'>")
+    assert res.text.contains("<for task='widget parser' top_k='25' route='subtoken+body'>")
     assert res.text.contains("<grep pattern='hi'")
     assert res.text.contains("<defs name='target' count='1'>")
 

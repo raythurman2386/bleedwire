@@ -1405,8 +1405,7 @@ pub fn lexical_weights(idx: Index, task: str) -> Vec<f64> {
 }
 
 pub fn rank_for(idx: Index, task: str) -> Vec<f64> {
-    let tele: Vec<f64> = lexical_weights(idx, task)
-    pagerank_with(idx, tele)
+    bm25_rank_for(idx, task)
 }
 
 // ---------------------------------------------------------------------------------------------

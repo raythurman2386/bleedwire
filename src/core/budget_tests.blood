@@ -239,20 +239,21 @@ test "budget detail resolves levels and missing names" {
 test "budget explain_rank reports score components and matched terms" {
     let idx: Index = bt_corpus()
     let x: str = explain_rank_xml(idx, "helper compute", 5u64)
-    assert x.contains("<explain-rank task='helper compute' top_k='5'")
-    assert x.contains("method='lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)'")
+    assert x.contains("<explain-rank task='helper compute' top_k='5' route='subtoken+body'")
+    assert x.contains("method='bm25(k1=1.5,b=0.75,name*4,doc*2.5,sig*1.5,path*1,body*1)'")
     assert x.contains("terms='helper,compute'")
     assert x.contains("counts_floor='1'")
     assert x.contains("rank='1'")
-    assert x.contains("k='") && x.contains("base='") && x.contains("lex='") && x.contains("seed='")
-    assert x.contains("<hit term='compute' field='name' w='4'/>")
-    assert x.contains("<hit term='compute' field='doc' w='2'/>")
+    assert x.contains("k='") && x.contains("bm25='") && x.contains("boost='") && x.contains("demote='") && x.contains("base='")
+    assert x.contains("<hit term='compute' field='name'")
+    assert x.contains("<hit term='compute' field='doc'")
     assert x.contains("n='compute'")
     assert x.ends_with("</explain-rank>\n")
     assert explain_rank_xml(idx, "helper compute", 5u64) == x
     let j: str = explain_rank_json(idx, "helper compute", 5u64)
     let v: std.json.Value = std.json.decode<std.json.Value>(j)?
-    assert v.get("method")? == std.json.Value.Str { value: "lexical-seeds(name*4,doc*2,sig*1,path*1)+ppr(damping=0.85,iters=32)" }
+    assert v.get("method")? == std.json.Value.Str { value: "bm25(k1=1.5,b=0.75,name*4,doc*2.5,sig*1.5,path*1,body*1)" }
+    assert v.get("route")? == std.json.Value.Str { value: "subtoken+body" }
     assert j.contains("\"hits\":[")
     assert explain_rank_json(idx, "helper compute", 5u64) == j
     let none: str = explain_rank_xml(idx, "the and for", 3u64)

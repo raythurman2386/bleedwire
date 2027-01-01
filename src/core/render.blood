@@ -372,8 +372,9 @@ pub fn render_impact(idx: Index, name: str, targets: Vec<u64>, rows: Vec<ImpactR
 }
 
 pub fn render_for(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> str {
+    let route: str = bm25_route_for(idx, task)
     let out: str = ""
-    out.push("<for task='${xml_escape(task)}' top_k='${top_k}'>\n")
+    out.push("<for task='${xml_escape(task)}' top_k='${top_k}' route='${xml_escape(route)}'>\n")
     let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
     for id in ids {
         let d: Def = idx.defs[id]
@@ -853,7 +854,8 @@ pub fn render_impact_json(idx: Index, name: str, targets: Vec<u64>, rows: Vec<Im
 }
 
 pub fn render_for_json(idx: Index, task: str, scores: Vec<f64>, top_k: u64) -> str {
-    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"rows\":["
+    let route: str = bm25_route_for(idx, task)
+    let out: str = "{\"task\":${json_escape(task)},\"top_k\":${top_k},\"route\":${json_escape(route)},\"rows\":["
     let ids: Vec<u64> = ranked_ids(idx, scores, top_k, true)
     let ac: Vec<u64> = amb_counts(idx)
     let entries: Vec<str> = entry_names(idx)
