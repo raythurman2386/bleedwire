@@ -334,23 +334,40 @@ priv fn cand_pkg_allowed(
     false
 }
 
+priv fn cross_field_insert(mut m: Map<str, str>, key: str, fty: str) {
+    match m.lookup_str(key.clone()) {
+        Option.None => { m.insert(key.clone(), fty.clone()) }
+        Option.Some(prev) => {
+            if prev != fty && prev != "*" { m.insert(key.clone(), "*".clone()) }
+        }
+    }
+}
+
 /// Resolve a deferred cross-file `Type.field` receiver hint against the workspace field-type map.
-priv fn resolve_recv_hint(recv: str, field_types: Map<str, str>) -> str {
+/// Prefers the caller's namespace when present; leaves conflicting unqualified entries unresolved.
+priv fn resolve_recv_hint(recv: str, src_ns: str, field_types: Map<str, str>) -> str {
     if recv.len() == 0u64 || !contains_dot(recv.clone()) { return recv.clone() }
     let seg: str = final_segment(recv.clone())
     if seg.len() > 0u64 {
         let c: u8 = seg.byte(0u64)
         if c == '_' || (c >= 'a' && c <= 'z') {
-            return field_types.lookup_str(recv) ?? ""
+            if src_ns.len() > 0u64 {
+                if field_types.lookup_str("${src_ns}|${recv}") is Option.Some(v) {
+                    if v != "*" { return v }
+                }
+            }
+            if field_types.lookup_str(recv) is Option.Some(v) {
+                if v != "*" { return v }
+            }
+            return ""
         }
     }
     recv.clone()
 }
 
 /// For non-call refs (fields, variants, paths) with a receiver hint, narrow candidates whose
-/// owner/parent matches the hint. For fields and variants with an explicit receiver hint, do not
-/// fall back to unrelated owners when no candidate matches.
-priv fn narrow_owner_cands(r: Ref, recv: str, defs: [Def], cands: [u64], mut out: Vec<u64>) {
+/// owner/parent matches the hint (falling back to all candidates when none match).
+priv fn narrow_owner_cands(recv: str, defs: [Def], cands: [u64], mut out: Vec<u64>) {
     out.clear()
     if recv.len() > 0u64 {
         for c in cands {
@@ -360,7 +377,6 @@ priv fn narrow_owner_cands(r: Ref, recv: str, defs: [Def], cands: [u64], mut out
             }
         }
         if out.len() > 0u64 { return }
-        if r.kind == "field" || r.kind == "variant" { return }
         out.clear()
     }
     for c in cands { out.push(c) }
@@ -729,20 +745,24 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         def_mpkg.push(rec_mpkg[fid])
     }
     let cross_field_types: Map<str, str> = Map.new<str, str>()
+    let seen_field_def: Set<u64> = Set.new<u64>()
     for r in refs {
         if r.kind == "type" && r.from < n && defs[r.from].kind == "field" {
+            if !seen_field_def.insert(r.from) { continue }
             let fd: Def = defs[r.from]
             let fty: str = final_segment(r.name.clone())
             if fd.parent.len() > 0u64 && fty.len() > 0u64 {
                 let k1: str = "${fd.parent}.${fd.final_name}"
-                if cross_field_types.lookup_str(k1.clone()) is Option.None {
-                    cross_field_types.insert(k1, fty.clone())
+                cross_field_insert(mut cross_field_types, k1.clone(), fty.clone())
+                if fd.ns.len() > 0u64 {
+                    cross_field_insert(mut cross_field_types, "${fd.ns}|${k1}", fty.clone())
                 }
                 let sp: str = final_segment(fd.parent.clone())
                 if sp != fd.parent {
                     let k2: str = "${sp}.${fd.final_name}"
-                    if cross_field_types.lookup_str(k2.clone()) is Option.None {
-                        cross_field_types.insert(k2, fty)
+                    cross_field_insert(mut cross_field_types, k2.clone(), fty.clone())
+                    if fd.ns.len() > 0u64 {
+                        cross_field_insert(mut cross_field_types, "${fd.ns}|${k2}", fty)
                     }
                 }
             }
@@ -825,7 +845,8 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 if r.kind == "path" && dotted_qual && matched.len() == 0u64 {
                     continue
                 }
-                let eff_recv: str = resolve_recv_hint(r.recv.clone(), cross_field_types)
+                let src_ns_name: str = if r.from < n { defs[r.from].ns } else { "" }
+                let eff_recv: str = resolve_recv_hint(r.recv.clone(), src_ns_name, cross_field_types)
                 let raw_pool: Vec<u64> = if use_pool {
                     matched
                 } else {
@@ -841,7 +862,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 if is_call {
                     for c in raw_pool.view_of() { narrowed.push(c) }
                 } else {
-                    narrow_owner_cands(r, eff_recv.clone(), defs.view_of(), raw_pool.view_of(), mut narrowed)
+                    narrow_owner_cands(eff_recv.clone(), defs.view_of(), raw_pool.view_of(), mut narrowed)
                     // A field mention without a receiver hint cannot distinguish same-named fields
                     // on different owners; leave it unresolved rather than fanning out to all.
                     if r.kind == "field" && eff_recv.len() == 0u64 && narrowed.len() > 1u64 {
@@ -899,7 +920,8 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         let limit: u64 = if chosen.len() > MAX_FANOUT { MAX_FANOUT } else { chosen.len() }
         if chosen.len() > MAX_FANOUT { capped += 1u64 }
         let share: f64 = 1.0f64 / limit.to_f64()
-        let multi_recv: str = resolve_recv_hint(r.recv, cross_field_types)
+        let multi_ns: str = if r.from < n { defs[r.from].ns } else { "" }
+        let multi_recv: str = resolve_recv_hint(r.recv, multi_ns, cross_field_types)
         for k in 0..limit {
             let to: u64 = chosen[k]
             if to == r.from { continue }

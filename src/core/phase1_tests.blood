@@ -498,3 +498,76 @@ test "phase1 function value references still create caller and impact edges" {
     }
     assert saw_use && saw_test
 }
+
+test "phase1 matching cross-file struct field preserves enum variant links" {
+    let f1: SourceFile = SourceFile {
+        path: "heart/types.blood",
+        text: "namespace heart\npub enum Does { Summary, Reminder, Cleanup }\npub struct Job { pub does: Does }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "heart/jobs.blood",
+        text: "namespace heart\npub fn do_run(j: Job) -> u64 {\n    match j.does {\n        .Summary => 1u64,\n        .Reminder => 2u64,\n        .Cleanup => 3u64,\n    }\n}\n",
+    }
+    let idx: Index = build([f1, f2])
+    let run_id: u64 = p1_find_path(idx, "do_run", "heart/jobs.blood")
+    let sum_id: u64 = p1_find_path(idx, "Does.Summary", "heart/types.blood")
+    let rem_id: u64 = p1_find_path(idx, "Does.Reminder", "heart/types.blood")
+    let cln_id: u64 = p1_find_path(idx, "Does.Cleanup", "heart/types.blood")
+    assert run_id != u64.MAX && sum_id != u64.MAX && rem_id != u64.MAX && cln_id != u64.MAX
+    let out: Vec<u64> = idx.out_adj[run_id]
+    assert out.contains(sum_id)
+    assert out.contains(rem_id)
+    assert out.contains(cln_id)
+}
+
+test "phase1 unmatched receiver hint falls back instead of dropping real field ref" {
+    let f1: SourceFile = SourceFile {
+        path: "app/places.blood",
+        text: "namespace app\npub struct Place { pub id: str }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "app/score.blood",
+        text: "namespace app\npub fn ranking(list: Vec<Place>) -> str {\n    let out: str = \"\"\n    for place in list { out = place.id }\n    out\n}\n",
+    }
+    let idx: Index = build([f1, f2])
+    let rank_id: u64 = p1_find_path(idx, "ranking", "app/score.blood")
+    let pid: u64 = p1_find_path(idx, "Place.id", "app/places.blood")
+    assert rank_id != u64.MAX && pid != u64.MAX
+    assert idx.out_adj[rank_id].contains(pid)
+}
+
+test "phase1 function parameter does not leak into later struct field default" {
+    let f1: SourceFile = SourceFile {
+        path: "defaults.blood",
+        text: "namespace demo\npub const shorthand_const: u64 = 7u64\npub fn before(shorthand_const: u64) -> u64 { shorthand_const }\npub struct Later { pub value: u64 = shorthand_const }\n",
+    }
+    let idx: Index = build([f1])
+    let c_id: u64 = p1_find_path(idx, "shorthand_const", "defaults.blood")
+    let before_id: u64 = p1_find_path(idx, "before", "defaults.blood")
+    let field_id: u64 = p1_find_path(idx, "Later.value", "defaults.blood")
+    assert c_id != u64.MAX && before_id != u64.MAX && field_id != u64.MAX
+    assert !idx.out_adj[before_id].contains(c_id)
+    assert idx.out_adj[field_id].contains(c_id)
+}
+
+test "phase1 cross-file field hints respect namespaces when struct names collide" {
+    let f1: SourceFile = SourceFile {
+        path: "other/dup.blood",
+        text: "namespace other\npub struct Leaf { pub v: u64 }\npub fn Leaf.text(l: Leaf) -> u64 { l.v }\npub struct Dup { pub row: Leaf }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "demo/dup.blood",
+        text: "namespace demo\npub struct Other { pub v: u64 }\npub fn Other.text(o: Other) -> u64 { o.v }\npub struct Dup { pub row: Other }\npub fn Dup.new() -> Dup { Dup { row: Other { v: 1u64 } } }\n",
+    }
+    let f3: SourceFile = SourceFile {
+        path: "demo/use.blood",
+        text: "namespace demo\npub fn use_dup() -> u64 {\n    let r = Dup.new().row.clone()\n    r.text()\n}\n",
+    }
+    let idx: Index = build([f1, f2, f3])
+    let use_id: u64 = p1_find_path(idx, "use_dup", "demo/use.blood")
+    let other_text: u64 = p1_find_path(idx, "Other.text", "demo/dup.blood")
+    let leaf_text: u64 = p1_find_path(idx, "Leaf.text", "other/dup.blood")
+    assert use_id != u64.MAX && other_text != u64.MAX && leaf_text != u64.MAX
+    assert idx.out_adj[use_id].contains(other_text)
+    assert !idx.out_adj[use_id].contains(leaf_text)
+}

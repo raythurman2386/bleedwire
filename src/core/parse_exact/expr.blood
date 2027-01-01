@@ -123,9 +123,18 @@ priv fn ex_variant_owner_name(st: ExactState, path: str, owner_hint: str) -> str
     ""
 }
 
+priv fn ex_is_deferred_field_hint(hint: str) -> bool {
+    if !contains_dot(hint.clone()) { return false }
+    let seg: str = final_segment(hint)
+    if seg.len() == 0u64 { return false }
+    let c: u8 = seg.byte(0u64)
+    c == '_' || (c >= 'a' && c <= 'z')
+}
+
 priv fn ex_variant_recv(st: ExactState, path: str, owner_hint: str) -> str {
     let owner: str = ex_variant_owner_name(st, path, owner_hint)
     if owner.len() == 0u64 { return "" }
+    if ex_is_deferred_field_hint(owner.clone()) { return owner }
     final_segment(owner)
 }
 
@@ -137,6 +146,7 @@ priv fn ex_variant_full_name(st: ExactState, path: str, owner_hint: str) -> str 
     if contains_dot(p.clone()) { return p }
     let owner: str = ex_variant_owner_name(st, path, owner_hint)
     if owner.len() > 0u64 {
+        if ex_is_deferred_field_hint(owner.clone()) { return p }
         if owner == p || final_segment(owner.clone()) == p { return p }
         return "${owner}.${p}"
     }

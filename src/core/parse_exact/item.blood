@@ -220,6 +220,8 @@ priv fn ex_emit_fn(
     ex_scan_hints(tree, body, own, mut st.cur_env, mut seen_hints)
     st.stamp += 1u32
     ex_walk_expr(tree, mut st, body)
+    st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
 }
 
 priv fn ex_emit_sig(
@@ -240,6 +242,8 @@ priv fn ex_emit_sig(
     st.cur_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_fn_sig(tree, item, generics, params, ret, needs_row, fails_row, own, mut st)
+    st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
 }
 
 // ---- struct / enum
@@ -267,6 +271,8 @@ priv fn ex_emit_struct(
     st.defs[id].path = path.clone()
     st.cur_from = id
     st.cur_owner = item.name.clone()
+    st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     ex_walk_generics(tree, item.generics, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
     ex_attr_exprs(tree, item.attrs, mut st)
@@ -289,6 +295,8 @@ priv fn ex_emit_struct_fields(
         st.defs[fdef].path = path.clone()
         st.cur_from = fdef
         st.cur_owner = item.name.clone()
+        st.cur_env = Map.new<str, str>()
+        st.cur_locals = Set.new<str>()
         ex_walk_type(tree, f.ty, mut st)
         if f.default is Option.Some(d) {
             st.stamp += 1u32
@@ -426,6 +434,8 @@ priv fn ex_emit_test_body(
     ex_scan_hints(tree, body, own, mut st.cur_env, mut seen_hints)
     st.stamp += 1u32
     ex_walk_expr(tree, mut st, body)
+    st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
 }
 
 // ---- trait / service / layer
@@ -495,6 +505,8 @@ priv fn ex_emit_layer(
     st.cur_locals = Set.new<str>()
     ex_walk_layer_sig(tree, item, params, services, needs_row, fails_row, mut st)
     ex_walk_layer_members(tree, src, path, ns, item, members, mut st, id)
+    st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
 }
 
 priv fn ex_walk_layer_sig(
