@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure unit tests for `--help-task`, `--wrap=AGENT`, and `.bleedwirerc` parsing.
+namespace bleedwire
+
+test "ergonomics: help-task routes core developer and agent intents" {
+    let r_callers: TaskRoute = help_task_route(".", "find who calls rankGraphTeleport")
+    assert r_callers.status == "recommend" && r_callers.intent == "symbol-callers" && r_callers.confidence == "high"
+    assert r_callers.target == "rankGraphTeleport"
+    assert r_callers.command == "bleedwire '.' --callers='rankGraphTeleport'"
+
+    let r_defs: TaskRoute = help_task_route("repo", "where is parse_opts defined?")
+    assert r_defs.intent == "symbol-defs" && r_defs.target == "parse_opts"
+    assert r_defs.command == "bleedwire 'repo' --defs='parse_opts'"
+
+    let r_tests: TaskRoute = help_task_route(".", "what tests cover apply_value_flag")
+    assert r_tests.intent == "test-gate" && r_tests.target == "apply_value_flag"
+    assert r_tests.command == "bleedwire '.' --test-gate='apply_value_flag'"
+
+    let r_tests_changed: TaskRoute = help_task_route(".", "what tests to run")
+    assert r_tests_changed.intent == "test-gate" && r_tests_changed.command == "bleedwire '.' --test-gate='@changed'"
+
+    let r_impact: TaskRoute = help_task_route(".", "what breaks if I change EditResult")
+    assert r_impact.intent == "impact" && r_impact.target == "EditResult"
+    assert r_impact.command == "bleedwire '.' --impact='EditResult'"
+
+    let r_dead: TaskRoute = help_task_route(".", "find dead code")
+    assert r_dead.intent == "dead-code" && r_dead.command == "bleedwire '.' --dead-code"
+
+    let r_clones: TaskRoute = help_task_route(".", "find duplicate code")
+    assert r_clones.intent == "clones" && r_clones.command == "bleedwire '.' --clones"
+
+    let r_pr: TaskRoute = help_task_route(".", "review PR against main")
+    assert r_pr.intent == "pr-context" && r_pr.target == "main"
+    assert r_pr.command == "bleedwire '.' --pr-context='main'"
+
+    let r_trace: TaskRoute = help_task_route(".", "trace panic")
+    assert r_trace.intent == "from-trace" && r_trace.command.contains("--from-trace=")
+
+    let r_trace_frame: TaskRoute = help_task_route(".", "panic at src/host/cli.blood:42")
+    assert r_trace_frame.intent == "from-trace" && r_trace_frame.confidence == "high"
+
+    let r_arch: TaskRoute = help_task_route(".", "check architecture rules")
+    assert r_arch.intent == "arch-check" && r_arch.command == "bleedwire '.' --arch='arch.rules'"
+
+    let r_orient: TaskRoute = help_task_route(".", "orient on task cache eviction")
+    assert r_orient.intent == "orient-task" && r_orient.confidence == "high"
+    assert r_orient.command == "bleedwire '.' --for='cache eviction'"
+
+    let r_empty: TaskRoute = help_task_route(".", "   ")
+    assert r_empty.status == "abstain" && r_empty.intent == "none" && r_empty.score == 0u64
+}
+
+test "ergonomics: help-task XML and JSON renderers mirror fields and escape safely" {
+    let xml: str = help_task_xml(".", "find who calls `parse_opts`")
+    assert xml.contains("schema='bleedwire.help-task/v1'")
+    assert xml.contains("status='recommend'")
+    assert xml.contains("intent='symbol-callers'")
+    assert xml.contains("confidence='high'")
+    assert xml.contains("<run>bleedwire &apos;.&apos; --callers=&apos;parse_opts&apos;</run>")
+
+    let js: str = help_task_json(".", "find who calls `parse_opts`")
+    assert js.contains("\"schema\":\"bleedwire.help-task/v1\"")
+    assert js.contains("\"status\":\"recommend\"")
+    assert js.contains("\"intent\":\"symbol-callers\"")
+    assert js.contains("\"confidence\":\"high\"")
+    assert js.contains("\"command\":\"bleedwire '.' --callers='parse_opts'\"")
+}
+
+test "ergonomics: wrap recipes support all agents, list, and reject unknown agents" {
+    let agents: Vec<str> = wrap_supported_agents()
+    assert agents.len() == 5u64
+    for a in agents {
+        assert wrap_is_known(a.clone())
+        let r: WrapRecipe = wrap_recipe(a.clone())
+        assert r.ok && r.agent == a
+        assert r.rules_snippet.contains("--for")
+        assert r.rules_snippet.contains("--defs")
+        assert r.rules_snippet.contains("--test-gate")
+        assert r.rules_snippet.contains("--edit-check")
+        assert r.config_snippet.len() > 0u64
+    }
+
+    // Specific config format checks (JSON vs TOML)
+    assert wrap_recipe("claude").rules_path == "CLAUDE.md"
+    assert wrap_recipe("claude").config_format == "json"
+    assert wrap_recipe("codex").config_format == "toml"
+    assert wrap_recipe("codex").config_snippet.contains("[mcp_servers.bleedwire]")
+    assert wrap_recipe("opencode").config_path == "opencode.json"
+    assert wrap_recipe("cursor").config_path == ".cursor/mcp.json"
+    assert wrap_recipe("cursor").rules_path == ".cursor/rules/bleedwire.mdc"
+    assert wrap_recipe("CLAUDE").ok && wrap_recipe("CLAUDE").agent == "claude"
+
+    let list_xml: str = wrap_xml("list")
+    assert list_xml.contains("<wrap-list schema='bleedwire.wrap/v1' count='5'>")
+    assert list_xml.contains("name='claude'") && list_xml.contains("name='codex'") && list_xml.contains("name='opencode'") && list_xml.contains("name='cursor'") && list_xml.contains("name='generic'")
+
+    let list_json: str = wrap_json("list")
+    assert list_json.contains("\"schema\":\"bleedwire.wrap/v1\"") && list_json.contains("\"count\":5")
+
+    let claude_xml: str = wrap_xml("claude")
+    assert claude_xml.contains("<wrap schema='bleedwire.wrap/v1' agent='claude'")
+    assert claude_xml.contains("<config path='.mcp.json' format='json'>")
+    assert claude_xml.contains("<rules path='CLAUDE.md'>")
+
+    let claude_json: str = wrap_json("claude")
+    assert claude_json.contains("\"agent\":\"claude\"") && claude_json.contains("\"config_snippet\":") && claude_json.contains("\"rules_snippet\":")
+
+    assert !wrap_is_known("unknown-agent")
+    assert wrap_xml("unknown-agent").contains("error='unknown-agent'")
+    assert wrap_json("unknown-agent").contains("\"error\":\"unknown-agent\"")
+}
+
+test "ergonomics: parse_bleedwirerc handles keys, flags, comments, quotes, and warnings" {
+    let text: str = "# bleedwire project defaults\n\nexclude=vendor\n--exclude=\"target/gen\"\nmax-tokens=4000\nmax-file-size=262144\ntop-k=50\nno-ignore=true\n--no-cache\nquality-preset=strict\nquality-cut=3\n"
+    let rc: RcConfig = parse_bleedwirerc(text)
+    assert rc.warnings.len() == 0u64
+    assert rc.excludes.len() == 2u64 && rc.excludes[0] == "vendor" && rc.excludes[1] == "target/gen"
+    assert (rc.max_tokens ?? 0u64) == 4000u64
+    assert (rc.max_file_size ?? 0u64) == 262144u64
+    assert (rc.top_k ?? 0u64) == 50u64
+    assert (rc.no_ignore ?? false)
+    assert (rc.no_cache ?? false)
+    assert (rc.quality_preset ?? "") == "strict"
+    assert (rc.quality_cut ?? 0u64) == 3u64
+
+    let bad: RcConfig = parse_bleedwirerc("top-k=notanumber\nquality-preset=bogus\nquality-cut=0\nno-ignore=maybe\nunknown-key=1\n")
+    assert bad.warnings.len() == 5u64
+    assert bad.top_k is Option.None
+    assert bad.quality_preset is Option.None
+    assert bad.quality_cut is Option.None
+    assert bad.no_ignore is Option.None
+}

@@ -8,6 +8,15 @@ pub const VERSION: str = "bleedwire 0.1.0"
 priv fn run_cli_early(o: Opts) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "help" { return Option<u8>.Some(write_stdout(usage_text())) }
     if o.mode == "version" { return Option<u8>.Some(write_stdout("${VERSION}\n")) }
+    if o.mode == "help-task" {
+        let out: str = if o.json { help_task_json(o.root, o.query) } else { help_task_xml(o.root, o.query) }
+        return Option<u8>.Some(emit_out(out, o, 0u8))
+    }
+    if o.mode == "wrap" {
+        let out: str = if o.json { wrap_json(o.query) } else { wrap_xml(o.query) }
+        let base: u8 = if wrap_is_known(o.query) { 0u8 } else { 1u8 }
+        return Option<u8>.Some(emit_out(out, o, base))
+    }
     if o.mode == "bad" { return Option<u8>.Some(2u8) }
     Option<u8>.None
 }
@@ -26,6 +35,13 @@ priv fn emit_cache_stats(stats: CacheStats, enabled: bool) needs { std.sys.Stdio
 priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let o: Opts = parse_opts(args)
     if run_cli_early(o) is Option.Some(code) { return code }
+    if !o.no_config {
+        let rc_path: str = bleedwirerc_path(o.root)
+        if read_text_opt(rc_path) is Option.Some(rc_text) {
+            let rc: RcConfig = parse_bleedwirerc(rc_text)
+            apply_rc_config(mut o, rc)
+        }
+    }
     let cache_opt: Option<str> = if o.no_cache { Option<str>.None }
         else if o.cache_dir.len() > 0u64 { Option<str>.Some(o.cache_dir.clone()) }
         else { default_cache }

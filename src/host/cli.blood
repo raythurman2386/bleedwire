@@ -37,6 +37,77 @@ priv struct Opts {
     quality_cut: u64,
     quality_ack: bool,
     quality_ack_reason: str,
+    no_config: bool,
+    cli_set: Vec<str>,
+}
+
+priv fn opts_cli_set(o: Opts, flag: str) -> bool {
+    for f in o.cli_set {
+        if f == flag { return true }
+    }
+    false
+}
+
+priv fn opts_has_exclude(excludes: Vec<str>, pat: str) -> bool {
+    for e in excludes {
+        if e == pat { return true }
+    }
+    false
+}
+
+priv fn bleedwirerc_path(root: str) -> str {
+    if root.len() == 0u64 || root == "." { return ".bleedwirerc".clone() }
+    if root.ends_with("/") { "${root}.bleedwirerc" } else { "${root}/.bleedwirerc" }
+}
+
+/// Apply `.bleedwirerc` defaults to parsed CLI options. Explicit CLI flags always win.
+priv fn apply_rc_config(mut o: Opts, rc: RcConfig) {
+    if rc.excludes.len() > 0u64 {
+        let merged: Vec<str> = Vec.new<str>()
+        for e in rc.excludes {
+            if !opts_has_exclude(merged.clone(), e.clone()) { merged.push(e.clone()) }
+        }
+        for e in o.excludes {
+            if !opts_has_exclude(merged.clone(), e.clone()) { merged.push(e.clone()) }
+        }
+        o.excludes = merged
+    }
+    if !opts_cli_set(o.clone(), "top-k") {
+        if rc.top_k is Option.Some(v) { o.top_k = v }
+    }
+    if !opts_cli_set(o.clone(), "depth") {
+        if rc.depth is Option.Some(v) { o.depth = v }
+    }
+    if !opts_cli_set(o.clone(), "max-bytes") {
+        if rc.max_bytes is Option.Some(v) { o.max_bytes = v }
+    }
+    if !opts_cli_set(o.clone(), "max-tokens") {
+        if rc.max_tokens is Option.Some(v) { o.max_tokens = v }
+    }
+    if !opts_cli_set(o.clone(), "max-file-size") {
+        if rc.max_file_size is Option.Some(v) { o.max_file_size = v }
+    }
+    if !opts_cli_set(o.clone(), "cache-max-bytes") {
+        if rc.cache_max_bytes is Option.Some(v) { o.cache_max_bytes = v }
+    }
+    if !opts_cli_set(o.clone(), "cache-max-entries") {
+        if rc.cache_max_entries is Option.Some(v) { o.cache_max_entries = v }
+    }
+    if !opts_cli_set(o.clone(), "no-ignore") {
+        if rc.no_ignore is Option.Some(v) { o.no_ignore = v }
+    }
+    if !opts_cli_set(o.clone(), "no-cache") {
+        if rc.no_cache is Option.Some(v) { o.no_cache = v }
+    }
+    if !opts_cli_set(o.clone(), "quality-preset") {
+        if rc.quality_preset is Option.Some(v) { o.quality_preset = v.clone() }
+    }
+    if !opts_cli_set(o.clone(), "quality-cut") {
+        if rc.quality_cut is Option.Some(v) { o.quality_cut = v }
+    }
+    if !opts_cli_set(o.clone(), "docs-dir") {
+        if rc.docs_dir is Option.Some(v) { o.docs_dir = v.clone() }
+    }
 }
 
 priv fn find_eq(a: str) -> Option<u64> {
@@ -45,7 +116,10 @@ priv fn find_eq(a: str) -> Option<u64> {
     Option<u64>.Some(p)
 }
 
-priv fn usage_text() -> str { usage() }
+priv fn usage_text() -> str {
+    let u: str = usage()
+    "${u}\n  # agent ergonomics / config\n  bleedwire [PATH] --help-task='QUESTION' [--json]\n  bleedwire --wrap=claude|codex|opencode|cursor|generic|list [--json]\n  bleedwire [PATH] --no-config\n"
+}
 
 priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
     try {
@@ -70,7 +144,8 @@ priv fn parse_toggle_flag(mut o: Opts, a: str) -> bool {
     if a == "--apply" { o.apply = true; return true }
     if a == "--dry-run" { o.apply = false; return true }
     if a == "--force" { o.force = true; return true }
-    if a == "--no-ignore" { o.no_ignore = true; return true }
+    if a == "--no-ignore" { o.no_ignore = true; o.cli_set.push("no-ignore".clone()); return true }
+    if a == "--no-config" { o.no_config = true; return true }
     if a == "--verify" { o.verify = true; o.verify_mode = "parse"; return true }
     false
 }
@@ -101,7 +176,7 @@ priv fn parse_feature_flag_b(mut o: Opts, a: str) -> bool {
 }
 
 priv fn parse_cache_flag(mut o: Opts, a: str) -> bool {
-    if a == "--no-cache" { o.no_cache = true; return true }
+    if a == "--no-cache" { o.no_cache = true; o.cli_set.push("no-cache".clone()); return true }
     if a == "--cache-stats" { o.cache_stats = true; return true }
     if a == "--cache-prune" { o.cache_prune = true; return true }
     false
@@ -176,7 +251,13 @@ priv fn apply_analysis_flag(mut o: Opts, flag: str, val: str) -> bool {
     if flag == "pack-signatures" { o.mode = "pack-signatures"; o.query = val.clone(); return true }
     if flag == "explain-rank" { o.mode = "explain-rank"; o.query = val.clone(); return true }
     if flag == "arch" { o.mode = "arch"; o.query = val.clone(); return true }
-    if flag == "docs-dir" { o.docs_dir = val.clone(); return true }
+    if flag == "docs-dir" { o.docs_dir = val.clone(); o.cli_set.push("docs-dir".clone()); return true }
+    if flag == "help-task" { o.mode = "help-task"; o.query = val.clone(); return true }
+    if flag == "wrap" {
+        o.mode = "wrap"
+        o.query = if val.len() == 0u64 { "list".clone() } else { val.clone() }
+        return true
+    }
     false
 }
 
@@ -190,6 +271,7 @@ priv fn apply_history_flag(mut o: Opts, flag: str, val: str) -> bool {
     if flag == "quality-preset" {
         if val == "strict" || val == "default" || val == "lenient" {
             o.quality_preset = val.clone()
+            o.cli_set.push("quality-preset".clone())
         } else {
             o.mode = "bad"
         }
@@ -197,7 +279,7 @@ priv fn apply_history_flag(mut o: Opts, flag: str, val: str) -> bool {
     }
     if flag == "quality-cut" {
         let c: u64 = parse_u64_or(val, 0u64)
-        if c == 0u64 { o.mode = "bad" } else { o.quality_cut = c }
+        if c == 0u64 { o.mode = "bad" } else { o.quality_cut = c; o.cli_set.push("quality-cut".clone()) }
         return true
     }
     if flag == "quality-ack" {
@@ -211,15 +293,15 @@ priv fn apply_history_flag(mut o: Opts, flag: str, val: str) -> bool {
 }
 
 priv fn apply_knob_flag(mut o: Opts, flag: str, val: str) -> bool {
-    if flag == "top-k" { o.top_k = parse_u64_or(val, 200u64); return true }
-    if flag == "depth" { o.depth = parse_u64_or(val, 64u64); return true }
-    if flag == "max-bytes" { o.max_bytes = parse_u64_or(val, 0u64); return true }
-    if flag == "max-tokens" { o.max_tokens = parse_u64_or(val, 0u64); return true }
-    if flag == "max-file-size" { o.max_file_size = parse_u64_or(val, 0u64); return true }
+    if flag == "top-k" { o.top_k = parse_u64_or(val, 200u64); o.cli_set.push("top-k".clone()); return true }
+    if flag == "depth" { o.depth = parse_u64_or(val, 64u64); o.cli_set.push("depth".clone()); return true }
+    if flag == "max-bytes" { o.max_bytes = parse_u64_or(val, 0u64); o.cli_set.push("max-bytes".clone()); return true }
+    if flag == "max-tokens" { o.max_tokens = parse_u64_or(val, 0u64); o.cli_set.push("max-tokens".clone()); return true }
+    if flag == "max-file-size" { o.max_file_size = parse_u64_or(val, 0u64); o.cli_set.push("max-file-size".clone()); return true }
     if flag == "offset" { o.offset = parse_u64_or(val, 0u64); return true }
     if flag == "limit" { o.limit = parse_u64_or(val, 0u64); return true }
-    if flag == "cache-max-bytes" { o.cache_max_bytes = parse_u64_or(val, 0u64); return true }
-    if flag == "cache-max-entries" { o.cache_max_entries = parse_u64_or(val, 0u64); return true }
+    if flag == "cache-max-bytes" { o.cache_max_bytes = parse_u64_or(val, 0u64); o.cli_set.push("cache-max-bytes".clone()); return true }
+    if flag == "cache-max-entries" { o.cache_max_entries = parse_u64_or(val, 0u64); o.cli_set.push("cache-max-entries".clone()); return true }
     if flag == "json-output" { o.json = true; return true }
     false
 }
@@ -264,7 +346,7 @@ priv fn is_known_value_flag(flag: str) -> bool {
     if flag == "edit-check" || flag == "replace-symbol-body" || flag == "insert-before-symbol" || flag == "insert-after-symbol" || flag == "safe-delete" || flag == "edit-payload" { return true }
     if flag == "edit-check-strong" || flag == "edit-safety" || flag == "verify" { return true }
     if flag == "graph-query" || flag == "recall" || flag == "lego" || flag == "slice" || flag == "detail" || flag == "doc-drift" { return true }
-    if flag == "clones" || flag == "pack-signatures" || flag == "explain-rank" || flag == "arch" || flag == "docs-dir" { return true }
+    if flag == "clones" || flag == "pack-signatures" || flag == "explain-rank" || flag == "arch" || flag == "docs-dir" || flag == "help-task" || flag == "wrap" { return true }
     if flag == "hotspots" || flag == "cochange" || flag == "owners" || flag == "pr-context" || flag == "quality-snapshot" || flag == "quality-delta" || flag == "quality-preset" || flag == "quality-cut" || flag == "quality-ack" || flag == "situ" { return true }
     if flag == "top-k" || flag == "depth" || flag == "max-bytes" || flag == "max-tokens" || flag == "max-file-size" || flag == "offset" || flag == "limit" || flag == "cache-max-bytes" || flag == "cache-max-entries" || flag == "json-output" { return true }
     if flag == "batch" || flag == "exclude" || flag == "cache" || flag == "max-memory" { return true }
@@ -288,7 +370,7 @@ priv fn apply_value_flag(mut o: Opts, flag: str, val: str) -> bool needs { std.s
 }
 
 priv fn parse_opts(args: Vec<str>) -> Opts needs { std.sys.Stdio } {
-    let o: Opts = Opts { root: ".", mode: "map", query: "", top_k: 200u64, depth: 64u64, json: false, batch_path: "", mcp: false, max_bytes: 0u64, max_tokens: 0u64, max_file_size: 0u64, max_memory: 0u64, offset: 0u64, limit: 0u64, cache_max_bytes: 0u64, cache_max_entries: 0u64, verify_mode: "", edit_payload: "", apply: false, force: false, excludes: Vec.new<str>(), docs_dir: "", cache_dir: "", no_cache: false, cache_stats: false, cache_prune: false, no_ignore: false, all_reaching: false, verify: false, quality_preset: "default", quality_cut: 0u64, quality_ack: false, quality_ack_reason: "" }
+    let o: Opts = Opts { root: ".", mode: "map", query: "", top_k: 200u64, depth: 64u64, json: false, batch_path: "", mcp: false, max_bytes: 0u64, max_tokens: 0u64, max_file_size: 0u64, max_memory: 0u64, offset: 0u64, limit: 0u64, cache_max_bytes: 0u64, cache_max_entries: 0u64, verify_mode: "", edit_payload: "", apply: false, force: false, excludes: Vec.new<str>(), docs_dir: "", cache_dir: "", no_cache: false, cache_stats: false, cache_prune: false, no_ignore: false, all_reaching: false, verify: false, quality_preset: "default", quality_cut: 0u64, quality_ack: false, quality_ack_reason: "", no_config: false, cli_set: Vec.new<str>() }
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -316,7 +398,7 @@ priv fn parse_opts(args: Vec<str>) -> Opts needs { std.sys.Stdio } {
                     o.mode = "bad"
                     return o
                 }
-                let optional_bare: bool = flag == "quality-delta" || flag == "quality-ack" || flag == "test-gate" || flag == "situ"
+                let optional_bare: bool = flag == "quality-delta" || flag == "quality-ack" || flag == "test-gate" || flag == "situ" || flag == "wrap"
                 if optional_bare && i + 1u64 < args.len() && args[i + 1u64].starts_with("-") {
                     val = "".clone()
                 } else if i + 1u64 < args.len() {
