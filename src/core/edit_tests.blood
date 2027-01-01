@@ -357,3 +357,23 @@ test "edit: check reports call-site arity checks and mismatches" {
     let wid: u64 = edit_test_id(bad_idx, "weird", "s.blood")
     assert edit_check_json(bad_idx, wid).contains("\"params_known\":1")
 }
+
+test "edit: error and verify-failed rollback XML/JSON renderers are deterministic" {
+    assert edit_error_xml("symlink-target") == "<edit error='symlink-target'/>\n"
+    assert edit_error_json("symlink-target") == "{\"error\":\"symlink-target\"}\n"
+    assert edit_error_xml("dirty-target") == "<edit error='dirty-target'/>\n"
+    assert edit_error_json("untracked-target") == "{\"error\":\"untracked-target\"}\n"
+    let vx1: str = edit_verify_failed_xml("write-verify-failed", true)
+    assert vx1 == "<edit error='write-verify-failed' rolled_back='1'/>\n"
+    let vx0: str = edit_verify_failed_xml("write-verify-failed", false)
+    assert vx0 == "<edit error='write-verify-failed' rolled_back='0'/>\n"
+    let vj1: str = edit_verify_failed_json("write-verify-failed", true)
+    assert vj1 == "{\"error\":\"write-verify-failed\",\"rolled_back\":true}\n"
+    let parsed1: std.json.Value = std.json.decode<std.json.Value>(vj1)?
+    assert parsed1.get("error")? == std.json.decode<std.json.Value>("\"write-verify-failed\"")?
+    assert parsed1.get("rolled_back")? == std.json.decode<std.json.Value>("true")?
+    let vj0: str = edit_verify_failed_json("write-verify-failed", false)
+    assert vj0 == "{\"error\":\"write-verify-failed\",\"rolled_back\":false}\n"
+    let parsed0: std.json.Value = std.json.decode<std.json.Value>(vj0)?
+    assert parsed0.get("rolled_back")? == std.json.decode<std.json.Value>("false")?
+}

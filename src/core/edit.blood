@@ -418,6 +418,28 @@ pub fn edit_result_xml(r: EditResult) -> str {
     "<edit path='${xml_escape(r.path)}' start_line='${r.start_line}' end_line='${r.end_line}' old_lines='${r.old_lines}' new_lines='${r.new_lines}' new_text='${xml_escape(r.new_text)}'/>\n"
 }
 
+/// XML error response for an edit operation.
+pub fn edit_error_xml(tag: str) -> str {
+    "<edit error='${xml_escape(tag)}'/>\n"
+}
+
+/// JSON error response for an edit operation.
+pub fn edit_error_json(tag: str) -> str {
+    "{\"error\":${json_escape(tag)}}\n"
+}
+
+/// XML error response for a post-apply verification failure, disclosing whether rollback succeeded.
+pub fn edit_verify_failed_xml(tag: str, rolled_back: bool) -> str {
+    let rb: str = if rolled_back { "1" } else { "0" }
+    "<edit error='${xml_escape(tag)}' rolled_back='${rb}'/>\n"
+}
+
+/// JSON error response for a post-apply verification failure, disclosing whether rollback succeeded.
+pub fn edit_verify_failed_json(tag: str, rolled_back: bool) -> str {
+    let rb: str = if rolled_back { "true" } else { "false" }
+    "{\"error\":${json_escape(tag)},\"rolled_back\":${rb}}\n"
+}
+
 /// Count parameters in a definition signature's first parenthesized list and report whether the
 /// list was found. Angle/brace/bracket nesting is respected for commas; this is a heuristic.
 priv fn edit_param_scan(sig: str) -> (u64, bool) {

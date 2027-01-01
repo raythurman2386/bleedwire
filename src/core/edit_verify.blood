@@ -739,3 +739,41 @@ pub fn edit_safety_json(idx: Index, target_id: u64) -> str {
     let dead: u64 = if ev_dead_candidate(idx, target_id) { 1u64 } else { 0u64 }
     "{\"of\":${json_escape(d.name)},\"t\":${json_escape(d.kind)},\"path\":${json_escape(d.path)},\"line\":${d.line},\"end_line\":${d.end_line},\"has_callers\":${has_callers},\"is_pub\":${is_pub},\"tested_by\":${tested_by},\"dead_candidate\":${dead},\"count\":1,\"counts_floor\":1}\n"
 }
+
+/// Classify `git status --porcelain=v1` output for a single target file.
+/// Returns `Option.None` when the file is clean (or ignored), `Option.Some("untracked-target")`
+/// for `??`, or `Option.Some("dirty-target")` for any staged, unstaged, or unmerged change.
+pub fn edit_classify_git_status(porcelain: str) -> Option<str> {
+    if porcelain.len() == 0u64 {
+        return Option<str>.None
+    }
+    let lines: Vec<str> = porcelain.split("\n")
+    let has_dirty: bool = false
+    let has_untracked: bool = false
+    for raw in lines {
+        let line: str = if raw.ends_with("\r") {
+            raw[0u64..raw.len() - 1u64].clone()
+        } else {
+            raw.clone()
+        }
+        if line.len() < 2u64 {
+            continue
+        }
+        let x: u8 = line.byte(0u64)
+        let y: u8 = line.byte(1u64)
+        if x == '?' && y == '?' {
+            has_untracked = true
+        } else if x == '!' && y == '!' {
+            continue
+        } else if x != ' ' || y != ' ' {
+            has_dirty = true
+        }
+    }
+    if has_dirty {
+        return Option<str>.Some("dirty-target")
+    }
+    if has_untracked {
+        return Option<str>.Some("untracked-target")
+    }
+    Option<str>.None
+}

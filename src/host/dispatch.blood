@@ -358,26 +358,8 @@ priv fn resolve_edit_payload(o: Opts) -> Option<str> needs { std.sys.Stdio, std.
     Option<str>.None
 }
 
-priv fn apply_edit_result(r: EditResult, expected: str) -> Option<str> needs { std.sys.Fs } {
-    let current_opt: Option<str> = try {
-        Option.Some(std.sys.Fs.read_text(r.path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
-    }
-    if current_opt is Option.None { return Option<str>.Some("stale-file") }
-    let current: str = current_opt ?? ""
-    if current != expected { return Option<str>.Some("stale-file") }
-    try {
-        let bytes: [u8] = r.new_text
-        std.sys.Fs.write_atomic(r.path, bytes)?
-        Option<str>.None
-    } catch {
-        std.sys.IoError { .. } => Option<str>.Some("write-failed")
-    }
-}
-
 priv fn emit_edit_error(o: Opts, tag: str) -> u8 needs { std.sys.Stdio } {
-    let msg: str = if o.json { "{\"error\":${json_escape(tag)}}\n" } else { "<edit error='${xml_escape(tag)}'/>\n" }
+    let msg: str = if o.json { edit_error_json(tag) } else { edit_error_xml(tag) }
     let _ = write_stdout(msg)
     1u8
 }
@@ -479,10 +461,24 @@ priv fn run_edit_mode(idx: Index, o: Opts, targets: Vec<u64>) -> u8 needs { std.
         return 1u8
     }
     if o.apply {
-        let apply_err: Option<str> = apply_edit_result(r, file_text)
-        if apply_err is Option.Some(tag) { return emit_edit_error(o, tag) }
-        if o.verify {
-            if !verify_written_edit_mode(r, o.verify_mode, o.root.clone()) { return emit_edit_error(o, "write-verify-failed") }
+        let apply_opts: EditApplyOpts = EditApplyOpts {
+            verify: o.verify,
+            verify_mode: o.verify_mode.clone(),
+            root: o.root.clone(),
+            force: o.force,
+        }
+        let outcome: EditApplyOutcome = edit_apply_with_rollback(r.clone(), file_text, apply_opts)
+        if !outcome.ok {
+            if outcome.verify_failed {
+                let msg: str = if o.json {
+                    edit_verify_failed_json(outcome.error.clone(), outcome.rolled_back)
+                } else {
+                    edit_verify_failed_xml(outcome.error.clone(), outcome.rolled_back)
+                }
+                let _ = write_stdout(msg)
+                return 1u8
+            }
+            return emit_edit_error(o, outcome.error)
         }
     }
     let out: str = if o.json { edit_result_json(r) } else { edit_result_xml(r) }
