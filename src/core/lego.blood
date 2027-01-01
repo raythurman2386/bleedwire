@@ -115,18 +115,46 @@ priv fn lg_find_target(idx: Index, name: str) -> LgTarget {
     t
 }
 
-/// The trait path token after `impl ` (before whitespace or `<`), reduced to its final segment.
+/// Trait path of an `impl` display name, reduced to its final segment. Skips an optional leading
+/// generic parameter list (`impl<T> Tr for Box2<T>` and `impl<T: Show> Tr for Box2<T>`) and any
+/// generic arguments on the trait path itself (`impl<T> Tr<T> for Box2<T>` -> `Tr`).
 priv fn lg_trait_from_impl(name: str) -> str {
-    if !name.starts_with("impl ") { return "".clone() }
-    let rest: str = name[5u64..name.len()].trim()
-    let n: u64 = rest.len()
-    let end: u64 = 0u64
-    while end < n {
-        let b: u8 = rest.byte(end)
-        if b == ' ' || b == '\t' || b == '\r' || b == '<' { break }
-        end += 1u64
+    let n: u64 = name.len()
+    if n <= 4u64 || !name.starts_with("impl") { return "".clone() }
+    let after_impl: u8 = name.byte(4u64)
+    if after_impl != ' ' && after_impl != '\t' && after_impl != '\r'
+        && after_impl != '\n' && after_impl != '<' {
+        return "".clone()
     }
-    let path: str = rest[0u64..end].clone()
+    let i: u64 = 4u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1u64 } else { break }
+    }
+    // Skip the leading generic parameter list, tracking nested angle groups.
+    if i < n && name.byte(i) == '<' {
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < n && depth > 0u64 {
+            let b: u8 = name.byte(i)
+            if b == '<' { depth += 1u64 }
+            else if b == '>' { depth -= 1u64 }
+            i += 1u64
+        }
+        if depth > 0u64 { return "".clone() }
+        while i < n {
+            let b: u8 = name.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1u64 } else { break }
+        }
+    }
+    let start: u64 = i
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '<' { break }
+        i += 1u64
+    }
+    if i <= start { return "".clone() }
+    let path: str = name[start..i].clone()
     final_segment(path)
 }
 

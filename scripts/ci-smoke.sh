@@ -8,7 +8,7 @@
 # Verifies: --version/--help, bad-flag exit 2, map XML/JSON output (with external header),
 # alternate flag-spelling byte determinism, row-level --max-tokens shaping, new verbs
 # (--deps/--doctor/--skipped/--graph-query/--pack-task v2), parse-cache round-trip +
-# --no-cache determinism, MCP initialize/tools/list/ping/exit over printf (38 tools), batch
+# --no-cache determinism, MCP initialize/tools/list/ping/exit over printf (42 tools), batch
 # XML/JSON including new verbs, and self dead-code 0. Uses python3 for strict XML/JSON
 # validation when available; otherwise falls back to grep checks. Works against the
 # repository's own `src` tree.
@@ -61,7 +61,7 @@ case "$ver" in
 esac
 "$BIN" --help > "$TMP/help.txt"
 grep -q 'Usage:' "$TMP/help.txt" || fail "--help missing Usage:"
-for flag in --mcp --test-gate --deps --doctor --graph-query --pack-signatures --clones; do
+for flag in --mcp --test-gate --deps --doctor --graph-query --pack-signatures --clones --situ --run-trace --cache-prune --no-ignore --max-file-size --verify --quality-delta --offset --limit --cache-max-bytes --cache-max-entries; do
   grep -q -- "$flag" "$TMP/help.txt" || fail "--help missing $flag"
 done
 
@@ -147,7 +147,13 @@ assert root.tag == "r" and "over_ceiling" in root.attrib
 assert root.attrib["over_ceiling"] == "0"
 PY
 fi
-note "max-tokens shaping ok"
+# universal pagination/shaping on non-map verbs
+run_rc "$TMP/page.json" 0 "$BIN" src --exclude=vendor/blood-syntax --no-cache --limit=2 --json
+grep -q '"shown":2' "$TMP/page.json" || fail "map pagination shown missing"
+grep -q '"limit":2' "$TMP/page.json" || fail "map pagination limit missing"
+run_rc "$TMP/grep_page.xml" 0 "$BIN" src --exclude=vendor/blood-syntax --no-cache --grep=parse_opts --offset=1 --limit=2
+grep -q "shown='2'" "$TMP/grep_page.xml" && grep -q "offset='1'" "$TMP/grep_page.xml" || fail "grep pagination missing"
+note "max-tokens shaping and universal pagination ok"
 
 # --- new verbs sample: deps, doctor, skipped, graph-query, pack-task v2, dead-code 0 ---
 "$BIN" src --exclude=vendor/blood-syntax --no-cache --deps --json > "$TMP/deps.json"
@@ -198,7 +204,17 @@ grep -Eq 'cache enabled=1 hits=0 misses=[1-9][0-9]* stores=[1-9][0-9]* load_erro
 grep -Eq 'cache enabled=1 hits=[1-9][0-9]* misses=0 stores=0 load_errors=0' "$TMP/cache2.err" \
   || fail "warm cache stats unexpected: $(cat "$TMP/cache2.err")"
 [[ -n "$(find "$CACHE_DIR" -type f -name '*.cache' -print -quit)" ]] || fail "cache directory has no entries"
+"$BIN" src --exclude=vendor/blood-syntax --cache="$CACHE_DIR" --cache-prune --json > "$TMP/prune.json"
+grep -q '"schema":"bleedwire.cache-prune/v1"' "$TMP/prune.json" || fail "cache-prune schema missing"
+grep -q '"removed":[1-9][0-9]*' "$TMP/prune.json" || fail "cache-prune removed count missing"
+[[ ! -d "$CACHE_DIR/v1" ]] || fail "cache-prune left v1 tree"
 note "cache round-trip ok (cold misses/stores, warm hits, --no-cache identical)"
+# cache size/entry cap trims entries and reports evicted
+"$BIN" src --exclude=vendor/blood-syntax --cache="$CACHE_DIR" --cache-max-entries=3 --cache-stats --json > "$TMP/cap.json" 2> "$TMP/cap.err"
+grep -Eq 'evicted=[1-9][0-9]*' "$TMP/cap.err" || fail "cache-max-entries did not evict: $(cat "$TMP/cap.err")"
+cap_count="$(find "$CACHE_DIR/v1" -type f -name '*.cache' | wc -l | tr -d ' ')"
+[[ "$cap_count" -le 3 ]] || fail "cache-max-entries left $cap_count entries"
+note "cache limit eviction ok"
 
 # --- MCP smoke via printf ---
 printf '%s\n' \
@@ -216,8 +232,12 @@ awk 'NF && $0 !~ /^\{"jsonrpc":"2\.0",/' "$TMP/mcp.jsonl" | grep -q . \
 grep -q '"name":"bleedwire_map"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_map"
 grep -q '"name":"bleedwire_pack_task_budget"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_pack_task_budget"
 grep -q '"name":"bleedwire_graph_query"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_graph_query"
+grep -q '"name":"bleedwire_quality_snapshot"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_quality_snapshot"
+grep -q '"name":"bleedwire_quality_delta"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_quality_delta"
+grep -q '"name":"bleedwire_skipped"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_skipped"
+grep -q '"name":"bleedwire_doctor"' "$TMP/mcp.jsonl" || fail "MCP tools/list missing bleedwire_doctor"
 tool_count="$(grep -o '"name":"bleedwire_[a-z_]*"' "$TMP/mcp.jsonl" | wc -l | tr -d ' ')"
-[[ "$tool_count" -eq 38 ]] || fail "MCP tools/list expected 38 tools, counted $tool_count"
+[[ "$tool_count" -eq 42 ]] || fail "MCP tools/list expected 42 tools, counted $tool_count"
 ping_count="$(grep -c '"result":{}' "$TMP/mcp.jsonl" || true)"
 [[ "$ping_count" -ge 2 ]] || fail "MCP ping/exit empty-result responses missing"
 
@@ -236,14 +256,14 @@ assert init["protocolVersion"] == "2025-03-26", init
 assert init["capabilities"] == {"tools": {}}, init
 assert init["serverInfo"] == {"name": "bleedwire", "version": "0.1.0"}, init
 tools = msgs[1]["result"]["tools"]
-assert len(tools) == 38, len(tools)
+assert len(tools) == 42, len(tools)
 names = {t["name"] for t in tools}
-for want in ("bleedwire_map", "bleedwire_test_gate", "bleedwire_graph_query", "bleedwire_pack_task_budget", "bleedwire_edit_safety"):
+for want in ("bleedwire_map", "bleedwire_test_gate", "bleedwire_graph_query", "bleedwire_pack_task_budget", "bleedwire_edit_safety", "bleedwire_quality_snapshot", "bleedwire_quality_delta", "bleedwire_skipped", "bleedwire_doctor"):
     assert want in names, want
 assert msgs[2]["result"] == {}, msgs[2]
 assert msgs[3]["result"] == {}, msgs[3]
 PY
-  note "MCP initialize/tools/list/ping/exit validated with python3 (38 tools)"
+  note "MCP initialize/tools/list/ping/exit validated with python3 (42 tools)"
 else
   note "python3 unavailable; used grep checks for MCP"
 fi

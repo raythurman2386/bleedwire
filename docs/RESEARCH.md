@@ -3,7 +3,7 @@
 Research notes and design for a **Blood-only** version of [ripwire](https://github.com/redhat-et/ripwire),
 written in [Blood](https://github.com/anomalyco/blood). This document was produced alongside a
 working M0 prototype in this directory (`bleedwire`) that compiles and passes its tests with the
-local Blood `0.0.25` toolchain.
+local Blood toolchain (research baseline was `0.0.25`; the workspace is now pinned to `0.0.30`).
 
 ---
 
@@ -196,12 +196,13 @@ generated-from-`@derive` marks.
   `schema` fields on structured answers.
 - Exit codes: `0` answer, `1` no matching def / refusal / bad input / git error / invalid
   `--pr-context` base / edit refusal (`parse-rejected`, `missing-payload`, ...), `2` unknown flag,
-  `--quality-delta` debt, or `--arch` violation, `3` `--max-tokens` shaped `map`/`--for` withheld
-  rows or exceeded its ceiling, `4` `--test-gate` found tests to run. Batch precedence is
+  `--quality-delta` debt, or `--arch` violation, `3` `--max-tokens` shaped output withheld
+  rows or exceeded its ceiling (any verb), `4` `--test-gate` found tests to run. Batch precedence is
   `1` > `4` > `0`.
-- `--max-tokens` on `map`/`--for` is row-level shaping (whole rows omitted, complete XML/JSON
-  envelope with `est_tokens`/`fit_bytes`/`shown`/`withheld`/`over_ceiling`), never raw truncation;
-  other modes ignore it. `--pack-task` v2 enforces a quota-governed byte budget.
+- `--max-tokens` and `--offset`/`--limit` apply universal row-level shaping/pagination to every
+  query verb (whole rows omitted, complete XML/JSON envelope with
+  `est_tokens`/`fit_bytes`/`shown`/`withheld`/`over_ceiling`/`offset`/`limit`), never raw
+  truncation; `--pack-task` v2 enforces a quota-governed byte budget and `--batch` ignores shaping.
 - Disclosed limits: resolution is heuristic (no type inference/K2); `external` vs `unresolved`
   is qualifier/builtin/manifest heuristic; edit validation is exact-parser syntax only.
 
@@ -216,12 +217,12 @@ generated-from-`@derive` marks.
 | `--test-gate`, `--affected` | Blood-aligned 1-hop/sibling planner (`--all-reaching`) with shortest witness paths for extra tests, `*_tests.blood` naming | done (heuristic graph approximation) |
 | `--uses` (read/write/import) | call sites + whole-word textual mentions; typed uses from K2 | call/textual done; typed uses future |
 | `--quality-panel`, `--hotspots`, `--clones`, `--lint`, `--metrics` | approximate complexity, signals, Tarjan cycles, token-skeleton clones | quality-panel/hotspots/metrics/clones done; `--lint` not a bleedwire verb |
-| `--quality-delta`, `--edit-check`, `--replace-symbol-body` | deterministic snapshots, span edits validated by exact parser, strong edit checks/safety | done (syntax validation only; no post-apply compiler check) |
+| `--quality-delta`, `--edit-check`, `--replace-symbol-body` | deterministic snapshots, span edits validated by exact parser, strong edit checks/safety | done (call-site arity + HEAD contract surface; `--verify[=parse|check|test|all]` post-apply gates; no rollback) |
 | `--path`, `--connect`, `--around`, `--graph-query`, `--batch` | BFS on the same adjacency; tiny query grammar; batch input file (38 verbs) | done |
-| `--pr-context`, `--merge-scout`, `--situ`, `--owners`, `--cochange` | git history + changed-file call graph seeds | pr-context/owners/cochange done; merge-scout/situ future |
-| `--from-trace`, `--run-trace` | parse compiler/backtrace frames (`path:line`), map to defs via `def_at` | from-trace done; run-trace future |
+| `--pr-context`, `--merge-scout`, `--situ`, `--owners`, `--cochange` | git history + changed-file call graph seeds | pr-context/owners/cochange/situ done; merge-scout future |
+| `--from-trace`, `--run-trace` | parse compiler/backtrace frames (`path:line`), map to defs via `def_at` | from-trace and argv-only `--run-trace=CMD` done |
 | `--scan-skill(s)` | json/grammar heuristics; optional, Blood-only repo skills use `skills/blood` | M3 (optional) |
-| MCP server (38 tools) | hand-rolled stdio JSON-RPC in `src/mcp/server.blood`; same renderers as CLI; keep CLI primary | done (read-only tools, 4 MiB line bound) |
+| MCP server (42 tools) | hand-rolled stdio JSON-RPC in `src/mcp/server.blood`; same renderers as CLI; keep CLI primary | done (read-only tools, 4 MiB line bound, tools/list pagination, universal tool offset/limit/max-tokens, protocol negotiation) |
 | `--json` | JSON allow-list mirror of XML | done across verbs |
 | Edit verbs / safe-delete / slice | byte-span replace/insert/delete + line fallback; lexical slice | done (syntax-validated edits; lexical slice) |
 | `--arch`, `--doc-drift`, `--flags` | layering rules file; `///` docs vs defs; `--flags` not implemented | arch/doc-drift done; flags future |
@@ -249,7 +250,7 @@ generated-from-`@derive` marks.
 ### 3.9 MCP and agent integration
 
 `src/mcp/server.blood` implements the MCP stdio front door directly (newline-delimited JSON-RPC 2.0
-over a bounded 4 MiB line reader) rather than depending on `pkg/mcp`. It exposes 38 read-only
+over a bounded 4 MiB line reader) rather than depending on `pkg/mcp`. It exposes 42 read-only
 tools over the same renderers as the CLI: `bleedwire_map`, `bleedwire_defs`, `bleedwire_callers`,
 `bleedwire_callees`, `bleedwire_impact`, `bleedwire_for`, `bleedwire_grep`,
 `bleedwire_dead_code`, `bleedwire_test_gate`, `bleedwire_expand`, `bleedwire_outline`,
@@ -259,16 +260,18 @@ tools over the same renderers as the CLI: `bleedwire_map`, `bleedwire_defs`, `bl
 `bleedwire_graph_query`, `bleedwire_clones`, `bleedwire_pack_signatures`, `bleedwire_skeleton`,
 `bleedwire_slice`, `bleedwire_arch`, `bleedwire_pack_task_budget`, `bleedwire_recall`,
 `bleedwire_lego`, `bleedwire_doc_drift`, `bleedwire_detail`, `bleedwire_explain_rank`,
-`bleedwire_edit_check_strong`, and `bleedwire_edit_safety`. Git history, snapshot/delta, actual
-edit verbs, batch, `--doctor`, and `--skipped` remain CLI-only. Keep the CLI primary (same reason
-ripwire does: MCP schemas cost context every session). A `wrap`-style recipe that prints, never
-edits, agent configs remains future work.
+`bleedwire_edit_check_strong`, `bleedwire_edit_safety`, `bleedwire_quality_snapshot`,
+`bleedwire_quality_delta`, `bleedwire_skipped`, and `bleedwire_doctor`. Git history, actual edit
+verbs, batch, and cache/ignore/size controls remain CLI-only because `bleedwire.mcp` stays
+`caps: [.Stdio]`; skipped/doctor use startup context passed from the host. Keep the CLI primary
+(same reason ripwire does: MCP schemas cost context every session). A `wrap`-style recipe that
+prints, never edits, agent configs remains future work.
 
 ---
 
 ## 4. What was built and measured
 
-Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT syntax parser):
+Implemented modules (all pure Blood 0.0.30, std-only, plus the vendored MIT syntax parser):
 
 - `src/core/lex.blood`, `src/core/parse.blood`, `src/core/parse_exact.blood` + `parse_exact/{syntax,types,expr,item}.blood`, `vendor/blood-syntax/**` — exact-first
   Blood parser with M0 fallback, byte spans, attrs, docs, receiver/owner hints.
@@ -279,21 +282,28 @@ Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT synt
   core queries.
 - `src/core/query.blood` + `query/{graph,context,task,quality,trace}.blood` — outline, tree, path,
   connect, around, uses, exemplar, classic pack-task, metrics, quality-panel, affected, from-trace.
-- `src/core/budget.blood` + `budget/{packs,task_pack}.blood` — row-shaped map/`--for`
-  (`--max-tokens`), signature pack, skeleton, detail, explain-rank, quota-governed pack-task v2.
+- `src/core/budget.blood` + `budget/{packs,task_pack}.blood` — signature pack, skeleton, detail,
+  explain-rank, quota-governed pack-task v2; `src/core/shape.blood` owns universal row-level
+  `--max-tokens` shaping and `--offset`/`--limit` pagination across every verb.
 - `src/core/insights.blood` — pure `--deps`, `--external-surface`, `--skipped`, `--graph-query`;
-  `src/host/doctor.blood` adds the git-aware `--doctor` checks.
+  `src/core/doctor.blood` owns pure doctor rendering with supplied git availability (host adds
+  `git_available`, MCP receives startup context); `src/core/ignore.blood` is the pure
+  `.gitignore`/`.ignore` matcher (including backslash escapes) for workspace-aware host crawling.
 - `src/core/clones.blood`, `src/core/slice.blood`, `src/core/recall.blood`, `src/core/lego.blood`, `src/core/docdrift.blood`,
   `src/core/arch.blood` — clone groups, lexical slice, recall (index/docs), trait/service checklist,
   doc-drift heuristic, layering rules gate; `src/core/quality.blood` owns the pure quality
   snapshot/delta.
-- `src/host/history.blood` — git hotspots, co-change, owners, PR context (validated base).
-- `src/core/edit.blood`, `src/core/edit_verify.blood` — byte-span/line edit planning, exact-parser
-  validation + diff preview, strong edit-check, edit-safety.
+- `src/host/history.blood` — git hotspots, co-change, owners, PR context (validated base), situ
+  working-tree briefing, and git-revision quality baselines.
+- `src/core/edit.blood`, `src/core/edit_verify.blood` — byte-span/line edit planning,
+  call-site arity + contract probing, exact-parser validation + diff preview, strong edit-check,
+  edit-safety.
 - `src/core/cache.blood` — pure BLAKE3 key/format/strict codec (`v1`); `src/host/cache_io.blood`
-  owns environment root resolution, atomic Fs load/store, and cached index builds.
+  owns environment root resolution, atomic Fs load/store, cached index builds, prune, and
+  oldest-mtime size/entry eviction.
 - `src/mcp/` (`server.blood`, `schema.blood`, `tools.blood`) — `bleedwire.mcp` package
-  (`caps: [.Stdio]`); hand-rolled stdio MCP JSON-RPC server with 38 read-only tools.
+  (`caps: [.Stdio]`); hand-rolled stdio MCP JSON-RPC server with 42 read-only tools, protocol
+  negotiation, tools/list pagination, and universal per-tool shaping.
 - `src/core/batch/` (`runner.blood`, `answers.blood`) — batch query runner over XML/JSON
   answers (38 verbs).
 - `src/core/render.blood`, `src/host/` (`main.blood`, `cli.blood`, `crawl.blood`, `output.blood`,
@@ -303,21 +313,24 @@ Implemented modules (all pure Blood 0.0.25, std-only, plus the vendored MIT synt
   `docs/RELEASE.md`, plus research artifacts `docs/PARITY.md`, `docs/PARSER_REUSE.md`,
   `docs/DOGFOOD.md`.
 
-Verification with Blood 0.0.25 (current wave snapshot):
+Verification with Blood 0.0.30 (current wave snapshot):
 
 - `blood check .` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 151 tests passed, 0 failed across
-  28 test files (exact/M0 differential, manifests, cache format/self-heal, shaping/budget, new
+- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 214 tests passed, 0 failed across
+  31 test files (exact/M0 differential, manifests, cache format/self-heal/shaping/budget, new
   analysis verbs, temp-git-repo history, validated edits, MCP stdio capture, batch, optimization
   regressions, host CLI capture; pure core tests use no host capabilities)
 - `blood lint .` (or each package `bleedwire`, `bleedwire.host`, `bleedwire.mcp`, `blood-syntax`)
   → 0 findings
 - release build `--release --opt 3 --lto full` → one ~3.4 MB binary
-- self-dogfood on `src --exclude=vendor/blood-syntax` (75 indexed files: 72 parsed sources plus
-  3 package manifests, including 28 test files; the vendored parser package lives outside `src/`):
-  1,177 printable symbols, 2,584 edges, 1,473 unresolved, 5,574 external, 0 ambiguous, 0 capped;
-  `--dead-code` 0; `--doc-drift` 45 candidates; `--clones` 55 groups; cache cold→warm
-  round-trip (72 misses/stores → 72 hits) produces byte-identical stdout.
+- self-dogfood on `src --exclude=vendor/blood-syntax` (81 indexed files: 78 parsed sources plus
+  3 package manifests, including 31 test files; the vendored parser package lives outside `src/`):
+  1,444 printable symbols, 7,886 edges, 2,068 unresolved, 7,376 external, 0 ambiguous, 1 capped;
+  `--dead-code` 0; `--quality-panel` 653 risky rows; `--doc-drift` 75 candidates; `--clones` 62
+  groups; `--metrics` 1,444 defs / 26,489 lines / 6,922 approximate complexity; cache
+  cold→warm round-trip (78 misses/stores → 78 hits) produces byte-identical stdout; `--deps`
+  reports 3 package modules, 3 edges, 1,189 calls, 0 cycles; `--test-gate=parse_opts` 12 base
+  / 24 all-reaching tests with 12 witness paths.
 
 Historical measurements below predate the cache and newer verbs (re-measure before citing as
 current release numbers; see `docs/RELEASE.md` for the benchmark template). They were taken on
@@ -356,24 +369,28 @@ planner (`test_plan_k2`).
 
 **M2 — graph/agent bundle verbs (done, with limits).** `--for`, `--exemplar`, `--pack-task` v2
 quotas, `--path`/`--connect`/`--around`, `--uses`, `--outline`/`--tree`, `--metrics`,
-`--quality-panel`, `--affected`, `--from-trace`, row-level `--max-tokens` (map/`--for`),
-`--max-bytes`, `--recall` (index/docs, lexical), `--lego`, `--graph-query`, `--clones`,
-`--slice`, `--deps`, `--external-surface`, `--arch`, `--doc-drift`, `--pack-signatures`,
-`--skeleton`, `--detail`, `--explain-rank`, `--batch` (38 verbs), 38-tool read-only MCP. Still
-open: legend/dictionary compression, `wrap` recipes, token shaping for non-map modes, BM25.
+`--quality-panel`, `--affected`, `--from-trace`, universal row-level `--max-tokens` and
+`--offset`/`--limit`, `--max-bytes`, `--recall` (index/docs, lexical), `--lego`, `--graph-query`,
+`--clones`, `--slice`, `--deps`, `--external-surface`, `--arch`, `--doc-drift`,
+`--pack-signatures`, `--skeleton`, `--detail`, `--explain-rank`, `--batch` (38 verbs), 42-tool
+read-only MCP. Still open: legend/dictionary compression, `wrap` recipes, BM25, batch shaping.
 
-**M3 — change safety + history (mostly done).** `--edit-check`, `--edit-check-strong`,
-`--edit-safety`, byte-span/line edit verbs with dry-run/apply, exact-parser validation +
-parse-rejected diff preview and `missing-payload` refusal, `--safe-delete` caller gate, git
-`--hotspots`/`--cochange`/`--owners`/`--pr-context` (invalid-base refusal),
-`--quality-snapshot`/`--quality-delta`, `--from-trace`. Still open: post-apply compiler check/
-verify, atomic writes/backups, `--situ`, `--merge-scout`, `--slice-flow`.
+**M3 — change safety + history (mostly done).** `--edit-check` (call-site arity + HEAD contract),
+`--edit-check-strong`, `--edit-safety`, byte-span/line edit verbs with dry-run/apply,
+exact-parser validation + parse-rejected diff preview and `missing-payload` refusal,
+`--safe-delete` caller gate, `--verify[=parse|check|test|all]` post-apply gates, git
+`--hotspots`/`--cochange`/`--owners`/`--pr-context` (invalid-base refusal), `--situ`,
+`--quality-snapshot`/`--quality-delta` (file/git baseline), `--from-trace`/`--run-trace`.
+Still open: backup/rollback transaction, dirty/untracked guards, `--merge-scout`,
+`--slice-flow`.
 
 **M4 — scale and ecosystem (partially done).** Done: allocation/algorithm optimization pass,
-exact parser spans, `--exclude=SUBSTR`, per-file BLAKE3 content-hash cache with env override,
-`--no-cache`, `--cache-stats`, corrupt-entry self-heal, 38-tool MCP, 38-verb batch. Still open:
-parallel parse/read, manifest/graph cache, cache prune/size cap, WASM build, HTTP MCP,
-held-out Blood eval harness, compiler-verified edits.
+exact parser spans, `--exclude=SUBSTR`, `.gitignore`/`.ignore` with `--no-ignore`,
+`--max-file-size`, per-file BLAKE3 content-hash cache with env override, `--no-cache`,
+`--cache-stats`, corrupt-entry self-heal, `--cache-prune`, `--cache-max-bytes`/
+`--cache-max-entries`, 42-tool MCP with pagination/shaping, 38-verb batch. Still open:
+parallel parse/read, manifest/graph cache, WASM build, HTTP MCP, held-out Blood eval harness,
+multi-file edit transactions.
 
 ---
 

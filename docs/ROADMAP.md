@@ -4,11 +4,19 @@ Current baseline (see `docs/RESEARCH.md`, `docs/DOGFOOD.md`, `docs/COMMANDS.md`)
 CLI + MCP for Blood source trees — exact vendored compiler parser with M0 fallback, manifest
 awareness (`package.blood`/`workspace.blood`), external/unresolved split, weighted PageRank
 with edge provenance and `amb=` disclosure, Blood-aligned test planner, per-file BLAKE3 parse
-cache, row-shaped `--max-tokens` map/`--for`, quota-governed pack-task v2, 60+ flags, 38
-read-only MCP tools, 38 batch verbs, git history, exact-parser-validated edit planning, 151
-tests across 28 test files, 0 lint findings, and a four-package workspace split (pure core,
-host CLI, MCP, vendored parser). Still open: typed/K2 resolution, parallel
-parse, manifest/graph cache and prune, post-apply compiler gate, HTTP MCP, evals/bench gates.
+cache with prune/size/entry caps, universal row-level `--max-tokens` and `--offset`/`--limit`,
+quota-governed pack-task v2, 60+ flags, 42 read-only MCP tools (protocol negotiation,
+tools/list pagination, universal per-tool shaping), 38 batch verbs, git history,
+exact-parser-validated edit planning with call-site arity/HEAD contract checks and
+`--verify[=parse|check|test|all]`, 214 tests across 31 test files, 0 lint findings/warnings,
+and a four-package workspace split (pure core, host CLI, MCP, vendored parser) plus
+production-hardening work: clause-correct signatures, cache semantic validation,
+package-aware `--deps`, `prop`/sibling test planning, atomic stale-checked edits, subdirectory
+git paths, workspace-member scoping, non-call/type/field/variant refs and dependency-aware
+resolution, git-baseline `--quality-delta`, changed-set `--test-gate`, `--situ`,
+`.gitignore`/`.ignore`/`--no-ignore`, `--max-file-size`, `--cache-prune`/`--cache-max-*`,
+`--run-trace`, safe escaping, and startup-context MCP skipped/doctor tools. Still open:
+typed/K2 resolution, parallel parse, manifest/graph cache, HTTP MCP, evals/bench gates.
 
 This roadmap is ordered by dependency and user value. Effort is relative (S = days, M = 1–2
 weeks, L = multi-week for one focused developer).
@@ -42,12 +50,12 @@ A release is "complete" when all of these hold:
 **Goal:** make the current working tool reproducible and shippable.
 
 *Status:* largely done — CI, release checklist, changelog, commands/MCP/config/security docs,
-smoke script, and pinned toolchain `0.0.25` exist; no installer/publish workflow or golden
+smoke script, and pinned toolchain `0.0.30` exist; no installer/publish workflow or golden
 per-mode suite yet.
 
 - Initialize the repository, CI workflow (check, fresh tests, lint, release build, smoke tests,
   byte-determinism diff, self-dogfood `--dead-code`/`--quality-panel` gate).
-- Pin toolchain (`toolchain: "0.0.25"` or current) and document upgrade procedure; vendor
+- Pin toolchain (`toolchain: "0.0.30"` or current) and document upgrade procedure; vendor
   parser pin/update script and license notices.
 - Versioned releases, changelog, single install script, `--version`/`--help` consistency test,
   reproducible release build flags (`--release --opt 3 --lto full`).
@@ -133,12 +141,12 @@ outputs identical with/without cache; all benchmark gates in CI.
 **Goal:** finish the ripwire-class query set where it makes sense for Blood; explicitly cut the
 rest. See `docs/PARITY.md` for exact ripwire semantics.
 
-*Status:* row-level `--max-tokens` for map/`--for` (whole-row omission, `over_ceiling`/
-`fit_bytes`, complete XML/JSON), `--pack-signatures`, `--skeleton`, `--detail`, `--deps`,
-`--external-surface`, `--graph-query`, `--clones`, `--slice`, `--arch`, `--recall`,
-`--lego`, `--doc-drift`, `--doctor`, `--skipped`, and `--explain-rank` are implemented.
-Still open: token shaping for modes beyond map/`--for`, BM25 mode, legend compression,
-`--run-trace`, `--wrap`, `--help-task`, shell completions.
+*Status:* universal row-level `--max-tokens` and `--offset`/`--limit` pagination across every
+verb (whole-row omission, `over_ceiling`/`fit_bytes`, complete XML/JSON or plain-text
+disclosure), `--pack-signatures`, `--skeleton`, `--detail`, `--deps`, `--external-surface`,
+`--graph-query`, `--clones`, `--slice`, `--arch`, `--recall`, `--lego`, `--doc-drift`,
+`--doctor`, `--skipped`, `--run-trace`, and `--explain-rank` are implemented. Still open:
+BM25 mode, legend compression, `--wrap`, `--help-task`, shell completions.
 
 High-value additions:
 - **Token-budgeted shaping:** real row-level `--max-tokens`/`--token-budget` (omit rows/bodies
@@ -175,10 +183,11 @@ covered by `--help`; no unimplemented flags in help.
 **Goal:** make edits trustworthy rather than just line-range planners.
 
 *Status:* byte-span/line edit planning, exact-parser validation before writes (`parse-rejected`
-+ capped diff), `missing-payload` refusal, `--edit-check-strong`, `--edit-safety`, and
-`--pr-context` base validation are done. Still open: post-apply compiler verification/atomic
-writes/backups, stronger `--edit-check` arity/data outcomes, expanded quality-delta kinds,
-history workflows (`--situ`, `--merge-scout`), dirty/untracked guards.
++ capped diff), `missing-payload` refusal, call-site arity + HEAD contract `--edit-check`,
+`--edit-check-strong`, `--edit-safety`, atomic stale-checked writes, `--verify[=parse|check|test|all]`
+post-apply gates, `--pr-context` base validation, `--situ` working-tree briefing, and
+`--run-trace=CMD` are done. Still open: backup/rollback transactions, expanded quality-delta
+kinds, `--merge-scout`, dirty/untracked guards.
 
 - Use exact byte `span_lo/span_hi` (not only line ranges) for `--replace-symbol-body`,
   insert, delete; preserve comments/formatting/CRLF precisely; validate syntax with
@@ -203,11 +212,13 @@ packages; no write without `--apply`; all safety refusals tested.
 
 **Goal:** make agents use it correctly and cheaply.
 
-*Status:* MCP exposes 38 read-only tools (including analysis/edit-inspection verbs) with
-bounded stdio framing and the same renderers as the CLI; CLI-first docs and generic client
-stanza exist. Still open: MCP hardening (annotations, pagination, error taxonomy, protocol
-negotiation), git/edit actual-mutation tools, batch tool, `--wrap=AGENT` recipes, skill/hook
-installers, `.bleedwirerc`/`BLEEDWIRE_*`, `--help-task`.
+*Status:* MCP exposes 42 read-only tools (analysis/edit-inspection, pure quality/tests parity,
+and startup-context skipped/doctor) with bounded stdio framing, protocol negotiation,
+`tools/list` cursor/limit pagination, universal per-tool `offset`/`limit`/`max_tokens` shaping,
+`readOnlyHint` annotations, integer schemas, and the same renderers as the CLI; CLI-first docs
+and generic client stanza exist. Git history/edit-mutation tools and batch stay CLI-only while
+MCP is `caps: [.Stdio]`. Still open: `--wrap=AGENT` recipes, skill/hook installers,
+`.bleedwirerc`/`BLEEDWIRE_*`, `--help-task`.
 
 - MCP hardening: protocol versions (current modern + handshake), pagination/caps, tool
   annotations (`readOnlyHint`, `destructiveHint`), error taxonomy, structuredContent where
@@ -228,7 +239,7 @@ versions; tool schemas documented; CLI and MCP outputs identical for shared verb
 
 ## Phase 6 — Portability, packaging, and security (S–M)
 
-*Status:* CI on Ubuntu with pinned Blood 0.0.25, `docs/SECURITY.md`, `docs/RELEASE.md`,
+*Status:* CI on Ubuntu with pinned Blood 0.0.30, `docs/SECURITY.md`, `docs/RELEASE.md`,
 `docs/PARSER_REUSE.md`, `THIRD-PARTY-NOTICES.md`, parser pin notes, and cache threat/limits
 disclosure exist. Open: platform matrix, installers/checksums, WASM, fuzzing, SBOM.
 
@@ -281,12 +292,12 @@ gates, and no known claim-vs-behavior discrepancies.
 6. **Phase 7 evals** — start instrumentation during Phase 2–3, gate every release from then on.
 
 Remaining high-value sequence from the current snapshot:
-1. Typed/K2-assisted resolution and real Blood planner alignment (including batch/MCP
+1. Typed/K2-assisted resolution and real Blood planner alignment (including batch
    `test-gate` parity with the CLI planner).
-2. Manifest/graph cache layer, cache prune/size cap, parallel deterministic parse, and
-   benchmark gates on self / `blood-ttfx` / monorepo.
-3. Post-apply `blood check`/verify, atomic writes/backups, and stronger `--edit-check` arity/
-   contract data.
-4. MCP hardening (annotations, pagination, error taxonomy), `--wrap`, and `--doctor`
-   toolchain/cache checks.
+2. Manifest/graph cache layer and parallel deterministic parse; benchmark gates on self /
+   `blood-ttfx` / monorepo.
+3. Multi-file edit transactions/backups and dirty/untracked edit guards; expanded
+   quality-delta kinds.
+4. `--wrap` recipes, `--doctor` toolchain/cache diagnostics beyond index/git, and optional
+   history MCP only if the `.Stdio` capability boundary is deliberately revised.
 5. Held-out Blood eval suite + documented benchmark numbers per release.

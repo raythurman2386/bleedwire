@@ -43,13 +43,14 @@ priv fn ex_skip_ws(src: str, i: u64, hi: u64) -> u64 {
     k
 }
 
-/// Start of the declaration keyword (skips `pub`/`priv`/`linear` before it, matching M0 sigs).
+/// Start of the declaration header: skip `pub`/`priv` (recorded separately in `Def.vis`) but keep
+/// `linear`, so `linear struct`/`linear enum` signatures retain the ownership modifier.
 priv fn ex_keyword_start(src: str, at: u64, hi: u64) -> u64 {
     let i: u64 = ex_skip_ws(src, at, hi)
     let mut_k: u64 = i
     while mut_k < hi {
         let w: str = ex_word_at(src, mut_k, hi)
-        if w == "pub" || w == "priv" || w == "linear" {
+        if w == "pub" || w == "priv" {
             let nxt: u64 = ex_skip_ws(src, mut_k + w.len(), hi)
             if nxt >= hi { break }
             mut_k = nxt
@@ -71,70 +72,143 @@ priv fn ex_word_at(src: str, at: u64, hi: u64) -> str {
 }
 
 
-/// First body `{` of an item, skipping clause braces after needs/fails/ensures/from and string
-/// literals / comments. Returns `hi` when the item is bodyless.
+/// Advance past one literal (ordinary/block string, raw string, bytes/C string, or char) at `at`,
+/// clamped to `hi`. Falls back to one byte when the source does not open a valid literal.
+priv fn ex_literal_end(src: str, at: u64, hi: u64) -> u64 {
+    let found: Option<u64> = try {
+        blood.literal_scan_end(src, at)?
+    } catch {
+        blood.Rejected { .. } => Option<u64>.None
+    }
+    match found {
+        Option.Some(e) => if e > hi { hi } else { e },
+        Option.None => if at + 1u64 > hi { hi } else { at + 1u64 },
+    }
+}
+
+/// Whether `r"..."` / `r#"..."#` (zero or more `#` before the quote) starts at `at`.
+priv fn ex_raw_string_starts(src: str, at: u64, hi: u64) -> bool {
+    if at >= hi || src.byte(at) != 'r' { return false }
+    let k: u64 = at + 1u64
+    while k < hi && src.byte(k) == '#' { k += 1u64 }
+    k < hi && src.byte(k) == '"'
+}
+
+/// Index after a `//` comment starting at `i` (stopping before the line break or at `hi`).
+priv fn ex_skip_comment(src: str, i: u64, hi: u64) -> u64 {
+    let k: u64 = i
+    while k < hi && src.byte(k) != '\n' { k += 1u64 }
+    k
+}
+
+/// Index just after the balanced brace group opened at `open`, skipping nested braces, comments,
+/// and all literal forms so their delimiters cannot affect depth. Returns `hi` when unclosed.
+priv fn ex_skip_brace_group(src: str, open: u64, hi: u64) -> u64 {
+    let i: u64 = open + 1u64
+    let depth: u64 = 1u64
+    while i < hi && depth > 0u64 {
+        let b: u8 = src.byte(i)
+        if b == '/' && i + 1u64 < hi && src.byte(i + 1u64) == '/' {
+            i = ex_skip_comment(src, i + 2u64, hi)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = ex_literal_end(src, i, hi)
+            continue
+        }
+        if b == 'r' && ex_raw_string_starts(src, i, hi) {
+            i = ex_literal_end(src, i, hi)
+            continue
+        }
+        if (b == 'b' || b == 'c') && i + 1u64 < hi && src.byte(i + 1u64) == '"' {
+            i = ex_literal_end(src, i, hi)
+            continue
+        }
+        if b == '{' {
+            depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == '}' {
+            depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if ex_is_word_byte(b) && !(b >= '0' && b <= '9') {
+            let w: str = ex_word_at(src, i, hi)
+            if w.len() > 0u64 { i += w.len(); continue }
+        }
+        i += 1u64
+    }
+    if depth == 0u64 { i } else { hi }
+}
+
+/// First body `{` of an item, skipping clause braces after needs/fails/ensures/from and the
+/// opening brace of a `requires`/`ensures`/`where` condition or closure, plus string literals and
+/// comments. Clause state survives whitespace/comments between the keyword and its `{`. Returns
+/// `hi` when the item is bodyless.
 priv fn ex_body_brace(src: str, start: u64, hi: u64) -> u64 {
+    let n: u64 = if hi > src.len() { src.len() } else { hi }
     let i: u64 = start
     let paren: u64 = 0u64
     let bracket: u64 = 0u64
     let clause: bool = false
-    while i < hi {
+    while i < n {
         let b: u8 = src.byte(i)
-        if b == '/' && i + 1u64 < hi && src.byte(i + 1u64) == '/' {
-            while i < hi && src.byte(i) != '\n' { i += 1u64 }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1u64; continue }
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            i = ex_skip_comment(src, i + 2u64, n)
             continue
         }
-        if b == '"' {
-            i += 1u64
-            while i < hi {
-                if src.byte(i) == '\\' && i + 1u64 < hi { i += 2u64; continue }
-                if src.byte(i) == '"' { i += 1u64; break }
-                i += 1u64
-            }
+        if b == '"' || b == '\'' {
+            i = ex_literal_end(src, i, n)
             clause = false
             continue
         }
-        if b == '\'' {
-            // char literal: 'x', '\n', or a lifetime-like tick; skip a short literal safely
-            if i + 2u64 < hi && src.byte(i + 2u64) == '\'' { i += 3u64; clause = false; continue }
-            if i + 3u64 < hi && src.byte(i + 1u64) == '\\' && src.byte(i + 3u64) == '\'' { i += 4u64; clause = false; continue }
-            i += 1u64
+        if b == 'r' && ex_raw_string_starts(src, i, n) {
+            i = ex_literal_end(src, i, n)
+            clause = false
             continue
         }
-        if b == '(' { paren += 1u64; i += 1u64; clause = false; continue }
-        if b == ')' { if paren > 0u64 { paren -= 1u64 }; i += 1u64; clause = false; continue }
-        if b == '[' { bracket += 1u64; i += 1u64; continue }
-        if b == ']' { if bracket > 0u64 { bracket -= 1u64 }; i += 1u64; clause = false; continue }
+        if (b == 'b' || b == 'c') && i + 1u64 < n && src.byte(i + 1u64) == '"' {
+            i = ex_literal_end(src, i, n)
+            clause = false
+            continue
+        }
+        if b == '(' { paren += 1u64; clause = false; i += 1u64; continue }
+        if b == ')' { if paren > 0u64 { paren -= 1u64 }; clause = false; i += 1u64; continue }
+        if b == '[' { bracket += 1u64; clause = false; i += 1u64; continue }
+        if b == ']' { if bracket > 0u64 { bracket -= 1u64 }; clause = false; i += 1u64; continue }
         if b == '{' {
             if paren > 0u64 || bracket > 0u64 || clause {
-                // skip balanced group
-                let mut_depth: u64 = 1u64
-                i += 1u64
-                while i < hi && mut_depth > 0u64 {
-                    let c: u8 = src.byte(i)
-                    if c == '{' { mut_depth += 1u64 }
-                    else if c == '}' { mut_depth -= 1u64 }
-                    else if c == '"' {
-                        i += 1u64
-                        while i < hi {
-                            if src.byte(i) == '\\' && i + 1u64 < hi { i += 2u64; continue }
-                            if src.byte(i) == '"' { break }
-                            i += 1u64
-                        }
-                    }
-                    i += 1u64
-                }
+                i = ex_skip_brace_group(src, i, n)
                 clause = false
                 continue
             }
             return i
         }
-        if b == '}' { return hi }
+        if b == '}' { return n }
+        if b == 'r' && i + 1u64 < n && src.byte(i + 1u64) == '#'
+            && i + 2u64 < n && ex_is_word_byte(src.byte(i + 2u64)) {
+            // Escaped identifier `r#where` etc: never a clause keyword.
+            i += 2u64
+            while i < n && ex_is_word_byte(src.byte(i)) { i += 1u64 }
+            clause = false
+            continue
+        }
         if ex_is_word_byte(b) && !(b >= '0' && b <= '9') {
-            let w: str = ex_word_at(src, i, hi)
+            let w: str = ex_word_at(src, i, n)
             if w.len() > 0u64 {
-                if w == "needs" || w == "fails" || w == "ensures" || w == "from" { clause = true }
-                else { clause = false }
+                if paren == 0u64 && bracket == 0u64 {
+                    if w == "needs" || w == "fails" || w == "ensures" || w == "from"
+                        || w == "requires" || w == "where" {
+                        clause = true
+                    } else {
+                        clause = false
+                    }
+                } else {
+                    clause = false
+                }
                 i += w.len()
                 continue
             }
@@ -142,7 +216,7 @@ priv fn ex_body_brace(src: str, start: u64, hi: u64) -> u64 {
         clause = false
         i += 1u64
     }
-    hi
+    n
 }
 
 priv fn ex_slice_trim(src: str, lo: u64, hi: u64) -> str {

@@ -6,7 +6,7 @@ target/
 *.dylib
 *.exe
 
-# Local caches (bleedwire itself has no cache yet; reserve names for future/local use)
+# Local caches (bleedwire parse cache defaults to ~/.cache/bleedwire; reserve project-local names)
 .bleedwire-cache/
 .bleedwire/
 .blood/

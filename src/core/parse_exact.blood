@@ -16,6 +16,8 @@ priv struct ExactState {
     cur_from: u64,
     cur_env: Map<str, str>,
     cur_owner: str,
+    enum_variants: Map<str, str>,
+    struct_names: Map<str, str>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -43,6 +45,8 @@ pub fn parse_source_exact(path: str, src: str) -> Option<Parsed> {
         cur_from: 0u64,
         cur_env: Map.new<str, str>(),
         cur_owner: "".clone(),
+        enum_variants: Map.new<str, str>(),
+        struct_names: Map.new<str, str>(),
     }
     ex_collect_field_types(tree, mut st)
     for i in 0..tree.items.len() {

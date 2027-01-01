@@ -186,7 +186,7 @@ jobs:
           assert init["capabilities"] == {"tools": {}}
           assert init["serverInfo"] == {"name": "bleedwire", "version": "0.1.0"}
           tools = msgs[1]["result"]["tools"]
-          assert len(tools) == 38, len(tools)
+          assert len(tools) == 42, len(tools)
           names = {t["name"] for t in tools}
           assert "bleedwire_map" in names and "bleedwire_pack_task_budget" in names
           assert "bleedwire_graph_query" in names and "bleedwire_edit_safety" in names

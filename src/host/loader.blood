@@ -8,8 +8,11 @@ priv struct LoadReport {
     skipped: Vec<SkipItem>,
 }
 
-priv fn load_index_report_cached(root: str, excludes: Vec<str>, cache_root: Option<str>, stats: CacheStats) -> (Option<LoadReport>, CacheStats) needs { std.sys.Fs, std.sys.Stdio } {
-    let (paths, skipped0) = collect_files_report(root, excludes)
+/// Load with crawl/resource knobs (`max_file_size` 0 = unlimited, `no_ignore` disables
+/// `.gitignore`). The size guard applies to indexable source files only; `package.blood` /
+/// `workspace.blood` manifests stay readable metadata and are never skipped as `too-large`.
+priv fn load_index_report_cached_opts(root: str, excludes: Vec<str>, max_file_size: u64, no_ignore: bool, cache_root: Option<str>, stats: CacheStats, cache_max_bytes: u64, cache_max_entries: u64) -> (Option<LoadReport>, CacheStats) needs { std.sys.Fs, std.sys.Stdio } {
+    let (paths, skipped0) = collect_files_report_with(root, excludes, no_ignore)
     if paths.len() == 0u64 {
         eprint("bleedwire: no .blood files under ${root}")
         return (Option<LoadReport>.None, stats)
@@ -23,15 +26,32 @@ priv fn load_index_report_cached(root: str, excludes: Vec<str>, cache_root: Opti
             continue
         }
         let t: str = t_opt ?? ""
+        if max_file_size > 0u64 && !is_manifest_path(p) && t.len() > max_file_size {
+            skipped.push(SkipItem { path: p, reason: "too-large" })
+            continue
+        }
         sources.push(SourceFile { path: move p, text: t })
     }
     let (idx, stats2) = build_with_cache(sources, cache_root, stats)
-    (Option<LoadReport>.Some(LoadReport { idx, skipped }), stats2)
+    let stats3: CacheStats = CacheStats { hits: stats2.hits, misses: stats2.misses, stores: stats2.stores, load_errors: stats2.load_errors, evicted: stats2.evicted }
+    if cache_root is Option.Some(cr) {
+        if cache_max_bytes > 0u64 || cache_max_entries > 0u64 {
+            let trim: CacheTrimResult = cache_enforce_limits(cr, cache_max_bytes, cache_max_entries)
+            if trim.ok {
+                stats3.evicted = stats3.evicted + trim.removed
+            }
+        }
+    }
+    (Option<LoadReport>.Some(LoadReport { idx, skipped: sort_skips(move skipped) }), stats3)
+}
+
+priv fn load_index_report_with(root: str, excludes: Vec<str>, max_file_size: u64, no_ignore: bool) -> Option<LoadReport> needs { std.sys.Fs, std.sys.Stdio } {
+    let (report, _stats) = load_index_report_cached_opts(root, excludes, max_file_size, no_ignore, Option<str>.None, cache_stats_empty(), 0u64, 0u64)
+    report
 }
 
 priv fn load_index_report(root: str, excludes: Vec<str>) -> Option<LoadReport> needs { std.sys.Fs, std.sys.Stdio } {
-    let (report, _stats) = load_index_report_cached(root, excludes, Option<str>.None, cache_stats_empty())
-    report
+    load_index_report_with(root, excludes, 0u64, false)
 }
 
 priv fn load_index(root: str, excludes: Vec<str>) -> Option<Index> needs { std.sys.Fs, std.sys.Stdio } {

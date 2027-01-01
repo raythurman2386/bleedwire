@@ -1,6 +1,6 @@
 # MCP server guide
 
-bleedwire ships a hand-rolled stdio Model Context Protocol (MCP) server exposing **38
+bleedwire ships a hand-rolled stdio Model Context Protocol (MCP) server exposing **42
 read-only tools** (`src/mcp`, package `bleedwire.mcp`, `caps: [.Stdio]`) over a bleedwire index. It speaks newline-delimited JSON-RPC 2.0 (one JSON
 object per line), not `Content-Length` framing. The server has no network transport, no
 authentication, no session state, and no write tools.
@@ -20,8 +20,9 @@ bleedwire [PATH] --exclude=SUBSTR --mcp
 - If no `.blood` files are found, bleedwire prints `bleedwire: no .blood files under <PATH>`
   to stderr and exits `1` without serving.
 - `--mcp` takes precedence over `--batch` and query-mode flags after the index loads (only
-  `--skipped` returns earlier). `--json` and `--max-tokens` do not apply to MCP framing: each
-  tool takes its own `json` argument, and MCP output is never token-shaped.
+  `--skipped` returns earlier). `--json`, `--offset`, `--limit`, and `--max-tokens` do not shape
+  MCP framing; each tool takes its own `json` argument and accepts optional `offset`/`limit`/
+  `max_tokens` shaping arguments.
 
 Generic stdio client configuration (adapt to your client's schema):
 
@@ -58,9 +59,9 @@ or string; anything else is an invalid request (`-32600`, `id: null`).
 
 | Method | Request shape | Result |
 | --- | --- | --- |
-| `initialize` | `params.protocolVersion` optional string | `{"protocolVersion": <echoed request string or "2025-03-26">, "capabilities": {"tools": {}}, "serverInfo": {"name": "bleedwire", "version": "0.1.0"}}`. The version is echoed, not validated; non-string/missing falls back to `"2025-03-26"`. No `instructions` field. |
+| `initialize` | `params.protocolVersion` optional string | `{"protocolVersion": <requested supported version or "2025-03-26">, "capabilities": {"tools": {}}, "serverInfo": {"name": "bleedwire", "version": "0.1.0"}}`. Supported: `2025-03-26`, `2025-06-18`; unknown/missing/non-string falls back to `2025-03-26`. No `instructions` field. |
 | `ping` | none | `{}` |
-| `tools/list` | none | `{"tools":[...]}` — all 38 tools with `name`, `description`, `inputSchema` (`type: "object"`, `properties`, `required`). No pagination cursor. |
+| `tools/list` | optional `params.cursor` string (decimal offset) and `params.limit` integer | `{"tools":[...]}` — all 42 tools when no pagination params are given, otherwise the selected page plus `"nextCursor":"<next offset>"` when more remain. Each tool carries `name`, `description`, `inputSchema` (`type: "object"`, `properties`, `required`, unsigned integer args use `integer`) and `annotations: {"readOnlyHint": true}`. Invalid cursor/limit returns `-32602`. |
 | `tools/call` | `params: {"name": <string>, "arguments": <object|null|omitted>}` | `{"content":[{"type":"text","text":"<answer>"}],"isError":<bool>}`. Omitted/null `arguments` are treated as `{}`. |
 | `shutdown` | none | `{}` (does not stop the loop) |
 | `exit` | request or notification | Request with id: `{}` then stop. Notification: no response, stop. |
@@ -85,20 +86,27 @@ Success (XML default):
 ```
 
 With `"json": true` in the tool arguments, `text` is the JSON document string (clients must
-decode the inner `text` string separately). The same renderers as the CLI are used, so XML/
-JSON answers match the CLI for the same verb and parameters, with these differences:
+decode the inner `text` string separately). Every tool also accepts optional `offset`, `limit`,
+and `max_tokens` integers; when set, the same universal core shaper used by the CLI adds
+`offset`/`limit`/`est_tokens`/`max_tokens`/`fit_bytes`/`shown`/`withheld`/`total`/`over_ceiling`
+metadata and omits rows whole. Error results are never shaped. The same renderers as the CLI
+are used, so XML/JSON answers match the CLI for the same verb and parameters, with these
+differences:
 
-- The CLI's Blood-planner `--test-gate` (1-hop + sibling tests, `--all-reaching`, and its
-  shortest witness `hops`/`path` annotations for all-reaching extras) is **not** used by
-  `bleedwire_test_gate`; the MCP tool uses legacy transitive reverse-call reachability
-  (`reaching_tests`), has no `all_reaching` argument, and emits no path fields.
+- `bleedwire_test_gate` now uses the CLI Blood planner and supports `all_reaching` with
+  witness `hops`/`path`; batch `test-gate` still uses legacy transitive reachability.
 - `bleedwire_edit_check_strong` and `bleedwire_edit_safety` target the **first** match;
   the CLI loops over every match.
+- `bleedwire_explain_rank` defaults `top_k` to 10 (matching CLI); `bleedwire_detail` on a
+  missing definition returns `isError: true` (matching CLI nonzero exit).
 - `bleedwire_arch` takes rule text inline via `rules`; the CLI `--arch=FILE` reads a file.
 - `bleedwire_pack_task` is the classic renderer (default 12000 bytes); the CLI `--pack-task`
   uses the v2 quota renderer, also exposed as `bleedwire_pack_task_budget` (default 16000).
 - There is no `docs_dir` argument for `bleedwire_recall`; it always searches the indexed
-  source corpus. There is no `all_reaching` or `max_tokens` argument anywhere.
+  source corpus. `all_reaching` exists on `bleedwire_test_gate`; `offset`/`limit`/`max_tokens`
+  are universal shaping arguments. `bleedwire_skipped`/`bleedwire_doctor` use startup context
+  (`root`, crawl skips, git availability) passed from the host; MCP itself remains
+  `caps: [.Stdio]` and does not read the filesystem or spawn git.
 
 Tool failures are reported as `content[0].text` with a plain message and `isError: true`:
 
@@ -109,15 +117,16 @@ Tool failures are reported as `content[0].text` with a plain message and `isErro
   `"argument 'filter' must be a string"`.
 - Missing definition → `"no definition matches '<name>'"`. This applies to `bleedwire_defs`,
   `bleedwire_callers`, `bleedwire_callees`, `bleedwire_impact`, `bleedwire_test_gate`,
-  `bleedwire_expand`, `bleedwire_edit_check_strong`, and `bleedwire_edit_safety`.
+  `bleedwire_expand`, `bleedwire_edit_check_strong`, `bleedwire_edit_safety`, and `bleedwire_detail`.
 - All other tools return `isError: false` with a zero/empty/miss answer (`found='0'` or
   `"found":0`, `error='not-found'`/`not-trait-or-service` for lego, error attrs for graph
   query/slice, `gate` field for arch).
 
 `json` is accepted by every tool (boolean, default `false`); a non-boolean value is a tool
-error. Unknown extra keys in `arguments` are ignored.
+error. `offset`/`limit`/`max_tokens` are accepted by every tool (non-negative integers; a
+non-integer or negative value is a tool error). Unknown other keys in `arguments` are ignored.
 
-## Tools (38)
+## Tools (42)
 
 | Tool | Required arguments | Optional arguments (defaults) | CLI equivalent |
 | --- | --- | --- | --- |
@@ -129,7 +138,7 @@ error. Unknown extra keys in `arguments` are ignored.
 | `bleedwire_for` | `task` string | `top_k` (25), `json` | `--for=TASK --top-k` |
 | `bleedwire_grep` | `text` string | `json` | `--grep=TEXT` |
 | `bleedwire_dead_code` | — | `json` | `--dead-code` |
-| `bleedwire_test_gate` | `name` string | `json` | `--test-gate` (legacy transitive reachability) |
+| `bleedwire_test_gate` | `name` string | `all_reaching` (false), `json` | `--test-gate=NAME [--all-reaching]` (Blood planner; witness `hops`/`path` for all-reaching extras) |
 | `bleedwire_expand` | `name` string | `json` | `--expand=NAME` |
 | `bleedwire_outline` | — | `json` | `--outline` |
 | `bleedwire_tree` | — | `json` | `--tree` |
@@ -141,6 +150,8 @@ error. Unknown extra keys in `arguments` are ignored.
 | `bleedwire_pack_task` | `task` non-empty string | `max_bytes` (0 → 12000), `json` | classic `pack-task` renderer |
 | `bleedwire_metrics` | — | `json` | `--metrics` |
 | `bleedwire_quality_panel` | — | `json` | `--quality-panel` |
+| `bleedwire_quality_snapshot` | — | `json` (validated; output is snapshot JSON) | `--quality-snapshot` content (read-only) |
+| `bleedwire_quality_delta` | `baseline` string (snapshot JSON) | `json` | `--quality-delta=FILE` content |
 | `bleedwire_affected` | `path` non-empty string | `json` | `--affected=PATH` |
 | `bleedwire_from_trace` | `trace` non-empty string (inline) | `json` | `--from-trace=` inline |
 | `bleedwire_deps` | — | `json` | `--deps` |
@@ -156,9 +167,11 @@ error. Unknown extra keys in `arguments` are ignored.
 | `bleedwire_lego` | `name` non-empty string | `top_k` (10; `0` also 10), `json` | `--lego=NAME` |
 | `bleedwire_doc_drift` | — | `filter` (string, default `""`), `json` | `--doc-drift[=FILTER]` |
 | `bleedwire_detail` | `name` non-empty string | `level` (1; `0` sig, `1` graph+doc, `2` body), `json` | `--detail=NAME --depth=LEVEL` |
-| `bleedwire_explain_rank` | `task` non-empty string | `top_k` (**handler default 0**; pass e.g. 10), `json` | `--explain-rank=TASK --top-k` |
+| `bleedwire_explain_rank` | `task` non-empty string | `top_k` (10; `0` also 10), `json` | `--explain-rank=TASK --top-k` |
 | `bleedwire_edit_check_strong` | `name` non-empty string | `json` | `--edit-check-strong=NAME` (first match) |
 | `bleedwire_edit_safety` | `name` non-empty string | `json` | `--edit-safety=NAME` (first match) |
+| `bleedwire_skipped` | — | `json` | `--skipped` (startup crawl context) |
+| `bleedwire_doctor` | — | `json` | `--doctor` (index checks + startup git availability) |
 
 Notes:
 
@@ -166,17 +179,19 @@ Notes:
   string; empty arrays/strings are rejected.
 - `bleedwire_from_trace` takes inline stack-trace text, not a file path.
 - `bleedwire_detail` with `level > 2` renders the level-2 body view; a missing name returns
-  `found='0'` with `isError: false`.
-- `bleedwire_explain_rank` with no `top_k` passes `0` to the renderer and therefore emits zero
-  rows; always pass `top_k` (for example `10`) from MCP clients.
+  `isError: true` with `no definition matches '...'`.
+- `bleedwire_explain_rank` defaults `top_k` to 10 when omitted or 0.
+- `bleedwire_test_gate` uses the CLI Blood planner (`test`/`prop`, sibling `_tests`/`_test`/
+  `_spec`/`tests.blood`); `all_reaching: true` adds witness `hops`/`path` fields.
 - `bleedwire_arch` reports violations in `gate`/`violations` fields with `isError: false`;
   MCP has no exit code, so clients must check `gate`/`violations` (or `"gate":1` in JSON).
 - `bleedwire_doc_drift` omitting `filter` or passing `""` returns all drift rows; a non-string
   `filter` is a tool error.
 - Not exposed over MCP: git history (`--hotspots`, `--cochange`, `--owners`, `--pr-context`),
-  `--quality-snapshot`, `--quality-delta`, actual edit verbs (`--replace-symbol-body`,
-  inserts, `--safe-delete`, `--apply`), `--batch`, `--doctor`, `--skipped`, cache flags, and
-  `--exclude` (set excludes at launch).
+  actual edit verbs (`--replace-symbol-body`, inserts, `--safe-delete`, `--apply`, `--verify`),
+  `--batch`, cache/ignore/size flags, `--situ`, `--run-trace`, and `--exclude` (set excludes at
+  launch). Pure quality snapshot/delta and startup-context `--skipped`/`--doctor` data are
+  exposed; git history stays CLI-only because the MCP package is intentionally `caps: [.Stdio]`.
 
 ## Example session
 
@@ -192,7 +207,7 @@ printf '%s\n' \
   | ./target/bleedwire src --exclude=vendor/blood-syntax --mcp
 ```
 
-Responses (one per line, in order): initialize result, tools/list result (38 tools),
+Responses (one per line, in order): initialize result, tools/list result (42 tools),
 tools/call result whose `text` is a `bleedwire.map/v1` JSON document with ≤5 rows,
 graph-query result, ping `{}`, and exit `{}` before the process stops. The notification
 produces no line.
@@ -210,21 +225,23 @@ produces no line.
 
 - **Context cost:** tool schemas are paid on every MCP session; the CLI costs one shell call
   and supports `--help` on demand. ripwire and bleedwire both keep the CLI primary.
-- **Coverage:** git history, quality snapshot/delta, actual edit planning/apply, batch mode,
-  `--doctor`, `--skipped`, and cache controls are CLI-only. MCP exposes the read-only index
-  surface an agent can call without file mutation.
+- **Coverage:** git history, actual edit planning/apply, batch mode, and cache/ignore/size
+  controls are CLI-only; pure quality snapshot/delta and startup-context skipped/doctor data
+  are exposed. MCP remains the read-only index surface an agent can call without file mutation.
 - **Determinism and composability:** CLI answers are byte-deterministic XML or JSON that pipes
   into `cmp`, `grep`, `jq`/`python3`, or `--batch` against one index; the MCP server keeps one
   index in memory for a long-lived session and reuses the same renderers.
 
 ## Current limitations
 
-- Read-only tools only; no edit tools, no git tools, no batch tool, no doctor/skipped.
-- No server-initiated requests, resources, prompts, logging, progress, cancellation,
-  pagination, or tool annotations (`readOnlyHint`, etc.).
+- Read-only tools only; no edit tools, no git tools, no batch tool. `bleedwire_doctor` reports
+  startup index/git-availability checks and `bleedwire_skipped` reports startup crawl skips.
+- No server-initiated requests, resources, prompts, logging, progress, or cancellation.
+  `tools/list` supports optional cursor/limit pagination and every tool accepts universal
+  `offset`/`limit`/`max_tokens` shaping. Tools carry `readOnlyHint: true` annotations.
 - No auth or transport security: stdio only; do not bridge it to a network without an
   external trusted proxy.
-- Protocol version is echoed rather than negotiated; the server does not reject unfamiliar
-  versions.
+- Protocol version is negotiated from the supported set (`2025-03-26`, `2025-06-18`) with a
+  default fallback; unfamiliar versions are not rejected.
 - Index is a startup snapshot; restart after source changes.
 - No per-request timeouts or response size limits (except pack-task byte budgets).

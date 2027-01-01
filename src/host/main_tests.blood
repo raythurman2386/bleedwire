@@ -23,7 +23,7 @@ priv fn mt_capture_modes(idx: Index, args: Vec<str>) -> (u8, str) {
 }
 
 priv fn mt_capture_target(idx: Index, args: Vec<str>, stdin_text: str) -> (u8, str) {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
         if stdin_text.len() > 0u64 { std.sys.Stdio.Capture.feed_text(stdin_text) }
         let o: Opts = parse_opts(args)
         let rc: u8 = run_target_mode(idx, o)
@@ -74,11 +74,45 @@ test "main: batch, run_mode, load_index, and run_cli early and map paths" {
     }
 }
 
+test "main: source text found markers do not cause false found=0 exit codes" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let src: str = "/// mentions found='0' and \"found\":0 in docs\npub fn target() -> u64 { 1u64 } // found='0' \"found\":0\npub fn caller() -> u64 { target() }\n"
+        std.sys.write_text("demo.blood", src)?
+        let rc_xml: u8 = run_cli([".", "--around=target"])
+        let out_xml: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_xml == 0u8
+        assert out_xml.contains("found='1'")
+        assert out_xml.contains("\"found\":0")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_json: u8 = run_cli([".", "--around=target", "--json"])
+        let out_json: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_json == 0u8
+        assert out_json.contains("\"found\":1")
+        assert out_json.contains("found='0'")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_miss_xml: u8 = run_cli([".", "--around=missing_target"])
+        assert rc_miss_xml == 1u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_miss_json: u8 = run_cli([".", "--around=missing_target", "--json"])
+        assert rc_miss_json == 1u8
+        let out_miss_json: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_miss_json.contains("\"found\":0")
+    }
+}
+
 test "main: small helpers behave" {
     assert skip_dir(".git") && skip_dir("target") && !skip_dir("src")
     assert is_excluded("src/syntax/a.blood", "a.blood", ["src/syntax"]) && !is_excluded("src/a.blood", "a.blood", ["vendor"])
     assert found_zero("<path found='0'/>") && found_zero("{\"found\":0}") && !found_zero("<path found='1'/>")
+    // Embedded source text must not be mistaken for a found/error field.
+    assert !found_zero("<uses found='1'><u text='found=&apos;0&apos; \"found\":0'/></uses>")
+    assert !found_zero("{\"found\":1,\"rows\":[{\"text\":\"found='0' \\\"found\\\":0\"}]}")
     assert bw_hist_error("<hotspots error='git-unavailable'/>") && !bw_hist_error("<hotspots count='0'/>")
+    assert !bw_hist_error("<hotspots count='1'><path text='error=&apos;x&apos; \"error\":\"x\"'/></hotspots>")
+    assert !bw_hist_error("{\"count\":1,\"rows\":[{\"text\":\"error='x' \\\"error\\\":\\\"x\\\"\"}]}")
     let idx: Index = mt_index()
     assert bw_file_text_for(idx, "a.blood").contains("pub fn target")
     assert bw_file_text_for(idx, "nope.blood") == ""
@@ -89,4 +123,265 @@ test "main: small helpers behave" {
     assert trc == 3u8
     assert tout.contains("max_tokens='60'") && tout.contains("over_ceiling='1'")
     assert tout.trim_end().ends_with("</r>")
+}
+
+test "main: workspace scoping filters non-member files, dirs, and nested workspaces" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.write_text("workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        std.sys.Fs.make_dir_all("packages/alpha/sub")?
+        std.sys.Fs.make_dir_all("nested")?
+        std.sys.Fs.make_dir_all("media/film")?
+        std.sys.write_text("packages/alpha/a.blood", "pub fn alpha() -> u64 { 1u64 }\n")?
+        std.sys.write_text("packages/alpha/sub/b.blood", "pub fn beta() -> u64 { 2u64 }\n")?
+        std.sys.write_text("nested/workspace.blood", "Workspace { members: [\".\"] }\n")?
+        std.sys.write_text("nested/n.blood", "pub fn nested() -> u64 { 3u64 }\n")?
+        std.sys.write_text("media/film/workspace.blood", "Workspace { members: [\".\"] }\n")?
+        std.sys.write_text("media/film/f.blood", "pub fn film() -> u64 { 4u64 }\n")?
+        std.sys.write_text("root.blood", "pub fn rootfn() -> u64 { 5u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", [])
+        assert paths.len() == 3u64
+        assert paths[0] == "packages/alpha/a.blood"
+        assert paths[1] == "packages/alpha/sub/b.blood"
+        assert paths[2] == "workspace.blood"
+        assert skipped.len() == 3u64
+        assert skipped[0].path == "media" && skipped[0].reason == "non-member"
+        assert skipped[1].path == "nested" && skipped[1].reason == "non-member"
+        assert skipped[2].path == "root.blood" && skipped[2].reason == "non-member"
+        let loaded: Option<LoadReport> = load_index_report(".", [])
+        if loaded is Option.Some(report) {
+            assert report.idx.files.len() == 3u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "main: declared vendor workspace members are included while other vendor stays skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("workspace.blood", "Workspace { members: [\"vendor/lib/\", \"packages/a\"] }\n")?
+        std.sys.Fs.make_dir_all("vendor/lib/sub")?
+        std.sys.Fs.make_dir_all("vendor/other")?
+        std.sys.Fs.make_dir_all("packages/a")?
+        std.sys.write_text("vendor/lib/keep.blood", "pub fn keep() -> u64 { 1u64 }\n")?
+        std.sys.write_text("vendor/lib/sub/deep.blood", "pub fn deep() -> u64 { 2u64 }\n")?
+        std.sys.write_text("vendor/other/skip.blood", "pub fn skip() -> u64 { 3u64 }\n")?
+        std.sys.write_text("vendor/stray.blood", "pub fn stray() -> u64 { 4u64 }\n")?
+        std.sys.write_text("packages/a/a.blood", "pub fn package_a() -> u64 { 5u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", [])
+        assert paths.len() == 4u64
+        assert paths[0] == "packages/a/a.blood"
+        assert paths[1] == "vendor/lib/keep.blood"
+        assert paths[2] == "vendor/lib/sub/deep.blood"
+        assert paths[3] == "workspace.blood"
+        assert skipped.len() == 2u64
+        assert skipped[0].path == "vendor/other" && skipped[0].reason == "vendor"
+        assert skipped[1].path == "vendor/stray.blood" && skipped[1].reason == "vendor"
+    }
+}
+
+test "main: crawl without root workspace manifest preserves unscoped behavior" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.blood", "pub fn a() -> u64 { 1u64 }\n")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.Fs.make_dir_all("vendor")?
+        std.sys.Fs.make_dir_all("target")?
+        std.sys.write_text("sub/b.blood", "pub fn b() -> u64 { 2u64 }\n")?
+        std.sys.write_text("vendor/v.blood", "pub fn v() -> u64 { 3u64 }\n")?
+        std.sys.write_text("target/t.blood", "pub fn t() -> u64 { 4u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", [])
+        assert paths.len() == 2u64
+        assert paths[0] == "a.blood" && paths[1] == "sub/b.blood"
+        assert skipped.len() == 2u64
+        assert skipped[0].path == "target" && skipped[0].reason == "build"
+        assert skipped[1].path == "vendor" && skipped[1].reason == "vendor"
+        // A parent workspace manifest must not scope a subdirectory crawl.
+        std.sys.write_text("workspace.blood", "Workspace { members: [\"sub\"] }\n")?
+        let (sub_paths, _sub_skips) = collect_files_report("sub", [])
+        assert sub_paths.len() == 1u64 && sub_paths[0] == "sub/b.blood"
+    }
+}
+
+test "main: excludes win over workspace membership and skip reasons" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("workspace.blood", "Workspace { members: [\"packages/*\", \"vendor/lib\"] }\n")?
+        std.sys.Fs.make_dir_all("packages/a")?
+        std.sys.Fs.make_dir_all("vendor/lib")?
+        std.sys.write_text("packages/a/a.blood", "pub fn a() -> u64 { 1u64 }\n")?
+        std.sys.write_text("packages/a/skip.blood", "pub fn skipped_a() -> u64 { 2u64 }\n")?
+        std.sys.write_text("vendor/lib/keep.blood", "pub fn keep() -> u64 { 3u64 }\n")?
+        std.sys.write_text("vendor/lib/skip.blood", "pub fn skipped_v() -> u64 { 4u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", ["vendor/lib/skip.blood", "packages/a/skip.blood"])
+        assert paths.len() == 3u64
+        assert paths[0] == "packages/a/a.blood"
+        assert paths[1] == "vendor/lib/keep.blood"
+        assert paths[2] == "workspace.blood"
+        assert skipped.len() == 2u64
+        assert skipped[0].path == "packages/a/skip.blood" && skipped[0].reason == "excluded"
+        assert skipped[1].path == "vendor/lib/skip.blood" && skipped[1].reason == "excluded"
+        let (ex_paths, ex_skips) = collect_files_report(".", ["packages/a"])
+        assert ex_paths.len() == 3u64
+        assert ex_skips.len() == 1u64
+        assert ex_skips[0].path == "packages/a" && ex_skips[0].reason == "excluded"
+        let rc: u8 = run_cli([".", "--exclude=packages/a", "--skipped", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"reason\":\"excluded\"")
+        assert out.contains("\"paths\":[\"packages/a\"]")
+    }
+}
+
+test "main: .gitignore skips files and dirs while --no-ignore restores crawl" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text(".gitignore", "ignored/\n*.gen.blood\n!important.gen.blood\npackage.blood\n")?
+        std.sys.Fs.make_dir_all("ignored")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.write_text("ignored/x.blood", "pub fn x() -> u64 { 1u64 }\n")?
+        std.sys.write_text("package.blood", "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n}\n")?
+        std.sys.write_text("a.blood", "pub fn a() -> u64 { 1u64 }\n")?
+        std.sys.write_text("b.gen.blood", "pub fn b() -> u64 { 1u64 }\n")?
+        std.sys.write_text("important.gen.blood", "pub fn imp() -> u64 { 1u64 }\n")?
+        std.sys.write_text("sub/.gitignore", "local.blood\n")?
+        std.sys.write_text("sub/local.blood", "pub fn local() -> u64 { 1u64 }\n")?
+        std.sys.write_text("sub/keep.blood", "pub fn keep() -> u64 { 1u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", [])
+        assert paths.len() == 4u64
+        assert paths[0] == "a.blood"
+        assert paths[1] == "important.gen.blood"
+        assert paths[2] == "package.blood"
+        assert paths[3] == "sub/keep.blood"
+        assert skipped.len() == 3u64
+        assert skipped[0].path == "b.gen.blood" && skipped[0].reason == "ignored"
+        assert skipped[1].path == "ignored" && skipped[1].reason == "ignored"
+        assert skipped[2].path == "sub/local.blood" && skipped[2].reason == "ignored"
+        let (all_paths, no_skips) = collect_files_report_with(".", [], true)
+        assert all_paths.len() == 7u64
+        assert all_paths[0] == "a.blood"
+        assert all_paths[1] == "b.gen.blood"
+        assert all_paths[2] == "ignored/x.blood"
+        assert all_paths[3] == "important.gen.blood"
+        assert all_paths[4] == "package.blood"
+        assert all_paths[5] == "sub/keep.blood"
+        assert all_paths[6] == "sub/local.blood"
+        assert no_skips.len() == 0u64
+        let rc: u8 = run_cli([".", "--skipped", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"reason\":\"ignored\"")
+        assert out.contains("\"b.gen.blood\"") && out.contains("\"sub/local.blood\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcn: u8 = run_cli([".", "--no-ignore", "--defs=local", "--json"])
+        assert rcn == 0u8
+        let outn: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert outn.contains("\"local\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rci: u8 = run_cli([".", "--defs=local", "--json"])
+        assert rci == 1u8
+    }
+}
+
+test "main: max-file-size skips oversized sources as too-large and keeps manifests" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let small: str = "pub fn small() -> u64 { 1u64 }\n"
+        let big: str = "pub fn big() -> u64 {\n    let a: u64 = 1u64;\n    let b: u64 = 2u64;\n    a + b\n}\n"
+        let manifest: str = "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n    // padding to exceed forty bytes\n}\n"
+        std.sys.write_text("small.blood", small)?
+        std.sys.write_text("big.blood", big)?
+        std.sys.write_text("package.blood", manifest)?
+        let loaded: Option<LoadReport> = load_index_report_with(".", [], 40u64, false)
+        if loaded is Option.Some(report) {
+            assert report.skipped.len() == 1u64
+            assert report.skipped[0].path == "big.blood" && report.skipped[0].reason == "too-large"
+            let has_small: bool = false
+            let has_big: bool = false
+            let has_manifest: bool = false
+            for f in report.idx.files {
+                if f.path == "small.blood" { has_small = true }
+                if f.path == "big.blood" { has_big = true }
+                if f.path == "package.blood" { has_manifest = true }
+            }
+            assert has_small && has_manifest && !has_big
+        } else {
+            assert false
+        }
+        let rc: u8 = run_cli([".", "--max-file-size=40", "--skipped", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"reason\":\"too-large\"")
+        assert out.contains("\"big.blood\"") && !out.contains("\"small.blood\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcm: u8 = run_cli([".", "--max-file-size=40", "--defs=small", "--json"])
+        assert rcm == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcb: u8 = run_cli([".", "--max-file-size=40", "--defs=big", "--json"])
+        assert rcb == 1u8
+    }
+}
+
+test "main: .ignore files are honored, overrideable by .gitignore, and disabled by --no-ignore" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text(".ignore", "from-ignore.blood\nboth.blood\n")?
+        std.sys.write_text(".gitignore", "!both.blood\n")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.write_text("sub/.ignore", "local.blood\n")?
+        std.sys.write_text("from-ignore.blood", "pub fn a() -> u64 { 1u64 }\n")?
+        std.sys.write_text("both.blood", "pub fn b() -> u64 { 2u64 }\n")?
+        std.sys.write_text("keep.blood", "pub fn c() -> u64 { 3u64 }\n")?
+        std.sys.write_text("sub/local.blood", "pub fn local() -> u64 { 4u64 }\n")?
+        std.sys.write_text("sub/keep.blood", "pub fn e() -> u64 { 5u64 }\n")?
+        let (paths, skipped) = collect_files_report(".", [])
+        assert paths.len() == 3u64
+        assert paths[0] == "both.blood" && paths[1] == "keep.blood" && paths[2] == "sub/keep.blood"
+        assert skipped.len() == 2u64
+        assert skipped[0].path == "from-ignore.blood" && skipped[0].reason == "ignored"
+        assert skipped[1].path == "sub/local.blood" && skipped[1].reason == "ignored"
+        let (all_paths, no_skips) = collect_files_report_with(".", [], true)
+        assert all_paths.len() == 5u64 && no_skips.len() == 0u64
+        let rc: u8 = run_cli([".", "--skipped", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"reason\":\"ignored\"") && out.contains("\"from-ignore.blood\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rcn: u8 = run_cli([".", "--no-ignore", "--defs=local", "--json"])
+        assert rcn == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"local\"")
+    }
+}
+
+test "main: CLI offset/limit pagination and max-tokens shaping apply to non-map verbs too" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let src: str = "pub fn alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\npub fn gamma() -> u64 { beta() }\npub fn delta() -> u64 { gamma() }\n"
+        std.sys.write_text("a.blood", src)?
+        let rc: u8 = run_cli([".", "--limit=1", "--json"])
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let v: std.json.Value = std.json.decode<std.json.Value>(out)?
+        assert v.get("shown")? == std.json.decode<std.json.Value>("1")?
+        assert v.get("limit")? == std.json.decode<std.json.Value>("1")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2: u8 = run_cli([".", "--defs=alpha", "--offset=0", "--limit=1", "--json"])
+        assert rc2 == 0u8
+        let out2: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out2.contains("\"shown\":1") && out2.contains("\"defs\":")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3: u8 = run_cli([".", "--grep=pub", "--max-tokens=60", "--json"])
+        assert rc3 == 3u8
+        let out3: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let v3: std.json.Value = std.json.decode<std.json.Value>(out3)?
+        assert v3.get("max_tokens")? == std.json.decode<std.json.Value>("60")?
+        assert v3.get("withheld")? is std.json.Value.Number { .. }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4: u8 = run_cli([".", "--grep=pub", "--offset=1", "--limit=2"])
+        assert rc4 == 0u8
+        let out4: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out4.contains("offset='1'") && out4.contains("limit='2'") && out4.contains("shown='2'")
+        assert out4.ends_with("</grep>\n")
+    }
 }

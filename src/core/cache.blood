@@ -17,7 +17,7 @@
 namespace bleedwire
 
 pub const CACHE_FORMAT_VERSION: u64 = 1u64
-pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback"
+pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback/v2"
 pub const CACHE_MAGIC: str = "bleedwire.parse-cache/v1\n"
 
 priv const CACHE_KEY_TAG: str = "bleedwire.parse-cache-key/v1"
@@ -34,10 +34,11 @@ pub struct CacheStats {
     pub misses: u64,
     pub stores: u64,
     pub load_errors: u64,
+    pub evicted: u64,
 }
 
 pub fn cache_stats_empty() -> CacheStats {
-    CacheStats { hits: 0u64, misses: 0u64, stores: 0u64, load_errors: 0u64 }
+    CacheStats { hits: 0u64, misses: 0u64, stores: 0u64, load_errors: 0u64, evicted: 0u64 }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,11 +298,24 @@ priv fn decode_body(mut c: Cur) -> Parsed fails { std.Malformed } {
         refs.push(Ref { from, name, kind, line, recv, qual, span_lo, span_hi })
     }
     if c.at != c.s.len() { fail std.Malformed { at: c.at } }
+    // Semantic validation: decoded data is untrusted input. Reject references to missing
+    // definitions (which would otherwise index past `defs` in index resolution) and
+    // inconsistent line/span ranges before the parsed value reaches `build_from_parsed`.
+    for d in defs {
+        if d.end_line < d.line { fail std.Malformed { at: c.at } }
+        if d.line == 0u64 && d.end_line != 0u64 { fail std.Malformed { at: c.at } }
+        if d.span_hi < d.span_lo { fail std.Malformed { at: c.at } }
+    }
+    for r in refs {
+        if r.from >= defs.len() { fail std.Malformed { at: c.at } }
+        if r.span_hi < r.span_lo { fail std.Malformed { at: c.at } }
+    }
     Parsed { defs, refs, ns, exact }
 }
 
-/// Strict decoder: any bad magic, truncation, trailing byte, malformed token, bad length,
-/// or out-of-range bool/count returns `None`.
+/// Strict decoder: any bad magic, truncation, trailing byte, malformed token, bad
+/// bool/count, semantically invalid def/ref (e.g. `Ref.from >= defs.len()` or inverted
+/// line/span ranges) returns `None`.
 pub fn decode_parsed(data: str) -> Option<Parsed> {
     let mlen: u64 = CACHE_MAGIC.len()
     if data.len() < mlen { return Option<Parsed>.None }

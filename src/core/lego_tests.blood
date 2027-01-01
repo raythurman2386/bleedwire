@@ -126,3 +126,24 @@ test "lego unknown and non-trait/service targets disclose kind and error" {
     let empty: str = lego_xml(idx, "", 0u64)
     assert empty.contains("error='not-found'") && empty.contains("found='0'")
 }
+
+test "lego matches generic impls (impl<T> Tr for Box2<T>)" {
+    let src: str = "namespace demo\npub trait Tr {\n    fn go(x: Self) -> u64\n}\npub struct Box2<T> { pub inner: T }\nimpl<T> Tr for Box2<T> {\n    fn go(x: Self) -> u64 { 1u64 }\n}\nimpl<A, B: Show> Tr for Pair<A, B> {\n    fn go(x: Self) -> u64 { 2u64 }\n}\n"
+    let idx: Index = build([SourceFile { path: "generic.blood", text: src }])
+    let x: str = lego_xml(idx, "Tr", 10u64)
+    assert x.contains("kind='trait' found='1'")
+    assert x.contains("ops='1' done='1' missing='0' implementors='2'")
+    assert x.contains("<op name='go' done='1' impl_by='Box2,Pair'")
+    assert x.contains("<impl kind='impl' by='Box2'")
+    assert x.contains("<impl kind='impl' by='Pair'")
+    assert x.contains("<member op='go' by='Box2'")
+    assert x.contains("<member op='go' by='Pair'")
+    let j: str = lego_json(idx, "Tr", 10u64)
+    assert lgt_json_balanced(j)
+    assert j.contains("\"done\":1")
+    assert j.contains("\"implementors\":2")
+    assert j.contains("\"impl_by\":[\"Box2\",\"Pair\"]")
+    assert lg_trait_from_impl("impl<T> Tr for Box2<T>") == "Tr"
+    assert lg_trait_from_impl("impl <T: Show> pkg.Tr<T> for Box2<T>") == "Tr"
+    assert lg_trait_from_impl("impl Show for Box") == "Show"
+}

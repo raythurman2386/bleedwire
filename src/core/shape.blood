@@ -1,0 +1,749 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Universal deterministic output shaping and pagination for every renderer.
+///
+/// `shape_output` operates on already-rendered XML/JSON (or plain text) so new verbs get
+/// row-level token budgets and offset/limit windows without bespoke per-mode shaping code.
+/// Rows are selected whole (never cut); metadata is added to the JSON object or XML root tag.
+/// XML rows are the direct child elements of the root except leading metadata elements
+/// (`disclosure`, `sinfo`), which are preserved; the row element granularity is the schema's
+/// existing top-level container (so e.g. `around` schedules one section and `edit-check` one
+/// callers container per row).
+namespace bleedwire
+
+pub struct ShapedOutput {
+    pub text: str,
+    pub withheld: u64,
+    pub over_ceiling: u64,
+}
+
+priv const SHAPE_FIT_OVERFLOW: u64 = 800000000000000000u64
+
+priv fn sh_fit_bytes(max_tokens: u64) -> u64 {
+    if max_tokens == 0u64 { return 0u64 }
+    if max_tokens > SHAPE_FIT_OVERFLOW { return u64.MAX }
+    (max_tokens * 23u64) / 10u64
+}
+
+priv fn sh_starts_at(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() { return false }
+    let i: u64 = 0u64
+    while i < pat.len() {
+        if s.byte(at + i) != pat.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sh_find_from(s: str, pat: str, start: u64) -> u64 {
+    if pat.len() == 0u64 { return start }
+    if start + pat.len() > s.len() { return s.len() }
+    let i: u64 = start
+    while i + pat.len() <= s.len() {
+        if sh_starts_at(s, i, pat) { return i }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn sh_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn sh_skip_ws(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < s.len() && sh_is_ws(s.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn sh_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0u64 { return out }
+    let parts: Vec<str> = text.split("\n")
+    let n: u64 = if text.ends_with("\n") && parts.len() > 0u64 { parts.len() - 1u64 } else { parts.len() }
+    for i in 0..n { out.push(parts[i].clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON entry
+
+priv fn sh_json_list_len(v: std.json.Value) -> Option<u64> {
+    match v {
+        std.json.Value.List { items } => Option<u64>.Some(items.len()),
+        _ => Option<u64>.None,
+    }
+}
+
+priv fn sh_json_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match v {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        },
+        _ => ()
+    }
+    out
+}
+
+priv fn sh_json_preferred_key(mode: str) -> str {
+    match mode {
+        "map" | "for" | "tree" | "metrics" | "quality-panel" | "callers" | "callees"
+        | "impact" | "exemplar" | "explain-rank" | "pack-signatures" | "recall" | "doc-drift"
+        | "edit-check" | "edit-check-strong" | "affected" | "from-trace" | "graph-query"
+        | "uses" | "hotspots" | "cochange" | "owners" | "quality-delta" | "external-surface"
+        | "clones" | "skeleton" | "output" | "batch" => "rows",
+        "outline" | "deps" | "skipped" => "groups",
+        "dead" | "dead-code" => "dead",
+        "grep" => "hits",
+        "test-gate" => "tests",
+        "defs" => "defs",
+        "situ" => "files",
+        "doctor" => "checks",
+        "around" => "callers",
+        "lego" => "implementors",
+        "pack-task" | "pack-task-budget" => "sigs",
+        "path" | "connect" => "rows",
+        "slice" => "lines",
+        "quality-snapshot" => "defs",
+        _ => "rows",
+    }
+}
+
+priv fn sh_json_pick_key(keys: Vec<str>, vals: Vec<std.json.Value>, mode: str) -> Option<u64> {
+    let want: str = sh_json_preferred_key(mode)
+    for i in 0..keys.len() {
+        if keys[i] == want {
+            if sh_json_list_len(vals[i]) is Option.Some(_) { return Option<u64>.Some(i) }
+        }
+    }
+    // Fallback: largest top-level array (first on ties).
+    let best: u64 = u64.MAX
+    let best_len: u64 = 0u64
+    for i in 0..keys.len() {
+        if sh_json_list_len(vals[i]) is Option.Some(n) {
+            if best == u64.MAX || n > best_len {
+                best = i
+                best_len = n
+            }
+        }
+    }
+    if best == u64.MAX { Option<u64>.None } else { Option<u64>.Some(best) }
+}
+
+priv fn sh_meta_u64(key: str) -> bool {
+    key == "est_tokens" || key == "max_tokens" || key == "fit_bytes" || key == "shown"
+        || key == "withheld" || key == "total" || key == "over_ceiling" || key == "offset"
+        || key == "limit"
+}
+
+priv fn sh_json_meta_val(key: str, est: u64, max_tokens: u64, fit_bytes: u64, shown: u64, withheld: u64, total: u64, oc: u64, offset: u64, limit: u64) -> Option<std.json.Value> {
+    if key == "est_tokens" { return Option.Some(std.json.Value.from_u64(est)) }
+    if key == "max_tokens" { return Option.Some(std.json.Value.from_u64(max_tokens)) }
+    if key == "fit_bytes" { return Option.Some(std.json.Value.from_u64(fit_bytes)) }
+    if key == "shown" { return Option.Some(std.json.Value.from_u64(shown)) }
+    if key == "withheld" { return Option.Some(std.json.Value.from_u64(withheld)) }
+    if key == "total" { return Option.Some(std.json.Value.from_u64(total)) }
+    if key == "over_ceiling" { return Option.Some(std.json.Value.from_u64(oc)) }
+    if key == "offset" { return Option.Some(std.json.Value.from_u64(offset)) }
+    if key == "limit" { return Option.Some(std.json.Value.from_u64(limit)) }
+    Option.None
+}
+
+priv fn sh_json_build(
+    keys: [str], vals: [std.json.Value], row_idx: u64,
+    rows: [std.json.Value], est: u64, max_tokens: u64, fit_bytes: u64,
+    shown: u64, withheld: u64, total: u64, oc: u64, offset: u64, limit: u64,
+) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let seen_meta: Vec<str> = Vec.new()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        if i == row_idx {
+            let row_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for j in 0..rows.len() { std.buf.push(mut row_buf, rows[j].clone()) }
+            ob.push(k.clone(), std.json.Value.List { items: row_buf })
+        } else if sh_meta_u64(k) {
+            let mv: std.json.Value = sh_json_meta_val(k, est, max_tokens, fit_bytes, shown, withheld, total, oc, offset, limit) ?? std.json.Value.Null
+            ob.push(k.clone(), mv)
+            seen_meta.push(k.clone())
+        } else {
+            ob.push(k.clone(), vals[i].clone())
+        }
+    }
+    let meta_keys: Vec<str> = ["est_tokens", "max_tokens", "fit_bytes", "shown", "withheld", "total", "over_ceiling", "offset", "limit"]
+    for mk in meta_keys {
+        let seen: bool = for i in 0..seen_meta.len() {
+            if seen_meta[i] == mk { break true }
+        } else { false }
+        if !seen {
+            ob.push(mk.clone(), sh_json_meta_val(mk, est, max_tokens, fit_bytes, shown, withheld, total, oc, offset, limit) ?? std.json.Value.Null)
+        }
+    }
+    let text: str = std.json.encode(ob.finish())
+    let out: str = text
+    out.push("\n")
+    out
+}
+
+priv fn sh_json_with_est(
+    keys: [str], vals: [std.json.Value], row_idx: u64,
+    rows: [std.json.Value], max_tokens: u64, fit_bytes: u64,
+    shown: u64, withheld: u64, total: u64, oc: u64, offset: u64, limit: u64,
+) -> str {
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let cand: str = sh_json_build(keys, vals, row_idx, rows, mut_est, max_tokens, fit_bytes, shown, withheld, total, oc, offset, limit)
+        doc = cand
+        let e: u64 = estimate_tokens(doc)
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn sh_json_slice(items: [std.json.Value], start: u64, end: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let lo: u64 = if start > items.len() { items.len() } else { start }
+    let hi: u64 = if end > items.len() { items.len() } else { end }
+    let i: u64 = lo
+    while i < hi { out.push(items[i].clone()); i += 1u64 }
+    out
+}
+
+priv fn sh_shape_json(out: str, mode: str, max_tokens: u64, offset: u64, limit: u64) -> Option<ShapedOutput> {
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(out)?
+    } catch {
+        std.json.Bad { .. } => return Option<ShapedOutput>.None
+    }
+    if !parsed.is_object() { return Option<ShapedOutput>.None }
+    let keys: Vec<str> = Vec.new()
+    let vals: Vec<std.json.Value> = Vec.new()
+    match parsed {
+        std.json.Value.Object { keys: ks, values: vs } => {
+            for i in 0..ks.len() { keys.push(ks[i].clone()) }
+            for i in 0..vs.len() { vals.push(vs[i].clone()) }
+        },
+        _ => return Option<ShapedOutput>.None,
+    }
+    let row_idx_opt: Option<u64> = sh_json_pick_key(keys.clone(), vals.clone(), mode)
+    if row_idx_opt is Option.None { return Option<ShapedOutput>.Some(ShapedOutput { text: out.clone(), withheld: 0u64, over_ceiling: 0u64 }) }
+    let row_idx: u64 = row_idx_opt ?? 0u64
+    let items: Vec<std.json.Value> = sh_json_list_items(vals[row_idx].clone())
+    let total: u64 = items.len()
+    let start: u64 = if offset > total { total } else { offset }
+    let end_cap: u64 = if limit > 0u64 { if start + limit > total { total } else { start + limit } } else { total }
+    let page: Vec<std.json.Value> = sh_json_slice(items.view_of(), start, end_cap)
+    let fit_b: u64 = sh_fit_bytes(max_tokens)
+    if max_tokens == 0u64 {
+        let doc: str = sh_json_with_est(keys.view_of(), vals.view_of(), row_idx, page.view_of(), 0u64, 0u64, page.len(), total - page.len(), total, 0u64, offset, limit)
+        return Option<ShapedOutput>.Some(ShapedOutput { text: doc, withheld: total - page.len(), over_ceiling: 0u64 })
+    }
+    let empty_rows: Vec<std.json.Value> = Vec.new()
+    let empty_doc: str = sh_json_with_est(keys.view_of(), vals.view_of(), row_idx, empty_rows.view_of(), max_tokens, fit_b, 0u64, total, total, 0u64, offset, limit)
+    if empty_doc.len() > fit_b || estimate_tokens(empty_doc) > max_tokens {
+        let od: str = sh_json_with_est(keys.view_of(), vals.view_of(), row_idx, empty_rows.view_of(), max_tokens, fit_b, 0u64, total, total, 1u64, offset, limit)
+        return Option<ShapedOutput>.Some(ShapedOutput { text: od, withheld: total, over_ceiling: 1u64 })
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = page.len()
+    let best: u64 = 0u64
+    while lo <= hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let cand_rows: Vec<std.json.Value> = sh_json_slice(page.view_of(), 0u64, mid)
+        let cand: str = sh_json_with_est(keys.view_of(), vals.view_of(), row_idx, cand_rows.view_of(), max_tokens, fit_b, mid, total - mid, total, 0u64, offset, limit)
+        if cand.len() <= fit_b && estimate_tokens(cand) <= max_tokens {
+            best = mid
+            lo = mid + 1u64
+        } else {
+            if mid == 0u64 { break }
+            hi = mid - 1u64
+        }
+    }
+    let final_rows: Vec<std.json.Value> = sh_json_slice(page.view_of(), 0u64, best)
+    let doc: str = sh_json_with_est(keys.view_of(), vals.view_of(), row_idx, final_rows.view_of(), max_tokens, fit_b, best, total - best, total, 0u64, offset, limit)
+    Option<ShapedOutput>.Some(ShapedOutput { text: doc, withheld: total - best, over_ceiling: 0u64 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// XML entry
+
+priv fn sh_xml_skip_prolog(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    loop {
+        i = sh_skip_ws(s, i)
+        if sh_starts_at(s, i, "<!--") {
+            let end: u64 = sh_find_from(s, "-->", i + 4u64)
+            if end >= s.len() { return s.len() }
+            i = end + 3u64
+            continue
+        }
+        if sh_starts_at(s, i, "<?") {
+            let end2: u64 = sh_find_from(s, "?>", i + 2u64)
+            if end2 >= s.len() { return s.len() }
+            i = end2 + 2u64
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// End offset (exclusive of `>`) of an XML tag starting at `start` (`<...`) respecting quotes.
+priv fn sh_xml_tag_end(s: str, start: u64) -> u64 {
+    let i: u64 = start + 1u64
+    let quote: u8 = 0u8
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == '\'' || b == '"' { quote = b; i += 1u64; continue }
+        if b == '>' { return i + 1u64 }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn sh_xml_name_end(s: str, start: u64, limit: u64) -> u64 {
+    let i: u64 = start + 1u64
+    while i < limit {
+        let b: u8 = s.byte(i)
+        if sh_is_ws(b) || b == '>' || b == '/' { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn sh_xml_tag_name(open_tag: str) -> str {
+    let n: u64 = open_tag.len()
+    if n < 2u64 { return "" }
+    let limit: u64 = n - 1u64
+    let end: u64 = sh_xml_name_end(open_tag, 0u64, limit)
+    open_tag[1u64..end].clone()
+}
+
+priv fn sh_xml_is_self(open_tag: str) -> bool {
+    let n: u64 = open_tag.len()
+    if n < 3u64 { return false }
+    let mut_i: u64 = n - 2u64
+    while mut_i > 0u64 && open_tag.byte(mut_i) == ' ' { mut_i -= 1u64 }
+    open_tag.byte(mut_i) == '/'
+}
+
+/// Update metadata attributes on an XML opening tag, preserving all non-metadata attributes.
+priv fn sh_xml_set_attrs(open_tag: str, est: u64, max_tokens: u64, fit_bytes: u64, shown: u64, withheld: u64, total: u64, oc: u64, offset: u64, limit: u64) -> str {
+    let self_close: bool = sh_xml_is_self(open_tag)
+    let limit_i: u64 = if open_tag.len() > 0u64 { open_tag.len() - 1u64 } else { 0u64 }
+    let name_end: u64 = sh_xml_name_end(open_tag, 0u64, limit_i)
+    let out: str = ""
+    out.push(open_tag[0u64..name_end])
+    let end_attrs: u64 = if self_close { limit_i - 1u64 } else { limit_i }
+    let i: u64 = name_end
+    while i < end_attrs {
+        i = sh_skip_ws(open_tag, i)
+        if i >= end_attrs { break }
+        let attr_start: u64 = i
+        while i < end_attrs {
+            let b: u8 = open_tag.byte(i)
+            if sh_is_ws(b) || b == '=' { break }
+            i += 1u64
+        }
+        let key: str = open_tag[attr_start..i].clone()
+        let name_stop: u64 = i
+        i = sh_skip_ws(open_tag, i)
+        if i < end_attrs && open_tag.byte(i) == '=' {
+            i += 1u64
+            i = sh_skip_ws(open_tag, i)
+            if i < end_attrs && (open_tag.byte(i) == '\'' || open_tag.byte(i) == '"') {
+                let q: u8 = open_tag.byte(i)
+                i += 1u64
+                while i < end_attrs && open_tag.byte(i) != q { i += 1u64 }
+                if i < end_attrs { i += 1u64 }
+            }
+        }
+        let raw_end: u64 = i
+        let _ = name_stop
+        if key.len() > 0u64 && !sh_meta_u64(key) {
+            out.push(" ")
+            out.push(open_tag[attr_start..raw_end])
+        }
+    }
+    let meta: Vec<str> = ["est_tokens", "max_tokens", "fit_bytes", "shown", "withheld", "total", "over_ceiling", "offset", "limit"]
+    for mk in meta {
+        if mk == "est_tokens" { out.push(" est_tokens='${est}'") }
+        else if mk == "max_tokens" { out.push(" max_tokens='${max_tokens}'") }
+        else if mk == "fit_bytes" { out.push(" fit_bytes='${fit_bytes}'") }
+        else if mk == "shown" { out.push(" shown='${shown}'") }
+        else if mk == "withheld" { out.push(" withheld='${withheld}'") }
+        else if mk == "total" { out.push(" total='${total}'") }
+        else if mk == "over_ceiling" { out.push(" over_ceiling='${oc}'") }
+        else if mk == "offset" { out.push(" offset='${offset}'") }
+        else if mk == "limit" { out.push(" limit='${limit}'") }
+    }
+    if self_close { out.push("/>") } else { out.push(">") }
+    out
+}
+
+priv struct XmlChunk {
+    tag: str,
+    text: str,
+}
+
+priv fn sh_xml_is_aux_tag(tag: str) -> bool {
+    tag == "disclosure" || tag == "sinfo"
+}
+
+/// Find matching close end for an element whose open tag ends at `after_open`, returning the
+/// index just after its matching closing tag (or `s.len()` when unbalanced).
+priv fn sh_xml_matching_end(s: str, after_open: u64, tag: str) -> u64 {
+    let depth: u64 = 1u64
+    let i: u64 = after_open
+    while i < s.len() {
+        if s.byte(i) != '<' { i += 1u64; continue }
+        if sh_starts_at(s, i, "<!--") {
+            let e: u64 = sh_find_from(s, "-->", i + 4u64)
+            if e >= s.len() { return s.len() }
+            i = e + 3u64
+            continue
+        }
+        if sh_starts_at(s, i, "<![CDATA[") {
+            let e2: u64 = sh_find_from(s, "]]>", i + 9u64)
+            if e2 >= s.len() { return s.len() }
+            i = e2 + 3u64
+            continue
+        }
+        if sh_starts_at(s, i, "<?") {
+            let e3: u64 = sh_find_from(s, "?>", i + 2u64)
+            if e3 >= s.len() { return s.len() }
+            i = e3 + 2u64
+            continue
+        }
+        if sh_starts_at(s, i, "</") {
+            let e4: u64 = sh_xml_tag_end(s, i)
+            let nm_end: u64 = sh_xml_name_end(s, i + 1u64, if e4 > 0u64 { e4 - 1u64 } else { 0u64 })
+            let nm: str = s[i + 2u64..nm_end].clone()
+            if nm == tag {
+                depth -= 1u64
+                if depth == 0u64 { return e4 }
+            }
+            i = e4
+            continue
+        }
+        let e5: u64 = sh_xml_tag_end(s, i)
+        if e5 == 0u64 || e5 > s.len() { return s.len() }
+        let open: str = s[i..e5].clone()
+        if !sh_xml_is_self(open) { depth += 1u64 }
+        i = e5
+    }
+    s.len()
+}
+
+priv struct XmlParts {
+    prefix: str,
+    open_start: u64,
+    open_end: u64,
+    open_tag: str,
+    root: str,
+    self_close: bool,
+    lead: str,
+    aux: Vec<XmlChunk>,
+    rows: Vec<XmlChunk>,
+    close_text: str,
+    suffix: str,
+}
+
+priv fn sh_xml_parse(out: str) -> Option<XmlParts> {
+    let start: u64 = sh_xml_skip_prolog(out, 0u64)
+    if start >= out.len() || out.byte(start) != '<' { return Option<XmlParts>.None }
+    let open_end: u64 = sh_xml_tag_end(out, start)
+    if open_end <= start || open_end > out.len() { return Option<XmlParts>.None }
+    let open_tag: str = out[start..open_end].clone()
+    let root: str = sh_xml_tag_name(open_tag)
+    if root.len() == 0u64 { return Option<XmlParts>.None }
+    let self_close: bool = sh_xml_is_self(open_tag)
+    let empty_chunks: Vec<XmlChunk> = Vec.new()
+    if self_close {
+        return Option<XmlParts>.Some(XmlParts {
+            prefix: out[0u64..start].clone(),
+            open_start: start,
+            open_end,
+            open_tag,
+            root,
+            self_close: true,
+            lead: "",
+            aux: empty_chunks.clone(),
+            rows: empty_chunks,
+            close_text: "",
+            suffix: out[open_end..out.len()].clone(),
+        })
+    }
+    let close_pat: str = "</${root}>"
+    let last_close: u64 = sh_last_find(out, close_pat, open_end)
+    if last_close >= out.len() { return Option<XmlParts>.None }
+    let inner: str = out[open_end..last_close].clone()
+    let close_text: str = out[last_close..last_close + close_pat.len()].clone()
+    let suffix: str = out[last_close + close_pat.len()..out.len()].clone()
+    let lead_end: u64 = sh_skip_ws(inner.clone(), 0u64)
+    let lead: str = inner[0u64..lead_end].clone()
+    let aux: Vec<XmlChunk> = Vec.new()
+    let rows: Vec<XmlChunk> = Vec.new()
+    let pos: u64 = lead_end
+    let n: u64 = inner.len()
+    while pos < n {
+        if inner.byte(pos) != '<' {
+            pos += 1u64
+            continue
+        }
+        if sh_starts_at(inner, pos, "<!--") {
+            let e: u64 = sh_find_from(inner, "-->", pos + 4u64)
+            if e >= n { break }
+            let enda: u64 = e + 3u64
+            let ws_end: u64 = sh_until_next_lt(inner, enda)
+            aux.push(XmlChunk { tag: "!", text: inner[pos..ws_end].clone() })
+            pos = ws_end
+            continue
+        }
+        let tag_end: u64 = sh_xml_tag_end(inner, pos)
+        if tag_end <= pos || tag_end > n { break }
+        let op: str = inner[pos..tag_end].clone()
+        let tag: str = sh_xml_tag_name(op)
+        let chunk_end: u64 = if sh_xml_is_self(op) {
+            tag_end
+        } else {
+            sh_xml_matching_end(inner, tag_end, tag.clone())
+        }
+        if chunk_end <= pos || chunk_end > n { break }
+        let ws_end2: u64 = sh_until_next_lt(inner, chunk_end)
+        let chunk: XmlChunk = XmlChunk { tag: tag.clone(), text: inner[pos..ws_end2].clone() }
+        if sh_xml_is_aux_tag(tag) { aux.push(chunk) } else { rows.push(chunk) }
+        pos = ws_end2
+    }
+    Option<XmlParts>.Some(XmlParts {
+        prefix: out[0u64..start].clone(),
+        open_start: start,
+        open_end,
+        open_tag,
+        root,
+        self_close: false,
+        lead,
+        aux,
+        rows,
+        close_text,
+        suffix,
+    })
+}
+
+priv fn sh_last_find(s: str, pat: str, from: u64) -> u64 {
+    if pat.len() == 0u64 || from + pat.len() > s.len() { return s.len() }
+    let i: u64 = s.len() - pat.len()
+    let mut_i: u64 = i
+    loop {
+        if mut_i < from { return s.len() }
+        if sh_starts_at(s, mut_i, pat) { return mut_i }
+        if mut_i == 0u64 { return s.len() }
+        mut_i -= 1u64
+    }
+}
+
+priv fn sh_until_next_lt(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < s.len() {
+        if s.byte(i) == '<' { break }
+        if !sh_is_ws(s.byte(i)) { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn sh_join_chunks(chunks: [XmlChunk], count: u64) -> str {
+    let out: str = ""
+    let lim: u64 = if count > chunks.len() { chunks.len() } else { count }
+    for i in 0..lim { out.push(chunks[i].text.clone()) }
+    out
+}
+
+priv fn sh_join_aux(aux: [XmlChunk]) -> str {
+    let out: str = ""
+    for c in aux { out.push(c.text.clone()) }
+    out
+}
+
+priv fn sh_xml_build(parts: view XmlParts, shown: u64, est: u64, max_tokens: u64, fit_bytes: u64, total: u64, oc: u64, offset: u64, limit: u64) -> str {
+    let withheld: u64 = total - shown
+    let open2: str = sh_xml_set_attrs(parts.open_tag.clone(), est, max_tokens, fit_bytes, shown, withheld, total, oc, offset, limit)
+    let out: str = ""
+    out.push(parts.prefix.clone())
+    out.push(open2)
+    if parts.self_close { out.push(parts.suffix.clone()); return out }
+    out.push(parts.lead.clone())
+    out.push(sh_join_aux(parts.aux.view_of()))
+    out.push(sh_join_chunks(parts.rows.view_of(), shown))
+    out.push(parts.close_text.clone())
+    out.push(parts.suffix.clone())
+    out
+}
+
+priv fn sh_xml_with_est(parts: view XmlParts, shown: u64, max_tokens: u64, fit_bytes: u64, total: u64, oc: u64, offset: u64, limit: u64) -> str {
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let cand: str = sh_xml_build(parts, shown, mut_est, max_tokens, fit_bytes, total, oc, offset, limit)
+        doc = cand
+        let e: u64 = estimate_tokens(doc)
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn sh_shape_xml(out: str, max_tokens: u64, offset: u64, limit: u64) -> Option<ShapedOutput> {
+    let parts_opt: Option<XmlParts> = sh_xml_parse(out)
+    if parts_opt is Option.None { return Option<ShapedOutput>.None }
+    let parts: XmlParts = parts_opt ?? XmlParts { prefix: "", open_start: 0u64, open_end: 0u64, open_tag: "", root: "", self_close: true, lead: "", aux: Vec.new(), rows: Vec.new(), close_text: "", suffix: "" }
+    let total: u64 = parts.rows.len()
+    let fit_b: u64 = sh_fit_bytes(max_tokens)
+    if parts.self_close || total == 0u64 {
+        if max_tokens == 0u64 {
+            let doc: str = sh_xml_with_est(parts, 0u64, 0u64, 0u64, 0u64, 0u64, offset, limit)
+            return Option<ShapedOutput>.Some(ShapedOutput { text: doc, withheld: 0u64, over_ceiling: 0u64 })
+        }
+        let empty_doc: str = sh_xml_with_est(parts.clone(), 0u64, max_tokens, fit_b, 0u64, 0u64, offset, limit)
+        if empty_doc.len() > fit_b || estimate_tokens(empty_doc) > max_tokens {
+            let od: str = sh_xml_with_est(parts, 0u64, max_tokens, fit_b, 0u64, 1u64, offset, limit)
+            return Option<ShapedOutput>.Some(ShapedOutput { text: od, withheld: 0u64, over_ceiling: 1u64 })
+        }
+        return Option<ShapedOutput>.Some(ShapedOutput { text: empty_doc, withheld: 0u64, over_ceiling: 0u64 })
+    }
+    let start: u64 = if offset > total { total } else { offset }
+    let end_cap: u64 = if limit > 0u64 { if start + limit > total { total } else { start + limit } } else { total }
+    let page: Vec<XmlChunk> = Vec.new()
+    let i: u64 = start
+    while i < end_cap { page.push(parts.rows[i].clone()); i += 1u64 }
+    let page_parts: XmlParts = XmlParts {
+        prefix: parts.prefix.clone(), open_start: parts.open_start, open_end: parts.open_end,
+        open_tag: parts.open_tag.clone(), root: parts.root.clone(), self_close: false,
+        lead: parts.lead.clone(), aux: parts.aux.clone(), rows: page,
+        close_text: parts.close_text.clone(), suffix: parts.suffix.clone(),
+    }
+    if max_tokens == 0u64 {
+        let shown: u64 = page_parts.rows.len()
+        let doc: str = sh_xml_with_est(page_parts, shown, 0u64, 0u64, total, 0u64, offset, limit)
+        return Option<ShapedOutput>.Some(ShapedOutput { text: doc, withheld: total - shown, over_ceiling: 0u64 })
+    }
+    let empty_doc: str = sh_xml_with_est(page_parts.clone(), 0u64, max_tokens, fit_b, total, 0u64, offset, limit)
+    if empty_doc.len() > fit_b || estimate_tokens(empty_doc) > max_tokens {
+        let od: str = sh_xml_with_est(page_parts, 0u64, max_tokens, fit_b, total, 1u64, offset, limit)
+        return Option<ShapedOutput>.Some(ShapedOutput { text: od, withheld: total, over_ceiling: 1u64 })
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = page_parts.rows.len()
+    let best: u64 = 0u64
+    while lo <= hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let cand: str = sh_xml_with_est(page_parts, mid, max_tokens, fit_b, total, 0u64, offset, limit)
+        if cand.len() <= fit_b && estimate_tokens(cand) <= max_tokens {
+            best = mid
+            lo = mid + 1u64
+        } else {
+            if mid == 0u64 { break }
+            hi = mid - 1u64
+        }
+    }
+    let doc: str = sh_xml_with_est(page_parts, best, max_tokens, fit_b, total, 0u64, offset, limit)
+    Option<ShapedOutput>.Some(ShapedOutput { text: doc, withheld: total - best, over_ceiling: 0u64 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plain-text fallback (lines are rows; a disclosure header is prepended)
+
+priv fn sh_text_doc(page: [str], shown: u64, est: u64, oc: u64, total: u64, offset: u64, limit: u64, max_tokens: u64, fit_b: u64) -> str {
+    let withheld: u64 = total - shown
+    let out2: str = "// bleedwire shaped shown=${shown} withheld=${withheld} total=${total} offset=${offset} limit=${limit} est_tokens=${est} max_tokens=${max_tokens} fit_bytes=${fit_b} over_ceiling=${oc}\n"
+    for j in 0..shown { out2.push(page[j].clone()); out2.push("\n") }
+    out2
+}
+
+priv fn sh_text_with_est(page: [str], shown: u64, oc: u64, total: u64, offset: u64, limit: u64, max_tokens: u64, fit_b: u64) -> str {
+    let mut_est: u64 = 0u64
+    let doc: str = ""
+    let it: u64 = 0u64
+    while it < 8u64 {
+        let cand: str = sh_text_doc(page, shown, mut_est, oc, total, offset, limit, max_tokens, fit_b)
+        doc = cand
+        let e: u64 = estimate_tokens(doc)
+        if e == mut_est { break }
+        mut_est = e
+        it += 1u64
+    }
+    doc
+}
+
+priv fn sh_shape_text(out: str, max_tokens: u64, offset: u64, limit: u64) -> ShapedOutput {
+    let lines: Vec<str> = sh_split_lines(out)
+    let total: u64 = lines.len()
+    let start: u64 = if offset > total { total } else { offset }
+    let end_cap: u64 = if limit > 0u64 { if start + limit > total { total } else { start + limit } } else { total }
+    let page: Vec<str> = Vec.new()
+    let i: u64 = start
+    while i < end_cap { page.push(lines[i].clone()); i += 1u64 }
+    let fit_b: u64 = sh_fit_bytes(max_tokens)
+    if max_tokens == 0u64 {
+        let doc: str = sh_text_with_est(page.view_of(), page.len(), 0u64, total, offset, limit, 0u64, 0u64)
+        return ShapedOutput { text: doc, withheld: total - page.len(), over_ceiling: 0u64 }
+    }
+    let empty_page: Vec<str> = Vec.new()
+    let empty_doc: str = sh_text_with_est(empty_page.view_of(), 0u64, 0u64, total, offset, limit, max_tokens, fit_b)
+    if empty_doc.len() > fit_b || estimate_tokens(empty_doc) > max_tokens {
+        let od: str = sh_text_with_est(empty_page.view_of(), 0u64, 1u64, total, offset, limit, max_tokens, fit_b)
+        return ShapedOutput { text: od, withheld: total, over_ceiling: 1u64 }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = page.len()
+    let best: u64 = 0u64
+    while lo <= hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let cand: str = sh_text_with_est(page.view_of(), mid, 0u64, total, offset, limit, max_tokens, fit_b)
+        if cand.len() <= fit_b && estimate_tokens(cand) <= max_tokens {
+            best = mid
+            lo = mid + 1u64
+        } else {
+            if mid == 0u64 { break }
+            hi = mid - 1u64
+        }
+    }
+    let doc: str = sh_text_with_est(page.view_of(), best, 0u64, total, offset, limit, max_tokens, fit_b)
+    ShapedOutput { text: doc, withheld: total - best, over_ceiling: 0u64 }
+}
+
+/// Shape one rendered answer for any verb: `max_tokens` is a row-level budget,
+/// `offset`/`limit` select a deterministic page (`limit == 0` = no limit). When no shaping or
+/// pagination is requested the original text is returned byte-for-byte unchanged.
+pub fn shape_output(out: str, mode: str, max_tokens: u64, offset: u64, limit: u64) -> ShapedOutput {
+    if max_tokens == 0u64 && offset == 0u64 && limit == 0u64 {
+        return ShapedOutput { text: out.clone(), withheld: 0u64, over_ceiling: 0u64 }
+    }
+    if out.len() == 0u64 {
+        return ShapedOutput { text: out.clone(), withheld: 0u64, over_ceiling: 0u64 }
+    }
+    let start: u64 = sh_skip_ws(out.clone(), 0u64)
+    if start < out.len() && out.byte(start) == '{' {
+        if sh_shape_json(out.clone(), mode, max_tokens, offset, limit) is Option.Some(s) {
+            return s
+        }
+    }
+    if start < out.len() && out.byte(start) == '<' {
+        if sh_shape_xml(out.clone(), max_tokens, offset, limit) is Option.Some(s) {
+            return s
+        }
+    }
+    sh_shape_text(out, max_tokens, offset, limit)
+}

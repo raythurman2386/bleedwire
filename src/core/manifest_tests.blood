@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure workspace-member matching/normalization tests for `manifest.blood`.
+namespace bleedwire
+
+test "manifest: workspace member patterns normalize trailing slashes and match members" {
+    let ms: Vec<str> = ["src/core", "pkg/*", "apps/**", "vendor/blood-syntax/"]
+    assert workspace_member_normalize(".") == "."
+    assert workspace_member_normalize("./") == "."
+    assert workspace_member_normalize("src/core/") == "src/core"
+    assert workspace_member_normalize("./src//core/") == "src/core"
+    assert workspace_member_normalize("") == ""
+    assert workspace_path_in_members("src/core/a.blood", ms.view_of())
+    assert workspace_path_in_members("src/core/deep/a.blood", ms.view_of())
+    assert workspace_path_in_members("pkg/one/a.blood", ms.view_of())
+    assert workspace_path_in_members("pkg/one/sub/deep.blood", ms.view_of())
+    assert workspace_path_in_members("apps/web/src/a.blood", ms.view_of())
+    assert workspace_path_in_members("vendor/blood-syntax/parser.blood", ms.view_of())
+    assert !workspace_path_in_members("src/corex/a.blood", ms.view_of())
+    assert !workspace_path_in_members("src/host/a.blood", ms.view_of())
+    assert !workspace_path_in_members("media/film/a.blood", ms.view_of())
+    assert !workspace_path_in_members("pkg.blood", ms.view_of())
+    assert !workspace_path_in_members("pkg/a.blood", ms.view_of())
+}
+
+test "manifest: workspace root member and directory relevance helpers" {
+    let root_ms: Vec<str> = ["."]
+    assert workspace_path_in_members("main.blood", root_ms.view_of())
+    assert workspace_path_in_members("src/deep/a.blood", root_ms.view_of())
+    assert workspace_dir_relevant("nested", root_ms.view_of())
+    assert !workspace_dir_targets_explicit_member("nested", root_ms.view_of())
+
+    let ms: Vec<str> = ["src/core", "pkg/*", "vendor/blood-syntax", "apps/**"]
+    assert workspace_dir_relevant("src", ms.view_of())
+    assert workspace_dir_targets_explicit_member("src", ms.view_of())
+    assert workspace_dir_relevant("src/core", ms.view_of())
+    assert !workspace_dir_relevant("src/host", ms.view_of())
+    assert workspace_dir_relevant("pkg", ms.view_of())
+    assert workspace_dir_relevant("pkg/one", ms.view_of())
+    assert workspace_dir_relevant("vendor", ms.view_of())
+    assert workspace_dir_targets_explicit_member("vendor", ms.view_of())
+    assert workspace_dir_targets_explicit_member("vendor/blood-syntax", ms.view_of())
+    assert !workspace_dir_targets_explicit_member("vendor/other", ms.view_of())
+    assert workspace_dir_relevant("apps/web/nested", ms.view_of())
+    assert !workspace_dir_relevant("media/film", ms.view_of())
+}
+
+test "manifest: workspace members parse comma and newline separated members" {
+    let src: str = "Workspace {\n    members: [\n        \".\"\n        \"pkg/*\"\n        \"vendor/lib/\"\n    ]\n}\n"
+    let info: ManifestInfo = manifest_parse("workspace.blood", src)
+    assert info.members.len() == 3u64
+    assert info.members[0] == "." && info.members[1] == "pkg/*" && info.members[2] == "vendor/lib/"
+    assert workspace_path_in_members("vendor/lib/a.blood", info.members.view_of())
+}

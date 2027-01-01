@@ -31,12 +31,12 @@ Outbound links point only to the bleedwire GitHub repo and blood-lang.org.
 Every factual claim and number on the page comes from the local repository or a fresh run of
 `./target/bleedwire` on this tree at 0.1.0 (Blood 0.0.30):
 
-- self-scan map: `files='76' symbols='1182' edges='2594' unresolved='1482' external='5605' ambiguous='0' capped='0'`
-- metrics: `defs 1182 · lines 20853 · complexity 5272 · 151 tests`
-- doctor: `10 checks · 8 ok · 0 warn · 2 info`
-- tests/lint: 151 passed across 28 test files, 0 lint findings
-- release binary: 3,436,584 bytes (~3.4 MB)
-- MCP: 38 read-only tools, stdio-only; batch: 38 verbs; CLI: 60+ flags
+- self-scan map: `files='81' symbols='1444' edges='7886' unresolved='2068' external='7376' ambiguous='0' capped='1'`
+- metrics: `defs 1444 · lines 26489 · complexity 6922 · 214 tests`
+- doctor: `10 checks · 7 ok · 1 warn · 2 info`
+- tests/lint: 214 passed across 31 test files, 0 lint findings
+- release binary: 3,316,792 bytes (~3.3 MB)
+- MCP: 42 read-only tools, stdio-only; batch: 38 verbs; CLI: 60+ flags
 - limits and warnings are taken verbatim/condensed from README "Limits (disclosed)" and docs/RELEASE.md §7
 
 Historical benchmark numbers in `docs/RESEARCH.md` and `docs/PARITY.md` were intentionally left

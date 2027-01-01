@@ -87,6 +87,280 @@ pub fn git_root(path: str) -> Option<str> needs { std.sys.Process } {
     Option.None
 }
 
+/// Repo-relative directory prefix of `root` (with trailing slash, empty at the repository root),
+/// or empty when git cannot report it.
+priv fn hist_prefix(root: str) -> str needs { std.sys.Process } {
+    let raw: Option<str> = git_output(root, ["rev-parse", "--show-prefix"])
+    if raw is Option.Some(v) { return v.trim().clone() }
+    ""
+}
+
+/// Strip the git repo-relative directory prefix from a repo path, yielding the crawl-root-relative
+/// remainder, or `None` when the path lies outside the crawl root.
+priv fn hist_under_prefix(prefix: str, path: str) -> Option<str> {
+    if prefix.len() == 0u64 { return Option.Some(path.clone()) }
+    if path.starts_with(prefix) {
+        let cut: u64 = prefix.len()
+        if path.len() > cut {
+            return Option.Some(path[cut..path.len()].clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// Map a git repo-relative path into the crawl index path spelling used by `loader.blood`:
+/// `rel` for crawl root `.` or empty, otherwise `std.path.join(root, rel)`.
+priv fn hist_crawl_path(root: str, prefix: str, repo_path: str) -> Option<str> {
+    let rel_opt: Option<str> = hist_under_prefix(prefix, repo_path)
+    if rel_opt is Option.None { return Option<str>.None }
+    let rel: str = rel_opt ?? ""
+    if rel.len() == 0u64 { return Option<str>.None }
+    if root == "." || root.len() == 0u64 {
+        return Option<str>.Some(rel)
+    }
+    Option<str>.Some(std.path.join(root, rel))
+}
+
+/// Trim trailing slashes from a crawl root, preserving `/` and `.`.
+priv fn hist_trim_root(root: str) -> str {
+    let r: str = root.clone()
+    while r.len() > 1u64 && r.ends_with("/") {
+        r = r[0u64..r.len() - 1u64].clone()
+    }
+    r
+}
+
+/// Remove leading `./` segments from a path.
+priv fn hist_strip_dot_slash(path: str) -> str {
+    let q: str = path.clone()
+    while q.len() >= 2u64 && q[0u64..2u64] == "./" {
+        q = q[2u64..q.len()].clone()
+    }
+    q
+}
+
+/// Convert an indexed (or repo-relative/root-relative) path back to a git repo-relative path.
+/// Returns `None` for an empty path.
+priv fn hist_repo_relative(root: str, prefix: str, indexed_path: str) -> Option<str> {
+    if indexed_path.len() == 0u64 { return Option<str>.None }
+    let r: str = hist_trim_root(root)
+    let dot: bool = r == "." || r.len() == 0u64
+    let rel: str = ""
+    let stripped: bool = false
+    if dot {
+        rel = hist_strip_dot_slash(indexed_path)
+        stripped = true
+        // Root "." indexed paths are crawl-relative; respect an explicit git prefix when the
+        // caller already passed a repo-relative path.
+        if prefix.len() > 0u64 && rel.starts_with(prefix) {
+            return Option<str>.Some(rel)
+        }
+    } else if r == "/" {
+        if indexed_path.starts_with("/") {
+            let q: str = indexed_path.clone()
+            while q.len() > 0u64 && q.starts_with("/") {
+                q = q[1u64..q.len()].clone()
+            }
+            if q.len() > 0u64 {
+                rel = q
+                stripped = true
+            }
+        }
+    } else if indexed_path.starts_with(r)
+        && indexed_path.len() > r.len()
+        && indexed_path.byte(r.len()) == '/' {
+        let q: str = indexed_path[r.len() + 1u64..indexed_path.len()].clone()
+        while q.len() > 0u64 && q.starts_with("/") {
+            q = q[1u64..q.len()].clone()
+        }
+        if q.len() > 0u64 {
+            rel = q
+            stripped = true
+        }
+    }
+    if stripped {
+        if rel.len() == 0u64 { return Option<str>.None }
+        if prefix.len() > 0u64 {
+            return Option<str>.Some("${prefix}${rel}")
+        }
+        return Option<str>.Some(rel)
+    }
+    // Fallbacks: documented repo-relative input already carrying the git prefix, or legacy
+    // crawl-root-relative input.
+    if prefix.len() > 0u64
+        && indexed_path.starts_with(prefix)
+        && indexed_path.len() > prefix.len() {
+        return Option<str>.Some(indexed_path.clone())
+    }
+    if prefix.len() > 0u64 {
+        return Option<str>.Some("${prefix}${indexed_path}")
+    }
+    Option<str>.Some(hist_strip_dot_slash(indexed_path))
+}
+
+/// Git pathspec selecting `indexed_path` beneath `root`, regardless of cwd depth or root spelling.
+priv fn hist_repo_path(root: str, prefix: str, indexed_path: str) -> Option<str> {
+    if hist_repo_relative(root, prefix, indexed_path) is Option.Some(repo) {
+        if repo.len() > 0u64 {
+            return Option<str>.Some(":(top,literal)${repo}")
+        }
+    }
+    Option<str>.None
+}
+
+/// Canonical crawl-index path spelling for an indexed/repo-relative input path.
+priv fn hist_indexed_path(root: str, prefix: str, path: str) -> Option<str> {
+    if hist_repo_relative(root, prefix, path) is Option.Some(repo) {
+        return hist_crawl_path(root, prefix, repo)
+    }
+    Option<str>.None
+}
+
+/// Whether `root` is inside a git work tree.
+priv fn hist_repo_ok(root: str) -> bool needs { std.sys.Process } {
+    if git_output(root, ["rev-parse", "--is-inside-work-tree"]) is Option.Some(v) {
+        return v.trim() == "true"
+    }
+    false
+}
+
+/// Right-hand side of a revision range (`A..B` or `A...B`), or the whole spec otherwise.
+/// Range baselines therefore compare the current working tree against `B`.
+priv fn hist_rev_right(rev: str) -> str {
+    if rev.contains("...") {
+        let p: Option<u64> = try { Option.Some(std.text.find(rev, "...")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        if p is Option.Some(i) {
+            let right: str = rev[i + 3u64..rev.len()].trim().clone()
+            if right.len() > 0u64 { return right }
+        }
+    }
+    if rev.contains("..") {
+        let p2: Option<u64> = try { Option.Some(std.text.find(rev, "..")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        if p2 is Option.Some(j) {
+            let right2: str = rev[j + 2u64..rev.len()].trim().clone()
+            if right2.len() > 0u64 { return right2 }
+        }
+    }
+    rev.trim().clone()
+}
+
+/// Resolve `rev_spec` to a commit-ish in `root`.
+priv fn hist_resolve_rev(root: str, rev: str) -> bool needs { std.sys.Process } {
+    if rev.len() == 0u64 { return false }
+    if git_output(root, ["rev-parse", "--verify", "--quiet", "${rev}^{commit}"]) is Option.Some(_) {
+        return true
+    }
+    if git_output(root, ["rev-parse", "--verify", "--quiet", rev.clone()]) is Option.Some(_) {
+        return true
+    }
+    false
+}
+
+/// Read every `.blood` source and manifest at `rev` beneath the crawl root, converting git
+/// repo-relative paths through `hist_prefix`/`hist_crawl_path` into index path spelling.
+priv fn hist_read_rev_sources(root: str, rev: str) -> Option<Vec<SourceFile>> needs { std.sys.Process } {
+    let prefix: str = hist_prefix(root)
+    let raw_opt: Option<str> = git_output(root, ["ls-tree", "-r", "--full-name", "--name-only", rev.clone()])
+    if raw_opt is Option.None { return Option<Vec<SourceFile>>.None }
+    let paths: Vec<str> = Vec.new()
+    let repos: Vec<str> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let lines: Vec<str> = (raw_opt ?? "").split("\n")
+    for i in 0..lines.len() {
+        let repo_path: str = lines[i].trim().clone()
+        if repo_path.len() == 0u64 || !repo_path.ends_with(".blood") { continue }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, repo_path)
+        if path_opt is Option.None { continue }
+        let path: str = path_opt ?? ""
+        if path.len() == 0u64 { continue }
+        if seen.lookup_str(path) is Option.Some(_) { continue }
+        seen.insert(path.clone(), 1u64)
+        paths.push(path)
+        repos.push(repo_path)
+    }
+    let sources: Vec<SourceFile> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let body_opt: Option<str> = git_output(root, ["show", "${rev}:${repos[i]}"])
+        if body_opt is Option.None { return Option<Vec<SourceFile>>.None }
+        sources.push(SourceFile { path: paths[i].clone(), text: body_opt ?? "" })
+    }
+    Option<Vec<SourceFile>>.Some(sources)
+}
+
+/// Build a quality snapshot JSON for the `.blood` tree at a git revision. For `A..B` the right
+/// side `B` is the baseline. Returns `(Some(snapshot), "")` or `(None, error_tag)`.
+pub fn quality_git_baseline(root: str, rev_spec: str) -> (Option<str>, str) needs { std.sys.Process } {
+    if !git_available(root) || !hist_repo_ok(root) {
+        return (Option<str>.None, "git-unavailable")
+    }
+    let rev: str = hist_rev_right(rev_spec)
+    if rev.len() == 0u64 || !hist_resolve_rev(root, rev) {
+        return (Option<str>.None, "diff-failed")
+    }
+    let sources_opt: Option<Vec<SourceFile>> = hist_read_rev_sources(root, rev)
+    if sources_opt is Option.None {
+        return (Option<str>.None, "diff-failed")
+    }
+    let base_idx: Index = build(sources_opt ?? Vec.new<SourceFile>())
+    (Option<str>.Some(quality_snapshot_json(base_idx)), "")
+}
+
+/// Working-tree changed files relative to the crawl root: `git diff --name-only HEAD` (falling
+/// back to unstaged + staged diffs on repositories without a HEAD) plus untracked `.blood` files
+/// from `git ls-files --others`. Returns `(Some(sorted_paths), "")` or `(None, error_tag)`.
+pub fn worktree_changed_files(root: str) -> (Option<Vec<str>>, str) needs { std.sys.Process } {
+    if !git_available(root) || !hist_repo_ok(root) {
+        return (Option<Vec<str>>.None, "git-unavailable")
+    }
+    let diff_opt: Option<str> = git_output(root, ["diff", "--name-only", "HEAD"])
+    let mut_diff_text: str = ""
+    if diff_opt is Option.Some(v) {
+        mut_diff_text = v
+    } else {
+        let unstaged: Option<str> = git_output(root, ["diff", "--name-only"])
+        let staged: Option<str> = git_output(root, ["diff", "--cached", "--name-only"])
+        if unstaged is Option.None || staged is Option.None {
+            return (Option<Vec<str>>.None, "diff-failed")
+        }
+        mut_diff_text = "${unstaged ?? ""}\n${staged ?? ""}"
+    }
+    let untracked_opt: Option<str> = git_output(root, ["ls-files", "--others", "--exclude-standard", "--full-name"])
+    if untracked_opt is Option.None {
+        return (Option<Vec<str>>.None, "diff-failed")
+    }
+    let prefix: str = hist_prefix(root)
+    let out: Vec<str> = Vec.new()
+    let seen: Map<str, u64> = Map.new()
+    let diff_lines: Vec<str> = mut_diff_text.split("\n")
+    for i in 0..diff_lines.len() {
+        let raw_p: str = diff_lines[i].trim().clone()
+        if raw_p.len() == 0u64 { continue }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, raw_p)
+        if path_opt is Option.None { continue }
+        let p: str = path_opt ?? ""
+        if p.len() == 0u64 { continue }
+        if seen.lookup_str(p) is Option.None {
+            seen.insert(p.clone(), 1u64)
+            out.push(p)
+        }
+    }
+    let untracked_lines: Vec<str> = (untracked_opt ?? "").split("\n")
+    for i in 0..untracked_lines.len() {
+        let raw_p: str = untracked_lines[i].trim().clone()
+        if raw_p.len() == 0u64 || !raw_p.ends_with(".blood") { continue }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, raw_p)
+        if path_opt is Option.None { continue }
+        let p: str = path_opt ?? ""
+        if p.len() == 0u64 { continue }
+        if seen.lookup_str(p) is Option.None {
+            seen.insert(p.clone(), 1u64)
+            out.push(p)
+        }
+    }
+    out.sort()
+    (Option<Vec<str>>.Some(out), "")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shared parsing / metrics
 
@@ -118,6 +392,7 @@ priv fn hist_load_churn(root: str) -> Option<HistChurnData> needs { std.sys.Proc
         return Option.None
     }
     let text: str = raw ?? ""
+    let prefix: str = hist_prefix(root)
     let rows: Vec<HistChurnRow> = Vec.new()
     let index: Map<str, u64> = Map.new()
     let commits: u64 = 0u64
@@ -135,7 +410,10 @@ priv fn hist_load_churn(root: str) -> Option<HistChurnData> needs { std.sys.Proc
         if parts.len() < 3u64 {
             continue
         }
-        let path: str = parts[2].clone()
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, parts[2])
+        if path_opt is Option.None { continue }
+        let path: str = path_opt ?? ""
+        if path.len() == 0u64 { continue }
         let added: u64 = hist_parse_u64_or0(parts[0])
         let deleted: u64 = hist_parse_u64_or0(parts[1])
         if index.lookup_str(path) is Option.Some(ix) {
@@ -364,7 +642,14 @@ pub fn cochange_xml(idx: Index, root: str, path: str, limit: u64) -> str needs {
     if !git_available(root) {
         return "<cochange path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
     }
-    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", path.clone()]
+    let prefix: str = hist_prefix(root)
+    let spec_opt: Option<str> = hist_repo_path(root, prefix, path.clone())
+    if spec_opt is Option.None {
+        return "<cochange path='${xml_escape(path)}' found='0' count='0'/>\n"
+    }
+    let spec: str = spec_opt ?? ""
+    let target: str = hist_indexed_path(root, prefix, path.clone()) ?? path.clone()
+    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", spec.clone()]
     let raw: Option<str> = git_output(root, args.view_of())
     if raw is Option.None {
         return "<cochange path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
@@ -390,8 +675,14 @@ pub fn cochange_xml(idx: Index, root: str, path: str, limit: u64) -> str needs {
     let values: Vec<u64> = Vec.new()
     let lines: Vec<str> = (detail ?? "").split("\n")
     for i in 0..lines.len() {
-        let t: str = lines[i].trim().clone()
-        if t.len() == 0u64 || t.starts_with("@@@") || t == path {
+        let t_raw: str = lines[i].trim().clone()
+        if t_raw.len() == 0u64 || t_raw.starts_with("@@@") {
+            continue
+        }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, t_raw)
+        if path_opt is Option.None { continue }
+        let t: str = path_opt ?? ""
+        if t.len() == 0u64 || t == target {
             continue
         }
         if counts.lookup_str(t) is Option.Some(ix) {
@@ -414,7 +705,7 @@ pub fn cochange_xml(idx: Index, root: str, path: str, limit: u64) -> str needs {
     out.push("<cochange path='${xml_escape(path)}' root='${xml_escape(root)}' commits_scanned='${hashes.len()}' count='${shown}' total='${rows.len()}' counts_floor='1'>\n")
     for i in 0..shown {
         let r: HistCoRow = rows[i]
-        let linked_yes: bool = hist_files_linked(idx, path, r.path)
+        let linked_yes: bool = hist_files_linked(idx, target, r.path)
         let linked: str = if linked_yes { "1" } else { "0" }
         out.push("<co p='${xml_escape(r.path)}' count='${r.count}' linked='${linked}'/>\n")
     }
@@ -430,7 +721,14 @@ pub fn cochange_json(idx: Index, root: str, path: str, limit: u64) -> str needs 
     if !git_available(root) {
         return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
     }
-    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", path.clone()]
+    let prefix: str = hist_prefix(root)
+    let spec_opt: Option<str> = hist_repo_path(root, prefix, path.clone())
+    if spec_opt is Option.None {
+        return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"found\":0,\"count\":0,\"rows\":[]}\n"
+    }
+    let spec: str = spec_opt ?? ""
+    let target: str = hist_indexed_path(root, prefix, path.clone()) ?? path.clone()
+    let args: Vec<str> = ["log", "--format=@@@%H", "-n", "${HIST_COCHANGE_CAP}", "--", spec.clone()]
     let raw: Option<str> = git_output(root, args.view_of())
     if raw is Option.None {
         return "{\"schema\":\"bleedwire.cochange/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
@@ -456,8 +754,14 @@ pub fn cochange_json(idx: Index, root: str, path: str, limit: u64) -> str needs 
     let values: Vec<u64> = Vec.new()
     let lines: Vec<str> = (detail ?? "").split("\n")
     for i in 0..lines.len() {
-        let t: str = lines[i].trim().clone()
-        if t.len() == 0u64 || t.starts_with("@@@") || t == path {
+        let t_raw: str = lines[i].trim().clone()
+        if t_raw.len() == 0u64 || t_raw.starts_with("@@@") {
+            continue
+        }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, t_raw)
+        if path_opt is Option.None { continue }
+        let t: str = path_opt ?? ""
+        if t.len() == 0u64 || t == target {
             continue
         }
         if counts.lookup_str(t) is Option.Some(ix) {
@@ -482,7 +786,7 @@ pub fn cochange_json(idx: Index, root: str, path: str, limit: u64) -> str needs 
             out.push(",")
         }
         let r: HistCoRow = rows[i]
-        let linked_yes: bool = hist_files_linked(idx, path, r.path)
+        let linked_yes: bool = hist_files_linked(idx, target, r.path)
         let linked: u64 = if linked_yes { 1u64 } else { 0u64 }
         out.push("{\"p\":${json_escape(r.path)},\"count\":${r.count},\"linked\":${linked}}")
     }
@@ -572,7 +876,14 @@ pub fn owners_xml(idx: Index, root: str, path: str) -> str needs { std.sys.Proce
     if !git_available(root) {
         return "<owners path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
     }
-    let args: Vec<str> = ["log", "--format=%an", "--", path.clone()]
+    let prefix: str = hist_prefix(root)
+    let spec_opt: Option<str> = hist_repo_path(root, prefix, path.clone())
+    if spec_opt is Option.None {
+        return "<owners path='${xml_escape(path)}' found='0' count='0'/>\n"
+    }
+    let spec: str = spec_opt ?? ""
+    let target: str = hist_indexed_path(root, prefix, path.clone()) ?? path.clone()
+    let args: Vec<str> = ["log", "--format=%an", "--", spec.clone()]
     let raw: Option<str> = git_output(root, args.view_of())
     if raw is Option.None {
         return "<owners path='${xml_escape(path)}' error='git-unavailable' count='0'/>\n"
@@ -582,7 +893,7 @@ pub fn owners_xml(idx: Index, root: str, path: str) -> str needs { std.sys.Proce
     if total == 0u64 {
         return "<owners path='${xml_escape(path)}' root='${xml_escape(root)}' found='0' count='0' commits='0' authors='0'/>\n"
     }
-    let defs: u64 = hist_count_defs_at(idx, path)
+    let defs: u64 = hist_count_defs_at(idx, target)
     let shown: u64 = if HIST_OWNER_TOP < rows.len() { HIST_OWNER_TOP } else { rows.len() }
     let top: str = rows[0].name.clone()
     let top_count: u64 = rows[0].commits
@@ -605,7 +916,14 @@ pub fn owners_json(idx: Index, root: str, path: str) -> str needs { std.sys.Proc
     if !git_available(root) {
         return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
     }
-    let args: Vec<str> = ["log", "--format=%an", "--", path.clone()]
+    let prefix: str = hist_prefix(root)
+    let spec_opt: Option<str> = hist_repo_path(root, prefix, path.clone())
+    if spec_opt is Option.None {
+        return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"found\":0,\"count\":0,\"rows\":[]}\n"
+    }
+    let spec: str = spec_opt ?? ""
+    let target: str = hist_indexed_path(root, prefix, path.clone()) ?? path.clone()
+    let args: Vec<str> = ["log", "--format=%an", "--", spec.clone()]
     let raw: Option<str> = git_output(root, args.view_of())
     if raw is Option.None {
         return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"error\":\"git-unavailable\",\"count\":0,\"rows\":[]}\n"
@@ -615,7 +933,7 @@ pub fn owners_json(idx: Index, root: str, path: str) -> str needs { std.sys.Proc
     if total == 0u64 {
         return "{\"schema\":\"bleedwire.owners/v1\",\"path\":${json_escape(path)},\"root\":${json_escape(root)},\"found\":0,\"count\":0,\"commits\":0,\"authors\":0,\"rows\":[]}\n"
     }
-    let defs: u64 = hist_count_defs_at(idx, path)
+    let defs: u64 = hist_count_defs_at(idx, target)
     let shown: u64 = if HIST_OWNER_TOP < rows.len() { HIST_OWNER_TOP } else { rows.len() }
     let top: str = rows[0].name.clone()
     let top_count: u64 = rows[0].commits
@@ -650,11 +968,18 @@ priv fn hist_changed_files(root: str, base: str) -> Option<Vec<str>> needs { std
     if raw is Option.None {
         return Option.None
     }
+    let prefix: str = hist_prefix(root)
     let out: Vec<str> = Vec.new()
     let seen: Map<str, u64> = Map.new()
     let lines: Vec<str> = (raw ?? "").split("\n")
     for i in 0..lines.len() {
-        let p: str = lines[i].trim().clone()
+        let raw_p: str = lines[i].trim().clone()
+        if raw_p.len() == 0u64 {
+            continue
+        }
+        let path_opt: Option<str> = hist_crawl_path(root, prefix, raw_p)
+        if path_opt is Option.None { continue }
+        let p: str = path_opt ?? ""
         if p.len() == 0u64 {
             continue
         }
@@ -889,4 +1214,191 @@ pub fn pr_context_json(idx: Index, root: str, base: str) -> str needs { std.sys.
     }
     out.push("]}\n")
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Situational briefing (working-tree changes + blast radius)
+
+priv fn hist_situ_matches(filter: str, path: str) -> bool {
+    if filter.len() == 0u64 { return true }
+    if path == filter { return true }
+    if !path.starts_with(filter) { return false }
+    if filter.ends_with("/") { return true }
+    path.len() > filter.len() && path.byte(filter.len()) == '/'
+}
+
+priv struct HistSituData {
+    changed: Vec<str>,
+    changed_set: Map<str, u64>,
+    targets: Vec<u64>,
+    stats: HistFileStats,
+    churn_rows: Vec<HistChurnRow>,
+    churn_idx: Map<str, u64>,
+    outside_callers: Vec<u64>,
+    caller_counts: Map<str, u64>,
+    tests: Vec<u64>,
+    risky: u64,
+}
+
+priv fn hist_situ_data(idx: Index, root: str, filter: str) -> (Option<HistSituData>, str) needs { std.sys.Process } {
+    let (changed_opt, tag) = worktree_changed_files(root)
+    if changed_opt is Option.None {
+        return (Option<HistSituData>.None, tag)
+    }
+    let raw_changed: Vec<str> = changed_opt ?? Vec.new<str>()
+    let changed: Vec<str> = Vec.new()
+    for p in raw_changed {
+        if hist_situ_matches(filter, p) { changed.push(p.clone()) }
+    }
+    let changed_set: Map<str, u64> = hist_index_changed(idx, changed.clone())
+    let targets: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if changed_set.lookup_str(idx.defs[i].path) is Option.Some(_) {
+            targets.push(i)
+        }
+    }
+    let stats: HistFileStats = hist_file_stats(idx)
+    let churn_idx: Map<str, u64> = Map.new()
+    let churn_rows: Vec<HistChurnRow> = Vec.new()
+    let churn_data: Option<HistChurnData> = hist_load_churn(root)
+    if churn_data is Option.Some(cd) {
+        churn_rows = cd.rows
+        for i in 0..churn_rows.len() {
+            churn_idx.insert(churn_rows[i].path.clone(), i)
+        }
+    }
+    let callers_all: Vec<CallerRow> = caller_rows(idx, targets.clone())
+    let outside_callers: Vec<u64> = Vec.new()
+    for r in callers_all {
+        let cp: str = idx.defs[r.def_id].path.clone()
+        if changed_set.lookup_str(cp) is Option.None {
+            outside_callers.push(r.def_id)
+        }
+    }
+    let caller_counts: Map<str, u64> = Map.new()
+    for id in outside_callers {
+        let cp2: str = idx.defs[id].path.clone()
+        let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
+        caller_counts.insert(cp2, prev + 1u64)
+    }
+    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let risky: u64 = 0u64
+    for i in 0..changed.len() {
+        let p: str = changed[i].clone()
+        let churn: u64 = 0u64
+        let commits: u64 = 0u64
+        if churn_idx.lookup_str(p) is Option.Some(ci) {
+            churn = churn_rows[ci].added + churn_rows[ci].deleted
+            commits = churn_rows[ci].commits
+        }
+        let oc: u64 = caller_counts.lookup_str(p) ?? 0u64
+        if churn >= HIST_RISK_CHURN || commits >= HIST_RISK_COMMITS || oc >= HIST_RISK_CALLERS {
+            risky = risky + 1u64
+        }
+    }
+    (Option<HistSituData>.Some(HistSituData {
+        changed,
+        changed_set,
+        targets,
+        stats,
+        churn_rows,
+        churn_idx,
+        outside_callers,
+        caller_counts,
+        tests,
+        risky,
+    }), "")
+}
+
+/// Working-tree situational briefing: changed files, changed definitions, outside callers,
+/// reaching tests, and a churn/commit/caller risk summary (`bleedwire.situ/v1`). `filter` keeps
+/// only changed paths equal to it or beneath it.
+pub fn situ_xml(idx: Index, root: str, filter: str) -> str needs { std.sys.Process } {
+    let (data_opt, tag) = hist_situ_data(idx, root, filter)
+    if data_opt is Option.Some(d) {
+        let out: str = ""
+        out.push("<situ schema='bleedwire.situ/v1' root='${xml_escape(root)}' filter='${xml_escape(filter)}' changed_file_count='${d.changed.len()}' changed_defs='${d.targets.len()}' callers='${d.outside_callers.len()}' tests='${d.tests.len()}' risky='${d.risky}' counts_floor='1' risk_rule='churn&gt;=${HIST_RISK_CHURN}|commits&gt;=${HIST_RISK_COMMITS}|callers&gt;=${HIST_RISK_CALLERS}'>\n")
+        for i in 0..d.changed.len() {
+            let p: str = d.changed[i].clone()
+            let fdefs: u64 = if d.stats.index.lookup_str(p) is Option.Some(fi) { d.stats.defs[fi] } else { 0u64 }
+            let churn: u64 = 0u64
+            let commits: u64 = 0u64
+            if d.churn_idx.lookup_str(p) is Option.Some(ci) {
+                churn = d.churn_rows[ci].added + d.churn_rows[ci].deleted
+                commits = d.churn_rows[ci].commits
+            }
+            let oc: u64 = d.caller_counts.lookup_str(p) ?? 0u64
+            let risk: u64 = if churn >= HIST_RISK_CHURN || commits >= HIST_RISK_COMMITS || oc >= HIST_RISK_CALLERS { 1u64 } else { 0u64 }
+            out.push("<file p='${xml_escape(p)}' defs='${fdefs}' churn='${churn}' commits='${commits}' callers='${oc}' risk='${risk}'/>\n")
+        }
+        for id in source_order(idx, d.targets.clone()) {
+            let def: Def = idx.defs[id]
+            let outside_n: u64 = 0u64
+            for u in idx.in_adj[id] {
+                if d.changed_set.lookup_str(idx.defs[u].path) is Option.None {
+                    outside_n = outside_n + 1u64
+                }
+            }
+            out.push("<def t='${def.kind}' n='${xml_escape(def.name)}' p='${xml_escape(def.path)}' line='${def.line}' end_line='${def.end_line}' callers='${outside_n}'/>\n")
+        }
+        for id in source_order(idx, d.tests) {
+            let def: Def = idx.defs[id]
+            out.push("<test t='test' n='${xml_escape(def.name)}' p='${xml_escape(def.path)}' line='${def.line}'/>\n")
+        }
+        out.push("</situ>\n")
+        return out
+    }
+    "<situ schema='bleedwire.situ/v1' root='${xml_escape(root)}' filter='${xml_escape(filter)}' error='${xml_escape(tag)}' changed_file_count='0' count='0'/>\n"
+}
+
+/// JSON mirror of `situ_xml`.
+pub fn situ_json(idx: Index, root: str, filter: str) -> str needs { std.sys.Process } {
+    let (data_opt, tag) = hist_situ_data(idx, root, filter)
+    if data_opt is Option.Some(d) {
+        let out: str = "{\"schema\":\"bleedwire.situ/v1\",\"root\":${json_escape(root)},\"filter\":${json_escape(filter)},\"changed_file_count\":${d.changed.len()},\"changed_defs\":${d.targets.len()},\"callers\":${d.outside_callers.len()},\"tests\":${d.tests.len()},\"risky\":${d.risky},\"risk_rule\":\"churn>=${HIST_RISK_CHURN}|commits>=${HIST_RISK_COMMITS}|callers>=${HIST_RISK_CALLERS}\",\"files\":["
+        for i in 0..d.changed.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let p: str = d.changed[i].clone()
+            let fdefs: u64 = if d.stats.index.lookup_str(p) is Option.Some(fi) { d.stats.defs[fi] } else { 0u64 }
+            let churn: u64 = 0u64
+            let commits: u64 = 0u64
+            if d.churn_idx.lookup_str(p) is Option.Some(ci) {
+                churn = d.churn_rows[ci].added + d.churn_rows[ci].deleted
+                commits = d.churn_rows[ci].commits
+            }
+            let oc: u64 = d.caller_counts.lookup_str(p) ?? 0u64
+            let risk: u64 = if churn >= HIST_RISK_CHURN || commits >= HIST_RISK_COMMITS || oc >= HIST_RISK_CALLERS { 1u64 } else { 0u64 }
+            out.push("{\"p\":${json_escape(p)},\"defs\":${fdefs},\"churn\":${churn},\"commits\":${commits},\"callers\":${oc},\"risk\":${risk}}")
+        }
+        out.push("],\"defs\":[")
+        let def_ids: Vec<u64> = source_order(idx, d.targets.clone())
+        for i in 0..def_ids.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let id: u64 = def_ids[i]
+            let def: Def = idx.defs[id]
+            let outside_n: u64 = 0u64
+            for u in idx.in_adj[id] {
+                if d.changed_set.lookup_str(idx.defs[u].path) is Option.None {
+                    outside_n = outside_n + 1u64
+                }
+            }
+            out.push("{\"t\":${json_escape(def.kind)},\"n\":${json_escape(def.name)},\"p\":${json_escape(def.path)},\"line\":${def.line},\"end_line\":${def.end_line},\"callers\":${outside_n}}")
+        }
+        out.push("],\"tests\":[")
+        let test_ids: Vec<u64> = source_order(idx, d.tests)
+        for i in 0..test_ids.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let def: Def = idx.defs[test_ids[i]]
+            out.push("{\"t\":\"test\",\"n\":${json_escape(def.name)},\"p\":${json_escape(def.path)},\"line\":${def.line}}")
+        }
+        out.push("]}\n")
+        return out
+    }
+    "{\"schema\":\"bleedwire.situ/v1\",\"root\":${json_escape(root)},\"filter\":${json_escape(filter)},\"error\":${json_escape(tag)},\"changed_file_count\":0,\"count\":0,\"files\":[],\"defs\":[],\"tests\":[]}\n"
 }

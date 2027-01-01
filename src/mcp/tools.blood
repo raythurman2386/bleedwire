@@ -146,16 +146,27 @@ priv fn mcp_tool_test_gate(idx: Index, args: Option<std.json.Value>) -> str {
     let js_opt: Option<bool> = mcp_require_json(args)
     if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
     let js: bool = js_opt ?? false
+    let all_opt: Option<bool> = mcp_arg_bool(args, "all_reaching", false)
+    if all_opt is .None { return mcp_tool_error("argument 'all_reaching' must be a boolean") }
+    let all_reaching: bool = all_opt ?? false
     let name_opt: Option<str> = mcp_arg_str(args, "name")
     if name_opt is .None { return mcp_tool_error("missing or invalid argument 'name' (expected string)") }
     let q: str = name_opt ?? ""
     let targets: Vec<u64> = find_defs(idx, q)
     if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(q)) }
-    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
-    let out: str = if js {
-        render_tests_json(idx, q, tests.clone())
+    let tests: Vec<u64> = Vec.new()
+    let paths: Vec<TestPath> = Vec.new()
+    if all_reaching {
+        let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets.clone())
+        tests = all_tests
+        paths = all_paths
     } else {
-        render_tests(idx, q, tests.clone(), true)
+        tests = blood_test_plan(idx, targets.clone(), false)
+    }
+    let out: str = if js {
+        render_tests_json_with_paths(idx, q, tests.clone(), paths)
+    } else {
+        render_tests_with_paths(idx, q, tests.clone(), true, paths)
     }
     mcp_tool_ok(out)
 }
@@ -295,6 +306,34 @@ priv fn mcp_tool_quality_panel(idx: Index, args: Option<std.json.Value>) -> str 
     if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
     let js: bool = js_opt ?? false
     let out: str = if js { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_quality_snapshot(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let out: str = quality_snapshot_json(idx)
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_quality_delta(idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let baseline_opt: Option<str> = mcp_arg_str(args, "baseline")
+    if baseline_opt is .None { return mcp_tool_error("missing or invalid argument 'baseline' (expected string)") }
+    let baseline: str = baseline_opt ?? ""
+    let out: str = if js {
+        quality_delta_json(idx, baseline)
+    } else {
+        quality_delta_xml(idx, baseline)
+    }
+    let bad: bool = if js {
+        out.contains("\"error\":\"bad-baseline\"")
+    } else {
+        out.contains("error='bad-baseline'")
+    }
+    if bad { return mcp_tool_error(out) }
     mcp_tool_ok(out)
 }
 
@@ -466,6 +505,8 @@ priv fn mcp_tool_detail(idx: Index, args: Option<std.json.Value>) -> str {
     let lvl_opt: Option<u64> = mcp_arg_u64(args, "level", 1u64)
     if lvl_opt is .None { return mcp_tool_error("argument 'level' must be a non-negative integer") }
     let level: u64 = lvl_opt ?? 1u64
+    let targets: Vec<u64> = find_defs(idx, name)
+    if targets.len() == 0u64 { return mcp_tool_error(mcp_missing(name)) }
     let out: str = if js { detail_json(idx, name, level) } else { detail_xml(idx, name, level) }
     mcp_tool_ok(out)
 }
@@ -477,9 +518,10 @@ priv fn mcp_tool_explain_rank(idx: Index, args: Option<std.json.Value>) -> str {
     let task_opt: Option<str> = mcp_arg_nonempty_str(args, "task")
     if task_opt is .None { return mcp_tool_error("missing or invalid argument 'task' (expected non-empty string)") }
     let task: str = task_opt ?? ""
-    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 0u64)
+    let k_opt: Option<u64> = mcp_arg_u64(args, "top_k", 10u64)
     if k_opt is .None { return mcp_tool_error("argument 'top_k' must be a non-negative integer") }
-    let k: u64 = k_opt ?? 0u64
+    let k_raw: u64 = k_opt ?? 10u64
+    let k: u64 = if k_raw == 0u64 { 10u64 } else { k_raw }
     let out: str = if js { explain_rank_json(idx, task, k) } else { explain_rank_xml(idx, task, k) }
     mcp_tool_ok(out)
 }
@@ -516,12 +558,91 @@ priv fn mcp_tool_edit_safety(idx: Index, args: Option<std.json.Value>) -> str {
     mcp_tool_ok(out)
 }
 
+priv fn mcp_tool_skipped(ctx: view McpContext, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js { skipped_json(ctx.skipped.clone()) } else { skipped_xml(ctx.skipped.clone()) }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_tool_doctor(ctx: view McpContext, idx: Index, args: Option<std.json.Value>) -> str {
+    let js_opt: Option<bool> = mcp_require_json(args)
+    if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
+    let js: bool = js_opt ?? false
+    let out: str = if js {
+        doctor_report_json(idx, ctx.root.clone(), ctx.git_ok)
+    } else {
+        doctor_report_xml(idx, ctx.root.clone(), ctx.git_ok)
+    }
+    mcp_tool_ok(out)
+}
+
+priv fn mcp_mode_from_tool(name: str) -> str {
+    let raw: str = if name.len() > 10u64 && name.starts_with("bleedwire_") { name[10u64..name.len()].clone() } else { name.clone() }
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '_' { out.push("-") } else { out.push(raw[i..i + 1u64].clone()) }
+    }
+    out
+}
+
+priv fn mcp_extract_ok_text(raw: str) -> Option<str> {
+    let decoded: std.json.Value = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => return Option<str>.None,
+    }
+    let err_opt: Option<bool> = try {
+        let ev: std.json.Value = decoded.get("isError")?
+        std.json.Value.as_bool(ev)
+    } catch {
+        NotFound { .. } => Option<bool>.None,
+    }
+    if err_opt is Option.Some(true) { return Option<str>.None }
+    try {
+        let content: std.json.Value = decoded.get("content")?
+        let item: std.json.Value = content.at(0u64)?
+        let tv: std.json.Value = item.get("text")?
+        match tv {
+            std.json.Value.Str { value } => Option<str>.Some(value.clone()),
+            _ => Option<str>.None,
+        }
+    } catch {
+        NotFound { .. } => Option<str>.None,
+    }
+}
+
+priv fn mcp_run_tool_ctx(ctx: view McpContext, idx: Index, name: str, args: Option<std.json.Value>) -> str {
+    let off_opt: Option<u64> = mcp_arg_u64(args, "offset", 0u64)
+    if off_opt is .None { return mcp_tool_error("argument 'offset' must be a non-negative integer") }
+    let lim_opt: Option<u64> = mcp_arg_u64(args, "limit", 0u64)
+    if lim_opt is .None { return mcp_tool_error("argument 'limit' must be a non-negative integer") }
+    let mt_opt: Option<u64> = mcp_arg_u64(args, "max_tokens", 0u64)
+    if mt_opt is .None { return mcp_tool_error("argument 'max_tokens' must be a non-negative integer") }
+    let offset: u64 = off_opt ?? 0u64
+    let limit: u64 = lim_opt ?? 0u64
+    let max_tokens: u64 = mt_opt ?? 0u64
+    let raw: str = mcp_run_tool_raw(ctx, idx, name, args)
+    if offset == 0u64 && limit == 0u64 && max_tokens == 0u64 { return raw }
+    if mcp_extract_ok_text(raw.clone()) is Option.Some(text) {
+        let ft: str = text.clone()
+        let mode: str = mcp_mode_from_tool(name)
+        let sh: ShapedOutput = shape_output(ft, mode, max_tokens, offset, limit)
+        return mcp_tool_ok(sh.text.clone())
+    }
+    raw
+}
+
 priv fn mcp_group_map_report(idx: Index, name: str, args: Option<std.json.Value>) -> Option<str> {
     match name {
         "bleedwire_map" => Option<str>.Some(mcp_tool_map(idx, args)),
         "bleedwire_dead_code" => Option<str>.Some(mcp_tool_dead_code(idx, args)),
         "bleedwire_metrics" => Option<str>.Some(mcp_tool_metrics(idx, args)),
         "bleedwire_quality_panel" => Option<str>.Some(mcp_tool_quality_panel(idx, args)),
+        "bleedwire_quality_snapshot" => Option<str>.Some(mcp_tool_quality_snapshot(idx, args)),
+        "bleedwire_quality_delta" => Option<str>.Some(mcp_tool_quality_delta(idx, args)),
         "bleedwire_outline" => Option<str>.Some(mcp_tool_outline(idx, args)),
         "bleedwire_tree" => Option<str>.Some(mcp_tool_tree(idx, args)),
         _ => Option<str>.None,
@@ -602,7 +723,9 @@ priv fn mcp_group_edit_ext(idx: Index, name: str, args: Option<std.json.Value>) 
     }
 }
 
-priv fn mcp_run_tool(idx: Index, name: str, args: Option<std.json.Value>) -> str {
+priv fn mcp_run_tool_raw(ctx: view McpContext, idx: Index, name: str, args: Option<std.json.Value>) -> str {
+    if name == "bleedwire_skipped" { return mcp_tool_skipped(ctx, args) }
+    if name == "bleedwire_doctor" { return mcp_tool_doctor(ctx, idx, args) }
     let map_report: Option<str> = mcp_group_map_report(idx, name, args)
     if map_report is .Some(out) { return out }
     let nav: Option<str> = mcp_group_nav(idx, name, args)

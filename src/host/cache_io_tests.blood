@@ -198,6 +198,29 @@ test "cache: MemFs store/load round-trip, invalid keys, and parse_source_cached 
     }
 }
 
+test "cache: forged cached Def.path values are rejected and self-healed" {
+    provide { std.sys.MemFs } {
+        let spath: str = "src/victim.blood"
+        let src: str = ct_src_a()
+        let expected: Parsed = parse_source(spath, src)
+        let forged: Parsed = parse_source("src/evil.blood", src)
+        let root: str = "/cache-forged"
+        let key: str = cache_key(spath, src)
+        // A valid-format entry with the right key but definitions pointing at another path.
+        assert cache_store(root, key, forged)
+        assert cache_load(root, key) is Option.Some(_)
+        let (p1, st1) = parse_source_cached(spath, src, Option<str>.Some(root.clone()), cache_stats_empty())
+        assert st1.hits == 0u64 && st1.misses == 1u64 && st1.stores == 1u64 && st1.load_errors == 1u64
+        assert encode_parsed(p1) == encode_parsed(expected)
+        let healed: Parsed = cache_load(root, key) ?? forged
+        assert encode_parsed(healed) == encode_parsed(expected)
+        let (p2, st2) = parse_source_cached(spath, src, Option<str>.Some(root.clone()), st1)
+        assert st2.hits == 1u64 && st2.misses == 1u64 && st2.stores == 1u64 && st2.load_errors == 1u64
+        assert encode_parsed(p2) == encode_parsed(expected)
+        for d in p2.defs { assert d.path == spath }
+    }
+}
+
 test "cache: build_from_parsed and build_with_cache keep output identical; warm hits and corrupt heal" {
     let idx0: Index = build(ct_sample_sources())
     let files_a: Vec<SourceFile> = ct_sample_sources()
@@ -299,5 +322,116 @@ test "main: cache flags, run_cli_with_cache default/dir/no-cache, and output byt
         let rc5: u8 = run_cli(["--cache="])
         assert rc5 == 2u8
         assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("--cache needs a directory")
+    }
+}
+
+test "cache: cache_prune_root removes only v1, counts files, and is idempotent" {
+    provide { std.sys.MemFs } {
+        let root: str = "/prune-root"
+        let key: str = cache_key("src/a.blood", ct_src_a())
+        assert cache_store(root, key, ct_tricky_parsed())
+        std.sys.write_text("/prune-root/keep.txt", "outside")?
+        std.sys.Fs.make_dir_all("/prune-root/v2/parse/00")?
+        std.sys.write_text("/prune-root/v2/parse/00/keep.cache", "other-version")?
+        let r: CachePruneResult = cache_prune_root(root)
+        assert r.ok && r.removed == 1u64 && r.root == root && r.error == ""
+        assert !(std.sys.Fs.exists("/prune-root/v1")?)
+        assert std.sys.Fs.exists("/prune-root/keep.txt")?
+        assert std.sys.Fs.exists("/prune-root/v2/parse/00/keep.cache")?
+        let again: CachePruneResult = cache_prune_root(root)
+        assert again.ok && again.removed == 0u64
+        let empty: CachePruneResult = cache_prune_root("")
+        assert !empty.ok && empty.error == "no-cache-root" && empty.removed == 0u64
+    }
+}
+
+test "main: cache-prune early dispatch honors root precedence, --no-cache, and before load" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        assert cache_store("/mc-prune", cache_key("src/a.blood", ct_src_a()), ct_tricky_parsed())
+        // No .blood files exist: prune must still dispatch early before index load.
+        let rc0: u8 = run_cli_with_cache(["--cache-prune", "--cache=/mc-prune"], Option<str>.Some("/unused"))
+        let out0: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc0 == 0u8
+        assert out0.contains("<cache-prune schema='bleedwire.cache-prune/v1' root='/mc-prune' removed='1' counts_floor='1'/>")
+        assert !(std.sys.Fs.exists("/mc-prune/v1")?)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc1: u8 = run_cli_with_cache(["--cache-prune", "--cache=/mc-prune", "--json"], Option<str>.None)
+        let out1: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc1 == 0u8
+        assert out1.contains("\"schema\":\"bleedwire.cache-prune/v1\"")
+        assert out1.contains("\"root\":\"/mc-prune\"") && out1.contains("\"removed\":0") && out1.contains("\"counts_floor\":1")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2: u8 = run_cli_with_cache(["--cache-prune"], Option<str>.None)
+        let out2: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc2 == 1u8
+        assert out2.contains("schema='bleedwire.cache-prune/v1'")
+        assert out2.contains("error='no-cache-root'") && out2.contains("removed='0'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cache_store("/mc-default", cache_key("src/b.blood", ct_src_a()), ct_tricky_parsed())
+        let rc3: u8 = run_cli_with_cache(["--cache-prune"], Option<str>.Some("/mc-default"))
+        let out3: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc3 == 0u8
+        assert out3.contains("root='/mc-default'") && out3.contains("removed='1'")
+        assert !(std.sys.Fs.exists("/mc-default/v1")?)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cache_store("/mc-nc", cache_key("src/c.blood", ct_src_a()), ct_tricky_parsed())
+        let rc4: u8 = run_cli_with_cache(["--cache-prune", "--cache=/mc-nc", "--no-cache"], Option<str>.None)
+        let out4: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc4 == 1u8 && out4.contains("error='no-cache-root'")
+        assert std.sys.Fs.exists("/mc-nc/v1")?
+    }
+}
+
+test "cache: enforce limits evicts entries under v1 by mtime/path and honors both caps" {
+    provide { std.sys.MemFs } {
+        let root: str = "/cap-root"
+        let k1: str = cache_key("src/a.blood", ct_src_a())
+        let k2: str = cache_key("src/b.blood", ct_src_a())
+        let k3: str = cache_key("src/c.blood", ct_src_a())
+        assert cache_store(root, k1.clone(), ct_tricky_parsed())
+        assert cache_store(root, k2.clone(), ct_tricky_parsed())
+        assert cache_store(root, k3.clone(), ct_tricky_parsed())
+        let noop: CacheTrimResult = cache_enforce_limits(root.clone(), 0u64, 0u64)
+        assert noop.ok && noop.removed == 0u64
+        let r1: CacheTrimResult = cache_enforce_limits(root.clone(), 0u64, 2u64)
+        assert r1.ok && r1.inspected == 3u64 && r1.removed == 1u64 && r1.remaining_entries == 2u64
+        let (left1, ok1) = cache_collect_meta("/cap-root/v1")
+        assert ok1 && left1.len() == 2u64
+        let r2: CacheTrimResult = cache_enforce_limits(root.clone(), 1u64, 0u64)
+        assert r2.ok && r2.removed == 2u64 && r2.remaining_entries == 0u64 && r2.remaining_bytes == 0u64
+        let (left2, ok2) = cache_collect_meta("/cap-root/v1")
+        assert ok2 && left2.len() == 0u64
+        let missing: CacheTrimResult = cache_enforce_limits("/cap-none", 0u64, 1u64)
+        assert missing.ok && missing.removed == 0u64
+        let empty: CacheTrimResult = cache_enforce_limits("", 0u64, 1u64)
+        assert !empty.ok && empty.error == "no-cache-root"
+    }
+}
+
+test "main: cache-max-entries trims after load and reports evicted in cache stats" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("a.blood", "pub fn alpha() -> u64 { 1u64 }\n")?
+        std.sys.write_text("b.blood", "pub fn beta() -> u64 { 2u64 }\n")?
+        let rc: u8 = run_cli_with_cache(["--cache=/cap-cli", "--cache-max-entries=1", "--cache-stats"], Option<str>.None)
+        assert rc == 0u8
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("stores=2 load_errors=0 evicted=1")
+        let (left, ok) = cache_collect_meta("/cap-cli/v1")
+        assert ok && left.len() == 1u64
+        // A run with no limits leaves both entries untouched.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2: u8 = run_cli_with_cache(["--cache=/cap-cli", "--cache-stats"], Option<str>.None)
+        assert rc2 == 0u8
+        let err2: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err2.contains("evicted=0")
     }
 }

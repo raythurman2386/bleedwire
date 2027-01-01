@@ -3,6 +3,13 @@
 /// Deterministic text/XML renderers for bleedwire answers.
 namespace bleedwire
 
+/// XML-1.0-illegal C0 control bytes (NUL..BS, VT, FF, SO..US); tab/LF/CR are legal.
+priv fn xml_illegal_control(b: u8) -> bool {
+    b <= 0x08u8 || b == 0x0Bu8 || b == 0x0Cu8 || (b >= 0x0Eu8 && b <= 0x1Fu8)
+}
+
+/// XML escape: specials become entities; XML-1.0-illegal C0 controls are replaced with a
+/// deterministic ASCII `?` so emitted documents are always well-formed XML 1.0.
 pub fn xml_escape(s: str) -> str {
     let bs: [u8] = s
     let n: u64 = s.len()
@@ -10,7 +17,7 @@ pub fn xml_escape(s: str) -> str {
     let i: u64 = 0u64
     while i < n {
         let b: u8 = bs[i]
-        if b == '&' || b == '<' || b == '>' || b == '\'' {
+        if b == '&' || b == '<' || b == '>' || b == '\'' || xml_illegal_control(b) {
             first = i
             break
         }
@@ -23,12 +30,13 @@ pub fn xml_escape(s: str) -> str {
     let mut_i: u64 = first
     while mut_i < n {
         let b: u8 = bs[mut_i]
-        if b == '&' || b == '<' || b == '>' || b == '\'' {
+        if b == '&' || b == '<' || b == '>' || b == '\'' || xml_illegal_control(b) {
             if mut_i > mut_start { out.push(s[mut_start..mut_i]) }
             if b == '&' { out.push("&amp;") }
             else if b == '<' { out.push("&lt;") }
             else if b == '>' { out.push("&gt;") }
-            else { out.push("&apos;") }
+            else if b == '\'' { out.push("&apos;") }
+            else { out.push("?") }
             mut_start = mut_i + 1u64
         }
         mut_i += 1u64
@@ -444,25 +452,33 @@ fn contains_id(v: Vec<u64>, x: u64) -> bool {
 }
 
 pub fn usage() -> str {
-    "bleedwire — a ripwire-style call map for Blood source trees (Blood only)\n\nUsage:\n  bleedwire [PATH] [--top-k=N] [--json] [--exclude=SUBSTR]...\n\n  # orient / map\n  bleedwire [PATH] --for='TASK IN WORDS' [--top-k=N] [--max-tokens=N]\n  bleedwire [PATH] --exemplar='TASK' [--top-k=N]\n  bleedwire [PATH] --pack-task='TASK' [--max-bytes=N]\n  bleedwire [PATH] --outline | --tree | --skeleton\n  bleedwire [PATH] --pack-signatures[=N] | --detail=NAME [--depth=LEVEL]\n  bleedwire [PATH] --explain-rank[=TASK] [--top-k=N]\n  bleedwire [PATH] --around=NAME | --uses=NAME\n  bleedwire [PATH] --path='SRC->DST' | --connect='A,B,C'\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --lego=NAME [--top-k=N]\n\n  # navigate\n  bleedwire [PATH] --defs=NAME\n  bleedwire [PATH] --callers=NAME\n  bleedwire [PATH] --callees=NAME\n  bleedwire [PATH] --uses=NAME\n  bleedwire [PATH] --impact=NAME [--depth=N]\n  bleedwire [PATH] --grep=TEXT\n  bleedwire [PATH] --expand=NAME\n  bleedwire [PATH] --from-trace=FILE\n  bleedwire [PATH] --affected=PATH\n  bleedwire [PATH] --graph-query='callers(NAME)'\n\n  # tests / quality / analysis\n  bleedwire [PATH] --test-gate=NAME\n  bleedwire [PATH] --dead-code\n  bleedwire [PATH] --metrics\n  bleedwire [PATH] --quality-panel\n  bleedwire [PATH] --deps | --external-surface\n  bleedwire [PATH] --clones[=N] | --slice='FUNC VAR'\n  bleedwire [PATH] --arch=FILE\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --doc-drift[=FILTER]\n  bleedwire [PATH] --doctor | --skipped\n\n  # history / change safety (git)\n  bleedwire [PATH] --hotspots[=N] | --cochange=PATH | --owners=PATH\n  bleedwire [PATH] --pr-context=BASE\n  bleedwire [PATH] --quality-snapshot=FILE | --quality-delta=FILE\n  bleedwire [PATH] --edit-check=NAME | --edit-check-strong=NAME | --edit-safety=NAME\n  bleedwire [PATH] --replace-symbol-body=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --insert-before-symbol=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --insert-after-symbol=NAME --edit-payload=FILE|- [--apply]\n  bleedwire [PATH] --safe-delete=NAME [--force] [--apply]\n\n  # agent / batch / output knobs\n  bleedwire [PATH] --mcp\n  bleedwire [PATH] --batch=FILE\n  bleedwire [PATH] --max-tokens=N\n  bleedwire --help | --version\n\nExit codes: 0 answer, 1 refusal/no match/git error, 2 bad usage/quality-delta debt/arch violation, 3 output trimmed by --max-tokens, 4 test-gate found tests to run.\n"
+    "bleedwire — a ripwire-style call map for Blood source trees (Blood only)\n\nUsage:\n  bleedwire [PATH] [--top-k=N] [--json] [--exclude=SUBSTR]...\n\n  # orient / map\n  bleedwire [PATH] --for='TASK IN WORDS' [--top-k=N] [--max-tokens=N]\n  bleedwire [PATH] --exemplar='TASK' [--top-k=N]\n  bleedwire [PATH] --pack-task='TASK' [--max-bytes=N]\n  bleedwire [PATH] --outline | --tree | --skeleton\n  bleedwire [PATH] --pack-signatures[=N] | --detail=NAME [--depth=LEVEL]\n  bleedwire [PATH] --explain-rank[=TASK] [--top-k=N]\n  bleedwire [PATH] --around=NAME | --uses=NAME\n  bleedwire [PATH] --path='SRC->DST' | --connect='A,B,C'\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --lego=NAME [--top-k=N]\n\n  # navigate\n  bleedwire [PATH] --defs=NAME\n  bleedwire [PATH] --callers=NAME\n  bleedwire [PATH] --callees=NAME\n  bleedwire [PATH] --uses=NAME\n  bleedwire [PATH] --impact=NAME [--depth=N]\n  bleedwire [PATH] --grep=TEXT\n  bleedwire [PATH] --expand=NAME\n  bleedwire [PATH] --from-trace=FILE\n  bleedwire [PATH] --run-trace='CMD ARGS'\n  bleedwire [PATH] --affected=PATH\n  bleedwire [PATH] --graph-query='callers(NAME)'\n\n  # tests / quality / analysis\n  bleedwire [PATH] --test-gate=NAME [--all-reaching]\n  bleedwire [PATH] --dead-code\n  bleedwire [PATH] --metrics\n  bleedwire [PATH] --quality-panel\n  bleedwire [PATH] --deps | --external-surface\n  bleedwire [PATH] --clones[=N] | --slice='FUNC VAR'\n  bleedwire [PATH] --arch=FILE\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --doc-drift[=FILTER]\n  bleedwire [PATH] --doctor | --skipped\n\n  # history / change safety (git)\n  bleedwire [PATH] --hotspots[=N] | --cochange=PATH | --owners=PATH\n  bleedwire [PATH] --pr-context=BASE\n  bleedwire [PATH] --quality-snapshot=FILE | --quality-delta[=FILE|REV]\n  bleedwire [PATH] --situ[=FILE]\n  bleedwire [PATH] --edit-check=NAME | --edit-check-strong=NAME | --edit-safety=NAME\n  bleedwire [PATH] --replace-symbol-body=NAME --edit-payload=FILE|- [--apply [--verify[=parse|check|test|all]]|--dry-run]\n  bleedwire [PATH] --insert-before-symbol=NAME --edit-payload=FILE|- [--apply [--verify]|--dry-run]\n  bleedwire [PATH] --insert-after-symbol=NAME --edit-payload=FILE|- [--apply [--verify]|--dry-run]\n  bleedwire [PATH] --safe-delete=NAME [--force] [--apply [--verify]|--dry-run]\n\n  # agent / batch / output knobs\n  bleedwire [PATH] --mcp\n  bleedwire [PATH] --batch=FILE\n  bleedwire [PATH] --json | --json-output\n  bleedwire [PATH] --max-tokens=N | --offset=N | --limit=N\n  bleedwire [PATH] --max-file-size=N | --no-ignore\n  bleedwire [PATH] --cache=DIR | --no-cache [--cache-stats]\n  bleedwire [PATH] --cache-prune [--cache=DIR]\n  bleedwire [PATH] --cache-max-bytes=N | --cache-max-entries=N\n  bleedwire [PATH] --recall=QUERY [--docs-dir=DIR]\n  bleedwire [PATH] --test-gate=NAME [--all-reaching]\n  bleedwire [PATH] --dry-run | --apply\n  bleedwire --help | --version\n\nExit codes: 0 answer, 1 refusal/no match/git error, 2 bad usage/quality-delta debt/arch violation, 3 output trimmed by --max-tokens, 4 test-gate found tests to run.\n"
 }
 
 // ---------------------------------------------------------------------------------------------
 // JSON views (same data as the XML answers, keys mirror the attributes)
 
 pub fn json_escape(s: str) -> str {
+    let hex: str = "0123456789abcdef"
     let out: str = "\""
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i < s.len() {
         let b: u8 = s.byte(i)
-        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+        if b == '"' || b == '\\' || b < 0x20u8 {
             if i > start { out.push(s[start..i]) }
             if b == '"' { out.push("\\\"") }
             else if b == '\\' { out.push("\\\\") }
             else if b == '\n' { out.push("\\n") }
             else if b == '\r' { out.push("\\r") }
-            else { out.push("\\t") }
+            else if b == '\t' { out.push("\\t") }
+            else {
+                let hi: u64 = (b / 16u8).to_u64()
+                let lo: u64 = (b % 16u8).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1u64])
+                out.push(hex[lo..lo + 1u64])
+            }
             start = i + 1u64
         }
         i += 1u64
@@ -470,6 +486,242 @@ pub fn json_escape(s: str) -> str {
     if start < s.len() { out.push(s[start..s.len()]) }
     out.push("\"")
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format-aware output status sniffing
+//
+// Exit-code helpers must inspect only real output fields, never source text embedded inside
+// XML attribute/text values or JSON strings. `output_field_raw` reads a top-level JSON object
+// key (skipping strings/escapes and nested containers) or an XML attribute value (skipping
+// comments, CDATA, and quoted attribute values).
+
+priv fn outscan_skip_ws(s: str, start: u64) -> u64 {
+    let mut_i: u64 = start
+    let n: u64 = s.len()
+    while mut_i < n {
+        let b: u8 = s.byte(mut_i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_i += 1u64 } else { break }
+    }
+    mut_i
+}
+
+priv fn outscan_starts_at(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() { return false }
+    let mut_k: u64 = 0u64
+    while mut_k < pat.len() {
+        if s.byte(at + mut_k) != pat.byte(mut_k) { return false }
+        mut_k += 1u64
+    }
+    true
+}
+
+priv fn outscan_find(s: str, start: u64, pat: str) -> u64 {
+    let n: u64 = s.len()
+    if pat.len() == 0u64 { return start }
+    if start + pat.len() > n { return n }
+    let mut_i: u64 = start
+    while mut_i + pat.len() <= n {
+        if outscan_starts_at(s, mut_i, pat) { return mut_i }
+        mut_i += 1u64
+    }
+    n
+}
+
+priv fn outscan_xml_attr(s: str, key: str) -> Option<str> {
+    let n: u64 = s.len()
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        if s.byte(mut_i) != '<' { mut_i += 1u64; continue }
+        if outscan_starts_at(s, mut_i, "<!--") {
+            let end: u64 = outscan_find(s, mut_i + 4u64, "-->")
+            if end >= n { return Option<str>.None }
+            mut_i = end + 3u64
+            continue
+        }
+        if outscan_starts_at(s, mut_i, "<![CDATA[") {
+            let end: u64 = outscan_find(s, mut_i + 9u64, "]]>")
+            if end >= n { return Option<str>.None }
+            mut_i = end + 3u64
+            continue
+        }
+        // Skip the tag name; then walk attributes inside this tag.
+        let mut_j: u64 = mut_i + 1u64
+        while mut_j < n {
+            let b: u8 = s.byte(mut_j)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>' || b == '/' { break }
+            mut_j += 1u64
+        }
+        while mut_j < n {
+            let mut_b: u8 = s.byte(mut_j)
+            if mut_b == ' ' || mut_b == '\t' || mut_b == '\n' || mut_b == '\r' { mut_j += 1u64; continue }
+            if mut_b == '>' { mut_j += 1u64; break }
+            if mut_b == '/' { mut_j += 1u64; continue }
+            let name_start: u64 = mut_j
+            while mut_j < n {
+                let b2: u8 = s.byte(mut_j)
+                if b2 == ' ' || b2 == '\t' || b2 == '\n' || b2 == '\r' || b2 == '=' || b2 == '>' || b2 == '/' { break }
+                mut_j += 1u64
+            }
+            let name: str = s[name_start..mut_j].clone()
+            while mut_j < n {
+                let b2: u8 = s.byte(mut_j)
+                if b2 == ' ' || b2 == '\t' || b2 == '\n' || b2 == '\r' { mut_j += 1u64 } else { break }
+            }
+            let mut_has_val: bool = false
+            let mut_val: str = ""
+            if mut_j < n && s.byte(mut_j) == '=' {
+                mut_j += 1u64
+                while mut_j < n {
+                    let b2: u8 = s.byte(mut_j)
+                    if b2 == ' ' || b2 == '\t' || b2 == '\n' || b2 == '\r' { mut_j += 1u64 } else { break }
+                }
+                if mut_j < n {
+                    let q: u8 = s.byte(mut_j)
+                    if q == '\'' || q == '"' {
+                        mut_j += 1u64
+                        let vstart: u64 = mut_j
+                        while mut_j < n && s.byte(mut_j) != q { mut_j += 1u64 }
+                        mut_val = s[vstart..mut_j].clone()
+                        if mut_j < n { mut_j += 1u64 }
+                        mut_has_val = true
+                    } else {
+                        let vstart: u64 = mut_j
+                        while mut_j < n {
+                            let b2: u8 = s.byte(mut_j)
+                            if b2 == ' ' || b2 == '\t' || b2 == '\n' || b2 == '\r' || b2 == '>' { break }
+                            mut_j += 1u64
+                        }
+                        mut_val = s[vstart..mut_j].clone()
+                        mut_has_val = true
+                    }
+                }
+            }
+            if mut_has_val && name == key {
+                return Option<str>.Some(mut_val)
+            }
+        }
+        mut_i = mut_j
+    }
+    Option<str>.None
+}
+
+priv fn outscan_json_top_raw(s: str, key: str) -> Option<str> {
+    let n: u64 = s.len()
+    let mut_i: u64 = outscan_skip_ws(s, 0u64)
+    if mut_i >= n || s.byte(mut_i) != '{' { return Option<str>.None }
+    let mut_depth: u64 = 0u64
+    while mut_i < n {
+        let b: u8 = s.byte(mut_i)
+        if b == '"' {
+            let str_start: u64 = mut_i + 1u64
+            let mut_j: u64 = str_start
+            let mut_closed: bool = false
+            while mut_j < n {
+                let c: u8 = s.byte(mut_j)
+                if c == '\\' {
+                    if mut_j + 1u64 < n { mut_j += 2u64 } else { mut_j += 1u64 }
+                } else if c == '"' {
+                    mut_closed = true
+                    break
+                } else {
+                    mut_j += 1u64
+                }
+            }
+            if !mut_closed { return Option<str>.None }
+            let content: str = s[str_start..mut_j].clone()
+            mut_i = mut_j + 1u64
+            if mut_depth == 1u64 {
+                let mut_k: u64 = outscan_skip_ws(s, mut_i)
+                if mut_k < n && s.byte(mut_k) == ':' {
+                    mut_k += 1u64
+                    mut_k = outscan_skip_ws(s, mut_k)
+                    if content == key {
+                        if mut_k >= n { return Option<str>.None }
+                        let vb: u8 = s.byte(mut_k)
+                        if vb == '"' {
+                            let vs: u64 = mut_k + 1u64
+                            let mut_e: u64 = vs
+                            let mut_vclosed: bool = false
+                            while mut_e < n {
+                                let c: u8 = s.byte(mut_e)
+                                if c == '\\' {
+                                    if mut_e + 1u64 < n { mut_e += 2u64 } else { mut_e += 1u64 }
+                                } else if c == '"' {
+                                    mut_vclosed = true
+                                    break
+                                } else {
+                                    mut_e += 1u64
+                                }
+                            }
+                            if !mut_vclosed { return Option<str>.None }
+                            return Option<str>.Some(s[vs..mut_e].clone())
+                        }
+                        let vs: u64 = mut_k
+                        let mut_e: u64 = mut_k
+                        while mut_e < n {
+                            let c: u8 = s.byte(mut_e)
+                            if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+                            mut_e += 1u64
+                        }
+                        return Option<str>.Some(s[vs..mut_e].clone())
+                    }
+                    mut_i = mut_k
+                    continue
+                }
+            }
+            continue
+        }
+        if b == '{' || b == '[' {
+            mut_depth += 1u64
+            mut_i += 1u64
+            continue
+        }
+        if b == '}' || b == ']' {
+            if mut_depth > 0u64 { mut_depth -= 1u64 }
+            mut_i += 1u64
+            continue
+        }
+        mut_i += 1u64
+    }
+    Option<str>.None
+}
+
+/// Raw top-level field value from either a JSON object or an XML tag attribute; `None` when
+/// the field is absent or the text is neither. Source/body strings are never inspected.
+pub fn output_field_raw(out: str, key: str) -> Option<str> {
+    let start: u64 = outscan_skip_ws(out, 0u64)
+    if start < out.len() {
+        let b: u8 = out.byte(start)
+        if b == '{' || b == '[' { return outscan_json_top_raw(out, key) }
+    }
+    outscan_xml_attr(out, key)
+}
+
+pub fn output_field_zero(out: str, key: str) -> bool {
+    if output_field_raw(out, key) is Option.Some(v) {
+        return v == "0"
+    }
+    false
+}
+
+pub fn output_field_present(out: str, key: str) -> bool {
+    output_field_raw(out, key) is Option.Some(_)
+}
+
+pub fn output_field_u64(out: str, key: str) -> u64 {
+    if output_field_raw(out, key) is Option.Some(v) {
+        let mut_val: u64 = 0u64
+        let mut_i: u64 = 0u64
+        while mut_i < v.len() {
+            let b: u8 = v.byte(mut_i)
+            if b < '0' || b > '9' { return 0u64 }
+            mut_val = mut_val * 10u64 + (b - '0').to_u64()
+            mut_i += 1u64
+        }
+        return mut_val
+    }
+    0u64
 }
 
 priv fn json_def(idx: Index, id: u64, with_sig: bool) -> str {

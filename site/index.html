@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>bleedwire: a code map for Blood source trees</title>
-<meta name="description" content="bleedwire is a ripwire-style ranked code map and change-safety toolkit for Blood source trees, written in pure Blood. one binary, 38 read-only MCP tools, no daemon, no network, no telemetry.">
+<meta name="description" content="bleedwire is a ripwire-style ranked code map and change-safety toolkit for Blood source trees, written in pure Blood. one binary, 42 read-only MCP tools, no daemon, no network, no telemetry.">
 <meta name="theme-color" content="#090909">
 <link rel="canonical" href="https://raythurman2386.github.io/bleedwire/">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
@@ -146,8 +146,8 @@
     <div class="body">
       <div class="headline-stack">
         <p><span class="stamp">0 ambiguous</span> edges on its own 1,182-symbol graph.</p>
-        <p><span class="stamp">38 tools</span> read-only stdio MCP, same renderers as the CLI.</p>
-        <p><span class="stamp">151 tests</span> across 28 test files. 0 lint findings on Blood 0.0.30.</p>
+        <p><span class="stamp">42 tools</span> read-only stdio MCP, same renderers as the CLI.</p>
+        <p><span class="stamp">214 tests</span> across 31 test files. 0 lint findings on Blood 0.0.30.</p>
         <p><span class="stamp">3.4 MB</span> one release binary. no daemon, no network, no telemetry.</p>
       </div>
 
@@ -165,41 +165,41 @@
         <div class="tab-panels terminal">
           <div class="tab-panel" role="tabpanel" id="proof-panel-map" aria-labelledby="proof-tab-map">
 <pre class="term-out"><span class="c-dim">&lt;!-- ranked map, top 5, excerpt --&gt;</span>
-<span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'76'</span> symbols=<span class="c-gold">'1182'</span>
-   edges=<span class="c-gold">'2594'</span> unresolved=<span class="c-gold">'1482'</span> external=<span class="c-gold">'5605'</span>
-   ambiguous=<span class="c-gold">'0'</span> capped=<span class="c-gold">'0'</span><span class="c-red">&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:453'</span> k=<span class="c-gold">'0.0069'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'xml_escape'</span>  p=<span class="c-gold">'src/core/render.blood:6'</span>   k=<span class="c-gold">'0.0049'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0042'</span> vis=<span class="c-gold">'priv'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'81'</span> symbols=<span class="c-gold">'1444'</span>
+   edges=<span class="c-gold">'7886'</span> unresolved=<span class="c-gold">'2068'</span> external=<span class="c-gold">'7376'</span>
+   ambiguous=<span class="c-gold">'0'</span> capped=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'struct'</span> n=<span class="c-white">'Index'</span> p=<span class="c-gold">'src/core/index.blood:30'</span> k=<span class="c-gold">'0.0052'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'struct'</span> n=<span class="c-white">'Def'</span> p=<span class="c-gold">'src/core/parse.blood:12'</span> k=<span class="c-gold">'0.0034'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:461'</span> k=<span class="c-gold">'0.0029'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
 <span class="c-dim">... 3 more rows</span>
 <span class="c-red">&lt;/r&gt;</span></pre>
           </div>
           <div class="tab-panel" role="tabpanel" id="proof-panel-metrics" aria-labelledby="proof-tab-metrics" hidden>
 <pre class="term-out"><span class="c-dim">$ ./target/bleedwire . --metrics --json</span>
 {
-  <span class="c-gold">"defs"</span>: <span class="c-white">1182</span>, <span class="c-gold">"lines"</span>: <span class="c-white">20853</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">5272</span>,
+  <span class="c-gold">"defs"</span>: <span class="c-white">1444</span>, <span class="c-gold">"lines"</span>: <span class="c-white">26489</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">6922</span>,
   <span class="c-gold">"counts_floor"</span>: <span class="c-white">1</span>,
   <span class="c-gold">"by_kind"</span>: [
-    { <span class="c-gold">"kind"</span>: <span class="c-gold">"const"</span>,  <span class="c-gold">"defs"</span>: <span class="c-white">35</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">35</span>,    <span class="c-gold">"complexity"</span>: <span class="c-white">5</span> },
-    { <span class="c-gold">"kind"</span>: <span class="c-gold">"fn"</span>,     <span class="c-gold">"defs"</span>: <span class="c-white">906</span>, <span class="c-gold">"lines"</span>: <span class="c-white">15794</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">4641</span> },
-    { <span class="c-gold">"kind"</span>: <span class="c-gold">"struct"</span>, <span class="c-gold">"defs"</span>: <span class="c-white">90</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">638</span>,   <span class="c-gold">"complexity"</span>: <span class="c-white">8</span> },
-    { <span class="c-gold">"kind"</span>: <span class="c-gold">"test"</span>,   <span class="c-gold">"defs"</span>: <span class="c-white">151</span>, <span class="c-gold">"lines"</span>: <span class="c-white">4386</span>,  <span class="c-gold">"complexity"</span>: <span class="c-white">618</span> }
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"const"</span>,  <span class="c-gold">"defs"</span>: <span class="c-white">36</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">36</span>,    <span class="c-gold">"complexity"</span>: <span class="c-white">5</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"fn"</span>,     <span class="c-gold">"defs"</span>: <span class="c-white">1091</span>, <span class="c-gold">"lines"</span>: <span class="c-white">19351</span>, <span class="c-gold">"complexity"</span>: <span class="c-white">5971</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"struct"</span>, <span class="c-gold">"defs"</span>: <span class="c-white">103</span>,  <span class="c-gold">"lines"</span>: <span class="c-white">738</span>,   <span class="c-gold">"complexity"</span>: <span class="c-white">8</span> },
+    { <span class="c-gold">"kind"</span>: <span class="c-gold">"test"</span>,   <span class="c-gold">"defs"</span>: <span class="c-white">214</span>, <span class="c-gold">"lines"</span>: <span class="c-white">6364</span>,  <span class="c-gold">"complexity"</span>: <span class="c-white">938</span> }
   ]
 }</pre>
           </div>
           <div class="tab-panel" role="tabpanel" id="proof-panel-doctor" aria-labelledby="proof-tab-doctor" hidden>
 <pre class="term-out"><span class="c-dim">&lt;!-- 10 checks, excerpt --&gt;</span>
-<span class="c-red">&lt;doctor</span> root=<span class="c-gold">'.'</span> check_count=<span class="c-gold">'10'</span> ok=<span class="c-gold">'8'</span> warn=<span class="c-gold">'0'</span> info=<span class="c-gold">'2'</span><span class="c-red">&gt;</span>
-<span class="c-red">&lt;check</span> name=<span class="c-gold">'files_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'76 source files indexed'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;check</span> name=<span class="c-gold">'symbols_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'1677 definitions indexed (1182 printable symbols)'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;check</span> name=<span class="c-gold">'edges'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'2594 resolved call edges'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;doctor</span> root=<span class="c-gold">'.'</span> check_count=<span class="c-gold">'10'</span> ok=<span class="c-gold">'7'</span> warn=<span class="c-gold">'1'</span> info=<span class="c-gold">'2'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'files_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'81 source files indexed'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'symbols_indexed'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'2012 definitions indexed (1444 printable symbols)'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;check</span> name=<span class="c-gold">'edges'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'7886 resolved call edges (call-graph floor)'</span><span class="c-red">/&gt;</span>
 <span class="c-red">&lt;check</span> name=<span class="c-gold">'dead_defs'</span> status=<span class="c-white">'ok'</span> detail=<span class="c-gold">'0 unreferenced private functions'</span><span class="c-red">/&gt;</span>
 <span class="c-dim">... 6 more checks, 0 warnings</span>
 <span class="c-red">&lt;/doctor&gt;</span></pre>
           </div>
           <div class="tab-panel" role="tabpanel" id="proof-panel-gate" aria-labelledby="proof-tab-gate" hidden>
 <pre class="term-out"><span class="c-dim">$ ./target/bleedwire . --test-gate=parse_opts</span>
-<span class="c-red">&lt;test-gate</span> of=<span class="c-gold">'parse_opts'</span> count=<span class="c-gold">'4'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;test-gate</span> of=<span class="c-gold">'parse_opts'</span> count=<span class="c-gold">'12'</span> counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
 <span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span> p=<span class="c-gold">'src/host/cli_tests.blood:6'</span><span class="c-red">/&gt;</span>
 <span class="c-red">&lt;s</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: edit apply writes through MemFs and ambiguous targets are refused'</span> p=<span class="c-gold">'src/host/dispatch_tests.blood:79'</span><span class="c-red">/&gt;</span>
 <span class="c-dim">... 2 more tests</span>
@@ -254,13 +254,13 @@
           </div>
           <div class="tab-panel" role="tabpanel" id="map-panel-budget" aria-labelledby="map-tab-budget" hidden>
             <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --max-tokens=260 --top-k=5</div>
-<pre class="term-out"><span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'76'</span> symbols=<span class="c-gold">'1182'</span> edges=<span class="c-gold">'2594'</span>
+<pre class="term-out"><span class="c-red">&lt;r</span> schema=<span class="c-gold">'bleedwire.map/v1'</span> files=<span class="c-gold">'81'</span> symbols=<span class="c-gold">'1444'</span> edges=<span class="c-gold">'7886'</span>
    est_tokens=<span class="c-gold">'228'</span> max_tokens=<span class="c-gold">'260'</span> fit_bytes=<span class="c-gold">'598'</span>
    shown=<span class="c-gold">'3'</span> withheld=<span class="c-gold">'2'</span> total=<span class="c-gold">'5'</span> over_ceiling=<span class="c-gold">'0'</span>
    counts_floor=<span class="c-gold">'1'</span><span class="c-red">&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:453'</span> k=<span class="c-gold">'0.0069'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'xml_escape'</span> p=<span class="c-gold">'src/core/render.blood:6'</span> k=<span class="c-gold">'0.0049'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
-<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'ex_walk_expr'</span> p=<span class="c-gold">'src/core/parse_exact/expr.blood:291'</span> k=<span class="c-gold">'0.0042'</span> vis=<span class="c-gold">'priv'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'struct'</span> n=<span class="c-white">'Index'</span> p=<span class="c-gold">'src/core/index.blood:30'</span> k=<span class="c-gold">'0.0052'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'struct'</span> n=<span class="c-white">'Def'</span> p=<span class="c-gold">'src/core/parse.blood:12'</span> k=<span class="c-gold">'0.0034'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
+<span class="c-red">&lt;s</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'json_escape'</span> p=<span class="c-gold">'src/core/render.blood:461'</span> k=<span class="c-gold">'0.0029'</span> vis=<span class="c-gold">'pub'</span><span class="c-red">/&gt;</span>
 <span class="c-red">&lt;/r&gt;</span>
 
 <span class="c-dim">whole rows omitted · never a mid-document cut · exit 3 if rows are withheld</span></pre>
@@ -277,7 +277,7 @@
 <span class="c-red">&lt;/pack-task&gt;</span></pre>
           </div>
         </div>
-        <p class="board-caption">excerpts from the same self-scan. <code>--max-tokens</code> shapes only <code>map</code> and <code>--for</code>; <code>--pack-task</code> has its own 16,000-byte budget (sigs 45% · callers 20% · tests 8% · bodies 25% · reserve 2%).</p>
+        <p class="board-caption">excerpts from the same self-scan. <code>--max-tokens</code> and <code>--offset</code>/<code>--limit</code> shape/page every query verb; <code>--pack-task</code> has its own 16,000-byte budget (sigs 45% · callers 20% · tests 8% · bodies 25% · reserve 2%).</p>
       </div>
 
       <div class="feature-grid">
@@ -291,7 +291,7 @@
         </article>
         <article class="feature">
           <h3><code>--max-tokens=N</code></h3>
-          <p>whole rows omitted, never cut mid-document. <code>shown</code>, <code>withheld</code>, <code>over_ceiling</code> and exit 3 keep the budget honest.</p>
+          <p>universal row-level shaping plus <code>--offset</code>/<code>--limit</code> pagination across verbs. whole rows omitted, never cut mid-document; <code>shown</code>, <code>withheld</code>, <code>over_ceiling</code> and exit 3 keep the budget honest.</p>
         </article>
         <article class="feature">
           <h3><code>--defs</code> · <code>--callers</code> · <code>--impact</code></h3>
@@ -333,9 +333,9 @@
         <div class="tab-panels terminal">
           <div class="tab-panel" role="tabpanel" id="safe-panel-check" aria-labelledby="safe-tab-check">
             <div class="cmd-line"><span class="prompt">$</span> ./target/bleedwire . --edit-check=parse_opts</div>
-<pre class="term-out"><span class="c-red">&lt;edit-check</span> of=<span class="c-gold">'parse_opts'</span> p=<span class="c-gold">'src/host/cli.blood'</span> line=<span class="c-gold">'214'</span> end_line=<span class="c-gold">'252'</span>
-   params=<span class="c-gold">'1'</span> params_known=<span class="c-gold">'1'</span> sig_missing=<span class="c-gold">'0'</span> count=<span class="c-gold">'7'</span><span class="c-red">&gt;</span>
-<span class="c-red">&lt;callers-to-recheck</span> count=<span class="c-gold">'7'</span> arity_checked=<span class="c-gold">'0'</span><span class="c-red">&gt;</span>
+<pre class="term-out"><span class="c-red">&lt;edit-check</span> of=<span class="c-gold">'parse_opts'</span> p=<span class="c-gold">'src/host/cli.blood'</span> line=<span class="c-gold">'256'</span> end_line=<span class="c-gold">'313'</span>
+   params=<span class="c-gold">'1'</span> params_known=<span class="c-gold">'1'</span> sig_missing=<span class="c-gold">'0'</span> arity_checked=<span class="c-gold">'1'</span> incompatible=<span class="c-gold">'0'</span> count=<span class="c-gold">'15'</span><span class="c-red">&gt;</span>
+<span class="c-red">&lt;callers-to-recheck</span> count=<span class="c-gold">'15'</span> arity_checked=<span class="c-gold">'1'</span> checked=<span class="c-gold">'119'</span> incompatible=<span class="c-gold">'0'</span> unread=<span class="c-gold">'0'</span><span class="c-red">&gt;</span>
 <span class="c-red">&lt;caller</span> t=<span class="c-gold">'test'</span> n=<span class="c-white">'main: option flags parse into modes, knobs, excludes, and bad flags'</span> p=<span class="c-gold">'src/host/cli_tests.blood'</span> line=<span class="c-gold">'6'</span> in_test_file=<span class="c-gold">'1'</span><span class="c-red">/&gt;</span>
 <span class="c-red">&lt;caller</span> t=<span class="c-gold">'fn'</span> n=<span class="c-white">'run_cli_with_cache'</span> p=<span class="c-gold">'src/host/main.blood'</span> line=<span class="c-gold">'24'</span> in_test_file=<span class="c-gold">'0'</span><span class="c-red">/&gt;</span>
 <span class="c-dim">... 5 more callers, with exact call-site line lists</span>
@@ -371,7 +371,7 @@
 <span class="c-white">nothing written. dry-run is the default.</span></pre>
           </div>
         </div>
-        <p class="board-caption">a rejected payload never reaches disk. add <code>--apply</code> to write; it is non-atomic and has no backup, so commit first.</p>
+        <p class="board-caption">a rejected payload never reaches disk. add <code>--apply [--verify]</code> to write atomically after a stale-file check (no backup), so commit first.</p>
       </div>
 
       <div class="feature-grid three">
@@ -406,11 +406,11 @@
           <dd>counts are call-graph floors. a zero means none found, never none exists.</dd>
         </div>
         <div class="ledger-row">
-          <dt><code>unresolved='1482'</code></dt>
+          <dt><code>unresolved='2068'</code></dt>
           <dd>in-tree evidence, no resolved call edge. reported as a floor, not an error.</dd>
         </div>
         <div class="ledger-row">
-          <dt><code>external='5605'</code></dt>
+          <dt><code>external='7376'</code></dt>
           <dd>calls matching std, builtins, or manifest deps by qualifier heuristic — not type-checked.</dd>
         </div>
         <div class="ledger-row">
@@ -464,7 +464,7 @@
         <div class="dag-node">
           <span class="dag-caps">caps: [.Stdio]</span>
           <strong>bleedwire.mcp</strong>
-          <span class="dag-role">newline-delimited JSON-RPC 2.0 · 38 read-only tools · 4 MiB line bound</span>
+          <span class="dag-role">newline-delimited JSON-RPC 2.0 · 42 read-only tools · 4 MiB line bound</span>
         </div>
         <span class="dag-arrow" aria-hidden="true">←</span>
         <div class="dag-node">
@@ -484,8 +484,8 @@
           <p>content-hash keyed, strict versioned entries, corrupt entries self-heal, and cached stdout is byte-identical to uncached. <code>--no-cache</code>, <code>--cache=DIR</code>, <code>--cache-stats</code>.</p>
         </article>
         <article class="fact">
-          <span class="fact-k">151 tests · 0 lint · MIT</span>
-          <p>tested with Blood 0.0.30 across 28 test files, including pure-core tests with no host capabilities. <code>blood check .</code> clean, <code>blood lint .</code> zero findings.</p>
+          <span class="fact-k">214 tests · 0 lint · MIT</span>
+          <p>tested with Blood 0.0.30 across 31 test files, including pure-core tests with no host capabilities. <code>blood check .</code> clean, <code>blood lint .</code> zero findings.</p>
         </article>
         <article class="fact">
           <span class="fact-k">one binary, no daemon</span>
@@ -499,7 +499,7 @@
   <section id="agents" class="band" aria-labelledby="agents-h">
     <div class="rail">
       <h2 id="agents-h">give it to your agent</h2>
-      <p>the CLI is primary. batch is 38 verbs over one index. MCP is 38 read-only tools over stdio — no HTTP, no auth, no edits.</p>
+      <p>the CLI is primary. batch is 38 verbs over one index. MCP is 42 read-only tools over stdio — no HTTP, no auth, no edits; tools/list pagination and universal offset/limit/max-tokens shaping.</p>
       <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/MCP.md" target="_blank" rel="noopener">mcp reference <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
     </div>
 
@@ -561,11 +561,11 @@ quality-panel
             </button>
           </div>
         </div>
-        <p class="board-caption">MCP builds the index once at startup. restart after edits. git history, snapshots, edit verbs, batch, doctor and cache flags are CLI-only.</p>
+        <p class="board-caption">MCP builds the index once at startup. restart after edits. git history, snapshots, edit verbs, batch and cache flags are CLI-only; skipped/doctor startup snapshots are exposed read-only.</p>
       </div>
 
       <div class="chip-row" aria-label="Sample MCP tools">
-        <code>bleedwire_map</code><code>bleedwire_for</code><code>bleedwire_pack_task</code><code>bleedwire_defs</code><code>bleedwire_callers</code><code>bleedwire_impact</code><code>bleedwire_test_gate</code><code>bleedwire_expand</code><code>bleedwire_edit_check_strong</code><code>bleedwire_edit_safety</code><code>bleedwire_quality_panel</code><code>bleedwire_graph_query</code><code>bleedwire_from_trace</code><code>bleedwire_recall</code><code>… 24 more</code>
+        <code>bleedwire_map</code><code>bleedwire_for</code><code>bleedwire_pack_task</code><code>bleedwire_defs</code><code>bleedwire_callers</code><code>bleedwire_impact</code><code>bleedwire_test_gate</code><code>bleedwire_expand</code><code>bleedwire_edit_check_strong</code><code>bleedwire_edit_safety</code><code>bleedwire_quality_panel</code><code>bleedwire_graph_query</code><code>bleedwire_from_trace</code><code>bleedwire_recall</code><code>… 28 more</code>
       </div>
     </div>
   </section>
@@ -593,7 +593,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 <span class="prompt">$</span> git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire
 <span class="prompt">$</span> export BLOOD_CC="$(command -v clang)"
 <span class="prompt">$</span> blood check .
-<span class="prompt">$</span> BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching   <span class="c-dim"># 151 passed, 0 failed</span>
+<span class="prompt">$</span> BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching   <span class="c-dim"># 214 passed, 0 failed</span>
 <span class="prompt">$</span> blood lint .                                 <span class="c-dim"># 0 findings</span>
 <span class="prompt">$</span> mkdir -p target
 <span class="prompt">$</span> blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
@@ -628,24 +628,24 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
           <p>no full type inference, no cross-package visibility enforcement, no compiler K2 store. <code>external</code> vs <code>unresolved</code> is a qualifier, builtin and manifest-dependency heuristic.</p>
         </article>
         <article class="limit">
-          <h3>edits are syntax-validated only</h3>
-          <p>the exact parser checks the resulting file, not types. <code>--apply</code> writes the whole file non-atomically with no backup; run <code>blood check</code> and <code>blood test</code> after.</p>
+          <h3>edits are syntax-validated before write</h3>
+          <p>the exact parser checks the planned file, not types. <code>--edit-check</code> reports call-site arity and HEAD contract changes; <code>--apply --verify[=parse|check|test|all]</code> writes atomically after a stale-file check and can gate on <code>blood check</code>/<code>blood test</code> (no backup/rollback).</p>
         </article>
         <article class="limit">
           <h3>cache is per-file parse only</h3>
-          <p>no graph or manifest cache, no prune or size cap, no parallel parse, no <code>.gitignore</code> parsing. old cache entries accumulate until removed.</p>
+          <p>no graph or manifest cache, no parallel parse. <code>--cache-prune</code> removes <code>v1</code>; <code>--cache-max-bytes</code>/<code>--cache-max-entries</code> evict oldest-mtime entries; <code>.gitignore</code> and <code>.ignore</code> are honored with <code>--no-ignore</code>.</p>
         </article>
         <article class="limit">
           <h3>mcp is read-only and stdio-only</h3>
-          <p>no HTTP, auth, pagination, resources, logging or tool annotations. the index is a startup snapshot; 38 tools, none of them edits.</p>
+          <p>42 tools, none of them edits; no HTTP, auth, resources or logging. tools/list has cursor/limit pagination and tools accept offset/limit/max-tokens; git history stays CLI-only under <code>caps: [.Stdio]</code>. the index is a startup snapshot.</p>
         </article>
         <article class="limit">
-          <h3>budgets are narrow</h3>
-          <p><code>--max-tokens</code> shapes only <code>map</code> and <code>--for</code>. <code>--pack-task</code> has its own 16,000-byte budget; other modes ignore token shaping.</p>
+          <h3>shaping is single-shot</h3>
+          <p><code>--max-tokens</code> and <code>--offset</code>/<code>--limit</code> shape every single-shot query verb; <code>--pack-task</code> keeps its own 16,000-byte budget; <code>--batch</code> ignores shaping.</p>
         </article>
         <article class="limit">
           <h3>history is shallow</h3>
-          <p>last 500 commits for churn/hotspots, last 300 for co-change. paths are repo-relative; run from the repo root. <code>--quality-delta</code> only compares its own v1 snapshots.</p>
+          <p>last 500 commits for churn/hotspots, last 300 for co-change; subdirectory/absolute roots convert paths. <code>--quality-delta</code> compares v1 snapshots or git baselines.</p>
         </article>
         <article class="limit">
           <h3>analysis is a floor</h3>

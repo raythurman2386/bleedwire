@@ -2,13 +2,15 @@
 
 > **Status note (current snapshot):** this is a research document from the M0/M1 wave. Since
 > then bleedwire added `external` vs `unresolved`, manifest awareness, weighted edges/provenance,
-> the per-file BLAKE3 parse cache (`--cache`/`--no-cache`/`--cache-stats`), row-shaped
-> `--max-tokens` for map/`--for` (no raw truncation), `--pack-task` v2, the analysis/query verbs
+> the per-file BLAKE3 parse cache (`--cache`/`--no-cache`/`--cache-stats`) with prune and
+> size/entry caps, universal row-level `--max-tokens` + `--offset`/`--limit` shaping (no raw
+> truncation), `--pack-task` v2, the analysis/query verbs
 > (`--deps`, `--external-surface`, `--graph-query`, `--clones`, `--slice`, `--arch`, `--recall`,
 > `--lego`, `--doc-drift`, `--doctor`, `--skipped`, `--detail`, `--explain-rank`,
-> `--pack-signatures`, `--skeleton`), validated edits, 38 read-only MCP tools, 38 batch verbs,
-> and 151 tests. Exit codes now include `2` for `--arch` violations, `3` for shaped map/`--for`
-> budget omissions, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. The source
+> `--pack-signatures`, `--skeleton`), validated edits with `--verify[=parse|check|test|all]`,
+> 42 read-only MCP tools (pagination + per-tool shaping), 38 batch verbs, and 214 tests. Exit
+> codes now include `2` for `--arch` violations, `3` for shaped output budget omissions on any
+> verb, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. The source
 > tree is now a workspace (`src/core`, `src/host`, `src/mcp`, `vendor/blood-syntax`); Part B's
 > measurements refer to the earlier 22-tool build; see `docs/COMMANDS.md`, `docs/RESEARCH.md`
 > §4, and `docs/RELEASE.md` for the current state and benchmark template.
@@ -341,10 +343,11 @@ estimates are labelled approximations; counting units are named (`--callers` cou
 **bleedwire action (M3, parser already stores line spans)**
 - Store byte `lo/hi` spans on `Def` (or derive from line + line index) and `file_id`; our parser
   already knows `line`/`end_line`, `vis`, `sig`, and fields are currently not stored as source spans.
-- Cheap M3 first: `--edit-check=SYM` with baseline fallback: without git, compare against an optional
-  baseline snapshot/flag; implement arity (parse params from `sig`/tokens) + `vis` change; list 1-hop
-  callers with arity mismatch (we can approximate arity by counting top-level commas in the call
-  token range; mark `unread` instead of guessing; always print `defs=`/`incompatible=`/`counts_floor`).
+- Implemented: `--edit-check=SYM` reports full-signature params, call-site arity counts
+  (`checked`/`incompatible`/`unread`), and HEAD param/visibility contract status
+  (`head_status`/`base_params`/`base_vis`) when git is available; strong check reports clauses,
+  visibility, test sibling, caller breakdown, warnings; post-apply `--verify` supports exact
+  parse and `blood check`/`blood test` gates (no rollback/multi-file transaction yet).
 - Edits: implement replace/insert-before/after with strict refusals (unknown/ambiguous selector,
   empty payload, symlink target, stale file mtime/hash if we keep baseline, payload parse error),
   preserve mode, temp+rename; emit JSON receipt with `applied/file/span/lines/replaced_bytes/

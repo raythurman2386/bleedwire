@@ -29,24 +29,33 @@ current code, not the roadmap.
   `--quality-delta`, `--arch`, `--docs-dir`) are read.
 - **No network, telemetry, or daemon.** The bleedwire source uses only filesystem, stdio,
   `std.sys.Env` for the documented cache variables (`BLEEDWIRE_CACHE_DIR`,
-  `XDG_CACHE_HOME`, `HOME`, `BLEEDWIRE_NO_CACHE`), and (for history/doctor) `git` process
-  calls. It makes no network connections, opens no listening sockets, starts no background
-  service, and has no update check or telemetry.
-- **MCP server is read-only.** `--mcp` exposes 38 read-only query/analysis tools over an index
-  built once at startup (including read-only `bleedwire_edit_check_strong` /
-  `bleedwire_edit_safety`). Edit verbs, `--quality-snapshot`, `--quality-delta`, `--batch`,
-  `--doctor`, `--skipped`, cache controls, and git history verbs are not reachable through
-  MCP. Protocol errors and tool errors never write files.
+  `XDG_CACHE_HOME`, `HOME`, `BLEEDWIRE_NO_CACHE`), and process calls for `git` (history/doctor),
+  `--run-trace=CMD`, and `--verify=check|test|all` (`blood`). It makes no network connections,
+  opens no listening sockets, starts no background service, and has no update check or
+  telemetry.
+- **MCP server is read-only.** `--mcp` exposes 42 read-only query/analysis tools over an index
+  built once at startup (including read-only `bleedwire_edit_check_strong`,
+  `bleedwire_edit_safety`, `bleedwire_quality_snapshot`, `bleedwire_quality_delta`, and
+  startup-context `bleedwire_skipped` / `bleedwire_doctor`). Edit verbs, file-writing
+  `--quality-snapshot`, `--batch`, cache controls, and git history verbs are not reachable
+  through MCP; `bleedwire.mcp` stays `caps: [.Stdio]` and receives skipped/root/git-available
+  metadata from the host at startup. `tools/list` cursor/limit pagination and universal
+  `offset`/`limit`/`max_tokens` tool shaping do not write files. Protocol errors and tool
+  errors never write files.
+- **Output validity.** JSON escapes all C0 controls as `\u00XX`; XML replaces XML-1.0-illegal
+  C0 controls deterministically with `?`, so indexed source text cannot produce malformed
+  JSON or XML (or MCP JSON-RPC frames).
 - **Bounded MCP framing.** Newline-delimited JSON-RPC 2.0 on stdin/stdout with a default
   maximum inbound line of 4 MiB (`MCP_MAX_LINE = 4194304`, excluding the newline). An
   oversized line is discarded through the next newline and answered with a JSON-RPC `-32600`
   error (`id: null`). Invalid UTF-8 lines get `-32700`; malformed JSON gets `-32700`; invalid
   requests get `-32600`; unknown methods get `-32601`. Responses go to stdout only; cache
   stats/startup errors go to stderr.
-- **No raw output truncation.** `--max-tokens` on `map` and `--for` omits rows and always emits
-  a complete bounded XML/JSON envelope (`withheld`/`over_ceiling` disclosed); it is not a byte
-  cut. `--pack-task` enforces its byte budget by whole-row drops and emits a complete envelope
-  or a marker-only `over_ceiling='1'` document. Other modes ignore `--max-tokens`.
+- **No raw output truncation.** `--max-tokens` on any query verb omits whole rows and emits a
+  complete bounded XML/JSON envelope with `withheld`/`over_ceiling` disclosed (plain-text
+  fallback prefixes a shaped header and whole lines); it is never a byte cut. `--offset`/
+  `--limit` page the same whole rows. `--pack-task` keeps its own byte budget and emits a
+  complete envelope or marker-only `over_ceiling='1'` document; `--batch` ignores shaping.
 - **Deterministic error answers.** Missing git, failed git commands, invalid `--pr-context`
   base, missing definitions, unreadable index roots, corrupted cache entries (self-healed),
   and refused edits produce structured XML/JSON error blocks and non-zero exit codes rather
@@ -68,28 +77,33 @@ current code, not the roadmap.
   than reuses stale data. Paths are part of the key, not used as cache filenames.
 - **Integrity and self-heal:** entries use a strict length-prefixed text encoding with magic
   `bleedwire.parse-cache/v1\n`, exact end-of-input check, bounded lengths and item counts
-  (`CACHE_MAX_ITEMS = 1,000,000`), and strict numeric/bool validation. A corrupt, truncated,
+  (`CACHE_MAX_ITEMS = 1,000,000`), strict numeric/bool validation, and semantic validation
+  (`Ref.from < defs.len()`, line/span consistency, cached `Def.path` matches the requested
+  source path). A corrupt, truncated,
   oversized, or unreadable entry is ignored (`load_errors`), the file is reparsed, and the
   entry is rewritten. Cache contents are data only; nothing from a cache file is executed or
   interpreted as a path/command. Writes are best-effort atomic (`Fs.write_atomic` after
   `make_dir_all`); failures silently leave the entry absent.
 - **Permissions and placement:** cache directories/files are created with the process umask
   and no special hardening. Do not point `--cache` at a world-readable/shared directory if
-  source metadata is sensitive. There is no cache pruning, size cap, manifest/graph cache, or
-  parallel parse yet; old entries stay until removed manually. `--no-cache` makes runs
-  independent of cache contents and writes nothing.
+  source metadata is sensitive. `--cache-prune` removes only `<cache_root>/v1`;
+  `--cache-max-bytes`/`--cache-max-entries` evict oldest-mtime files only inside that same
+  `<cache_root>/v1` tree (they do not walk elsewhere). There is no manifest/graph cache or
+  parallel parse yet. `--no-cache` makes runs independent of cache contents and writes nothing.
 
 ## Edit safety
 
 - **Explicit apply required.** Edit verbs are dry-run by default and return the proposed
-  `new_text`; `--apply` is required to call `std.sys.write_text`. `--dry-run` clears
+  `new_text`; `--apply` is required to write source. `--dry-run` clears
   `--apply` (last flag wins).
 - **Validated before write.** Every edit plan is checked by parsing the complete resulting
   file with the exact Blood parser before output/write. If parsing rejects the result, the
   verb emits `error='parse-rejected'` with `detail` and a diff preview (capped at 80 changed
-  lines) and exits `1`; no write occurs even with `--apply`. Validation is **syntax-only** —
-  no type check, `blood check`, or `blood test` — so a parse-valid edit can still be
-  semantically wrong. Run the compiler/tests after applying.
+  lines) and exits `1`; no write occurs even with `--apply`. Pre-write validation is
+  **syntax-only** — no type check or compiler run; `--edit-check` reports call-site arity
+  mismatches (`arity_checked`/`incompatible`) and, in a git checkout, HEAD contract changes
+  (`git show HEAD:<path>`). `--verify=check|test|all` additionally runs `blood check`/
+  `blood test` against the written file from the crawl root after writing (see below).
 - **Span/line containment.** When the target has a valid exact byte span, edits splice bytes
   at the target's source-line span, preserving bytes outside it and the file's CRLF/LF
   convention; otherwise a line-range planner is used. The written path is the indexed path of
@@ -105,9 +119,15 @@ current code, not the roadmap.
   instead of substituting an empty payload. An existing empty file is a valid empty payload
   (for replace, that plans removal of the target's lines and is still parse-validated).
   `--edit-payload=-` reads all of stdin.
-- **Non-atomic writes, no backup.** `--apply` rewrites the entire file via
-  `std.sys.write_text` (no temp-file+rename, no backup, no rollback, no locking). A crash or
-  concurrent edit can lose data; keep edits in version control and review the dry-run plan.
+- **Atomic write with stale check, no backup.** Before writing, `--apply` re-reads the target
+  and refuses with `error='stale-file'` (exit `1`) if it is missing or no longer matches the
+  indexed source, then rewrites the whole file atomically via `std.sys.Fs.write_atomic` (temp
+  sibling + rename). `--verify` re-reads the written file and checks exact content; bare
+  `--verify`/`--verify=parse` also requires exact-parser acceptance, `--verify=check` runs
+  `blood check <path>`, `--verify=test` runs `blood test <path>`, and `--verify=all` runs all
+  three (`write-verify-failed` on failure; no rollback). The `blood` executable is resolved
+  from `PATH` with argv only and the caller's environment; treat it as trusted input. There is
+  no backup, rollback, or file lock.
 - **Unconfined output path.** `--quality-snapshot=FILE` writes to any path the user can write,
   without `--apply` or containment checks.
 
@@ -135,9 +155,16 @@ and reads every in-scope `.blood`/manifest file under `PATH` into memory.
 - **Cache is not a security or resource bound.** The cache avoids reparsing unchanged files
   (per-file parse only, no manifest/graph cache), but every invocation still crawls, reads
   all in-scope files, and rebuilds the full index sequentially. There is no parallel parse.
-- **No configured size/time limits.** There is no file-size cap, total-byte cap, timeout, or
-  memory ceiling yet. Large inputs can consume substantial time and memory; the recorded
-  monorepo measurement in `docs/RESEARCH.md` is ~6 s and ~1.5 GB RSS for 6,552 files (pre-cache).
+- **Bounded file guards, no time/memory ceiling.** `--max-file-size=N` skips oversized sources
+  and `.gitignore`/`.ignore`/`--no-ignore` control crawl scope; `--cache-max-entries`/
+  `--cache-max-bytes` bound cache disk use; there is still no total-source-byte cap, timeout,
+  or memory ceiling. Large inputs can consume substantial time and memory; the recorded
+  monorepo measurement in `docs/RESEARCH.md` is ~6 s and ~1.5 GB RSS for 6,552 files
+  (pre-cache).
+- **User-supplied processes.** `--run-trace=CMD` executes an argv-split command via
+  `std.sys.Process` without a shell; `--verify=check|test|all` executes `blood` from `PATH`;
+  both inherit the caller's privileges and environment and are callable only from the trusted
+  CLI, not MCP. Treat these command strings and `PATH` executables as trusted input.
 - **Parser exposure.** Each file is tried with the exact vendored Blood parser first and
   falls back to the M0 scanner on rejection. Deeply nested or adversarial syntax is handled by
   those recursive-descent parsers without a dedicated recursion/depth limit; treat untrusted,
@@ -145,19 +172,23 @@ and reads every in-scope `.blood`/manifest file under `PATH` into memory.
   or sanitizer gate in this release.
 - **Graph/analysis blow-up controls.** Resolution caps fan-out per reference (16, disclosed
   as `capped=`), deduplicates edges, and `--path`/`--connect`/`graph-query path` cap searches
-  at 200,000 popped nodes (`truncated='1'` for path/connect). `--max-tokens` bounds shaped
-  map/`--for` output; `--pack-task` bounds its byte budget; `--slice` caps shown lines at 120;
+  at 200,000 popped nodes (`truncated='1'` for path/connect). `--max-tokens` bounds any
+  single-shot query response (row-structured; plain-text fallback whole lines); `--offset`/
+  `--limit` page rows; `--pack-task` bounds its byte budget; `--slice` caps shown lines at 120;
   `--clones` scans fn bodies; doc-drift checks doc tokens; recall over `--docs-dir` reads all
-  matching text files. Other responses (`--expand`, `--edit-check*`, `--grep`, `--metrics`,
-  maps with large `--top-k`, `--skeleton`, `--detail=NAME --depth=2`) are not size-capped.
+  matching text files. `--batch` output is not token-shaped; without `--max-tokens`, responses
+  (`--expand`, `--edit-check*`, `--grep`, `--metrics`, maps with large `--top-k`, `--skeleton`,
+  `--detail=NAME --depth=2`) are not size-capped.
 - **Filesystem errors are handled explicitly.** Unreadable/invalid-UTF-8 source files are
   skipped with reason `unreadable` (disclosed by `--skipped`); directory listing errors yield
   empty listings. Cache errors are ignored and self-healed. This avoids traps but can omit
   files silently unless `--skipped`/`--doctor` are checked.
-- **MCP session bounds.** Inbound line length is bounded; number of requests and total
-  output are not. There is no authentication, authorization, rate limit, or per-tool timeout,
-  and tool responses can be large (except pack-task byte budgets). Rely on the stdio
-  parent/child boundary for isolation and terminate the process to stop a long query.
+- **MCP session bounds.** Inbound line length is bounded; per-call `max_tokens`/`offset`/
+  `limit` and `tools/list` pagination are available, but number of requests and total output
+  are not otherwise bounded. There is no authentication, authorization, rate limit, or
+  per-tool timeout, and tool responses can be large (except pack-task byte budgets or when the
+  client passes `max_tokens`). Rely on the stdio parent/child boundary for isolation and
+  terminate the process to stop a long query.
 
 ## Secrets and data handling
 

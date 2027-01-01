@@ -26,6 +26,24 @@ test "main: option flags parse into modes, knobs, excludes, and bad flags" {
         assert parse_opts(["--pr-context=HEAD~1"]).mode == "pr-context"
         assert parse_opts(["--quality-snapshot=s"]).mode == "quality-snapshot"
         assert parse_opts(["--quality-delta=s"]).mode == "quality-delta"
+        let qd_bare: Opts = parse_opts(["--quality-delta"])
+        assert qd_bare.mode == "quality-delta" && qd_bare.query == ""
+        let qd_next: Opts = parse_opts(["--quality-delta", "--json"])
+        assert qd_next.mode == "quality-delta" && qd_next.query == "" && qd_next.json
+        assert parse_opts(["--quality-delta", "HEAD~1"]).query == "HEAD~1"
+        assert parse_opts(["--quality-delta=HEAD..HEAD~1"]).query == "HEAD..HEAD~1"
+        let tg_bare: Opts = parse_opts(["--test-gate"])
+        assert tg_bare.mode == "test-gate" && tg_bare.query == ""
+        let tg_flag: Opts = parse_opts(["--test-gate", "--all-reaching"])
+        assert tg_flag.mode == "test-gate" && tg_flag.query == "" && tg_flag.all_reaching
+        assert parse_opts(["--test-gate", "target"]).query == "target"
+        assert parse_opts(["--test-gate=@changed"]).query == "@changed"
+        let situ_bare: Opts = parse_opts(["--situ"])
+        assert situ_bare.mode == "situ" && situ_bare.query == ""
+        let situ_flag: Opts = parse_opts(["--situ", "--json"])
+        assert situ_flag.mode == "situ" && situ_flag.query == "" && situ_flag.json
+        assert parse_opts(["--situ=src"]).mode == "situ" && parse_opts(["--situ=src"]).query == "src"
+        assert parse_opts(["--situ", "src"]).query == "src"
         assert parse_opts(["--edit-check=x"]).mode == "edit-check"
         let er: Opts = parse_opts(["--replace-symbol-body=x", "--edit-payload=p", "--apply", "--force"])
         assert er.mode == "replace" && er.edit_payload == "p" && er.apply && er.force
@@ -38,13 +56,58 @@ test "main: option flags parse into modes, knobs, excludes, and bad flags" {
         assert parse_opts(["--batch="]).mode == "bad"
         assert parse_opts(["--not-a-flag"]).mode == "bad"
         assert parse_opts(["--max-bytes=99"]).max_bytes == 99u64
+        assert parse_opts(["--max-file-size=123"]).max_file_size == 123u64
+        assert parse_opts(["--max-file-size=bad"]).max_file_size == 0u64
+        assert parse_opts(["--no-ignore"]).no_ignore
         assert parse_opts(["--json-output"]).json
+        let pg: Opts = parse_opts(["--offset=3", "--limit=5", "--cache-max-bytes=100", "--cache-max-entries=2"])
+        assert pg.offset == 3u64 && pg.limit == 5u64 && pg.cache_max_bytes == 100u64 && pg.cache_max_entries == 2u64
+        assert parse_opts(["--offset=bad"]).offset == 0u64
+        assert parse_opts(["--verify=check"]).verify && parse_opts(["--verify=check"]).verify_mode == "check"
+        assert parse_opts(["--verify=test"]).verify_mode == "test"
+        assert parse_opts(["--verify=all"]).verify_mode == "all"
+        assert parse_opts(["--verify=bad"]).mode == "bad"
+        assert parse_opts(["--verify"]).verify_mode == "parse"
         let co: Opts = parse_opts(["--no-cache", "--cache-stats", "--cache=/tmp/bwc"])
         assert co.no_cache && co.cache_stats && co.cache_dir == "/tmp/bwc"
+        let cp: Opts = parse_opts(["--cache-prune", "--cache=/tmp/bwc"])
+        assert cp.cache_prune && cp.cache_dir == "/tmp/bwc"
+        assert parse_opts(["--cache="]).mode == "bad"
+        assert parse_opts(["-x"]).mode == "bad"
+        assert parse_opts(["--defs"]).mode == "bad"
+        assert parse_opts(["--edit-payload"]).mode == "bad"
+        assert parse_opts(["--top-k"]).mode == "bad"
+        let dash_payload: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload", "-"])
+        assert dash_payload.mode == "replace" && dash_payload.edit_payload == "-"
+        let dash_base: Opts = parse_opts(["--pr-context", "-bad"])
+        assert dash_base.mode == "pr-context" && dash_base.query == "-bad"
+        assert parse_opts(["--pr-context=-bad"]).query == "-bad"
         let cd: Opts = parse_opts(["."])
         assert !cd.no_cache && !cd.cache_stats && cd.cache_dir == ""
-        assert parse_opts(["--cache="]).mode == "bad"
-        let _bad: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !cd.cache_prune && !cd.no_ignore && cd.max_file_size == 0u64
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err.contains("unknown flag -x")
+        assert bad_err.contains("needs a value")
     }
 }
 
+
+test "main: run-trace and verify flags parse and appear in usage" {
+    provide { std.sys.Stdio.Capture } {
+        let rt: Opts = parse_opts(["--run-trace=printf 'a.blood:2\\n'"])
+        assert rt.mode == "run-trace" && rt.query == "printf 'a.blood:2\\n'"
+        let rt2: Opts = parse_opts(["--run-trace", "sh -c 'exit 0'"])
+        assert rt2.mode == "run-trace" && rt2.query == "sh -c 'exit 0'"
+        assert parse_opts(["--run-trace"]).mode == "bad"
+        let rv: Opts = parse_opts(["--replace-symbol-body=x", "--edit-payload=-", "--apply", "--verify"])
+        assert rv.mode == "replace" && rv.edit_payload == "-" && rv.apply && rv.verify
+        assert parse_opts(["--verify"]).verify
+        assert !parse_opts(["."]).verify
+        assert !parse_opts(["--apply"]).verify
+        let u: str = usage_text()
+        assert u.contains("--run-trace=")
+        assert u.contains("--verify")
+        assert u.contains("--offset=") && u.contains("--limit=")
+        assert u.contains("--cache-max-bytes=") && u.contains("--cache-max-entries=")
+    }
+}

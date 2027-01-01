@@ -13,6 +13,28 @@ test "lexer skips nested-brace strings and comments, keeps docs" {
     assert toks[10].kind == TOK_IDENT && toks[10].text == "b"
 }
 
+test "escape helpers sanitize C0 controls and keep XML/JSON output valid" {
+    let raw: str = "a\x00b\x01c\x08d\te\nf\x0bg\x0ch\ri\x0ej\x1fk"
+    let j: str = json_escape(raw)
+    assert j.contains("\\u0000") && j.contains("\\u0001") && j.contains("\\u0008")
+    assert j.contains("\\t") && j.contains("\\n") && j.contains("\\u000b") && j.contains("\\u000c")
+    assert j.contains("\\r") && j.contains("\\u000e") && j.contains("\\u001f")
+    assert !j.contains("\x00") && !j.contains("\x1f")
+    assert json_escape("\x00\x1f\t\n\r\"\\") == "\"\\u0000\\u001f\\t\\n\\r\\\"\\\\\""
+    assert json_escape("plain café ✓") == "\"plain café ✓\""
+    let x: str = xml_escape(raw)
+    assert x == "a?b?c?d\te\nf?g?h\ri?j?k"
+    assert !x.contains("\x00") && !x.contains("\x0b") && !x.contains("\x1f")
+    assert x.contains("\t") && x.contains("\n") && x.contains("\r")
+    assert xml_escape("a&b<c>d'e") == "a&amp;b&lt;c&gt;d&apos;e"
+    assert xml_escape("plain") == "plain"
+    assert xml_escape("") == ""
+    // JSON escaping yields a parsable document even with raw C0 input.
+    let payload: str = json_escape(raw)
+    let doc: str = "{\"v\":${payload}}"
+    let _v: std.json.Value = std.json.decode<std.json.Value>(doc)?
+}
+
 test "parser extracts defs, fields, variants, impls and refs" {
     let src: str = "namespace demo\n/// Adds.\npub fn add(x: u64) -> u64 { x + helper(x) }\nstruct Row { pub n: u64, label: str }\nenum Mode { Fast, Slow { n: u64 } }\ntrait Show2 { fn show(x: Self) -> str }\nimpl Show2 for Row { fn show(x: Self) -> str { \"row\" } }\nfn Row.bump(r: Row) -> u64 { r.helper() }\ntest \"add works\" { assert add(1u64) == 2u64 }\n"
     let p: Parsed = parse_source("t.blood", src)
@@ -107,19 +129,26 @@ test "receiver resolution picks the matching owner method" {
     let rect_total: u64 = 0u64
     let line_go: u64 = 0u64
     let rect_go: u64 = 0u64
+    let line_type: u64 = u64.MAX
+    let rect_type: u64 = u64.MAX
     for i in 0..idx.defs.len() {
         let d: Def = idx.defs[i]
         if d.name == "Line.total" { line_total = i }
         if d.name == "Rect.total" { rect_total = i }
         if d.name == "Line.go" { line_go = i }
         if d.name == "Rect.go" { rect_go = i }
+        if d.name == "Line" && d.kind == "struct" { line_type = i }
+        if d.name == "Rect" && d.kind == "struct" { rect_type = i }
     }
     assert idx.out_adj[line_go].contains(line_total)
     assert !idx.out_adj[line_go].contains(rect_total)
     assert idx.out_adj[rect_go].contains(rect_total)
     assert !idx.out_adj[rect_go].contains(line_total)
-    assert idx.out_adj[line_go].len() == 1u64
-    assert idx.out_adj[rect_go].len() == 1u64
+    // Each fn also resolves its parameter type ref to the owning struct.
+    assert idx.out_adj[line_go].contains(line_type)
+    assert idx.out_adj[rect_go].contains(rect_type)
+    assert idx.out_adj[line_go].len() == 2u64
+    assert idx.out_adj[rect_go].len() == 2u64
 }
 
 test "unknown receiver falls back to candidate tiers without losing edges" {

@@ -46,10 +46,10 @@ workspace: `src/core`, `src/host`, and `src/mcp`).
    - `ex_emit_item`: 301 lines / cc 24 → **13 lines / cc 0**; split by item families.
    All differential outputs (XML/JSON on self and `blood-ttfx`) matched byte-for-byte.
 
-## Final self-check state
+## Earlier flat-package self-check state (historical)
 
 - `blood check .` → clean; `blood lint bleedwire` → 0 findings
-- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **75 passed, 0 failed**
+- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **75 passed, 0 failed** (historical flat-package snapshot)
 - `--dead-code` → count 0
 - `--affected=src/host/main.blood` → 7 tests
 - `--quality-panel --json` → 198 risky rows; signals: `many_callers` 96, `high_complexity` 103,
@@ -58,61 +58,70 @@ workspace: `src/core`, `src/host`, and `src/mcp`).
 - Top remaining rows: `around_xml`, `around_json`, `mcp_handle`, `parse_items`, `ranked_ids`
   (next candidates if continuing the loop).
 
-## Workspace-split self-check (current snapshot)
+## Workspace-split + hardening self-check (current snapshot)
 
 After splitting the single flat package into the four-package workspace (`src/core` pure
 `bleedwire`, `src/host` `bleedwire.host`, `src/mcp` `bleedwire.mcp`, and vendored
 `vendor/blood-syntax` `blood-syntax`), with the host CLI/MCP/batch dispatch split into cohesive
 files and pure/boundary tests separated:
 
-- `blood check .` → clean; `blood lint .` (and each package) → 0 findings;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **151 passed, 0 failed** (28 test
-  files; pure core tests remain host-free; host/MCP tests split to match module siblings).
+- `blood check .` → clean; `blood lint .` (and each package) → 0 findings and 0 warnings;
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **214 passed, 0 failed** (31 test
+  files: 21 core / 7 host / 3 MCP; pure core tests remain host-free; host/MCP tests split to
+  match module siblings).
 - Self map (`src --exclude=vendor/blood-syntax`; vendor lives outside `src/`):
-  75 files (72 parsed sources + 3 package manifests), 1,177 printable symbols, 2,584 edges,
-  **1,473 unresolved / 5,574 external**, 0 ambiguous, 0 capped. `--dead-code` → **0**.
+  81 files (78 parsed sources + 3 package manifests), 1,444 printable symbols, 7,886 edges,
+  **2,068 unresolved / 7,376 external**, 0 ambiguous, 1 capped. `--dead-code` → **0**.
   `--doctor` → 10 checks (8 ok, 0 warn, 2 info: unresolved and the 3 zero-def manifests).
 - Before/after workspace split on the same source corpus: 42 files / 1,172 symbols / 2,582
-  edges / 1,414 unresolved before; 75 files / 1,177 symbols / 2,584 edges / 1,473 unresolved
-  after (the follow-up split `query`, `budget`, `parse_exact`, and host/MCP test files into
-  cohesive internal files; external corpus outputs remained byte-identical).
+  edges / 1,414 unresolved before; after the consolidation and Wave 1/2 production-hardening
+  passes: 81 files / 1,444 symbols / 7,886 edges / 2,068 unresolved. The growth is added
+  regression tests plus non-call/type/field/variant reference edges, member-qualified and
+  prop/test resolution, workspace/dependency gating, universal output shaping, and the
+  call-site arity/HEAD edit-check helpers; signature-clause extraction was fixed and 0
+  truncated clause signatures remained on the bloodshot corpus (1,178 files).
   Symbol names are unchanged (the +5 definitions are test-helper copies needed because core and
   host tests are now separate packages); the remaining differences are file paths, line numbers,
   package manifests, and the split files.
-- `--affected=src/host/main.blood` → `defs='6' tests='2'`; the split host companion files
-  `src/host/cli.blood` and `src/host/dispatch.blood` report `tests='8'` and `tests='7'`
-  respectively, confirming CLI-layer tests. `--test-gate=parse_opts` exits `4` (4 tests);
-  with `--all-reaching` it expands to 8 tests and annotates the 4 extra rows with their
-  shortest witness paths, e.g. the cache test row carries
-  `hops='2' path='... -> run_cli_with_cache -> parse_opts'`, and the dispatch tests show
+- `--affected=src/host/main.blood` → `defs='6' tests='10'`; the split host companion files
+  `src/host/cli.blood` and `src/host/dispatch.blood` report `defs='51' tests='25'` and
+  `defs='45' tests='24'` respectively, confirming CLI-layer tests. `--test-gate=parse_opts`
+  exits `4` (12 tests); with `--all-reaching` it expands to 24 tests and annotates the 12
+  extra rows with their shortest witness paths, e.g. the cache test row carries
+  `hops='2' path='... -> run_cli_with_cache -> parse_opts'`, and dispatch tests show
   `... -> mt_capture_modes -> parse_opts`. Local-plan tests (sibling/direct) stay
-  unannotated. Sibling-test attribution also resolves the split MCP modules:
-  `--test-gate=mcp_tool_map` reports 6 tests, `mcp_arg_str` 3, and `handle_request` 7.
-- `--quality-panel --json` → **343 risky rows** (before split: 344); signals: `many_callers` 152
-  (before 153), `high_complexity` 200, `high_fan_out` 69, `long_body` 68, `untested` 0,
-  `dead_candidate` 0. Untested did not regress.
-- `--metrics` → 1,177 defs, 20,723 lines, 5,244 approximate complexity (before: 1,172 / 20,655
-  / 5,244; fixed 151 test definitions unchanged).
-- `--clones` → 55 clone groups; `--doc-drift` (with plausibility filter) → 45 candidates;
-  `--deps` → one namespace module (`bleedwire`) with no cross-module edges on self;
-  `--external-surface` → 6,985 external call/dot references across 80 unique names.
-- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 72 misses / 72
-  stores, second run 72 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
-  entry yields `load_errors=1 stores=1` and identical stdout; `--no-cache` stdout identical.
-- `--max-tokens` shaped map/`--for` outputs parse as complete XML/JSON with `withheld` /
-  `over_ceiling`; omitted rows exit `3`. `--pack-task` v2 obeys its byte budget.
+  unannotated. Test-like planning includes `prop` definitions and sibling `_spec.blood` /
+  directory `tests.blood` conventions; bare `--test-gate` targets changed files and `--situ`
+  reports working-tree changes with defs/callers/tests/risk.
+- `--quality-panel --json` → **653 risky rows**; signals: `many_callers` 252,
+  `high_complexity` 268, `high_fan_out` 356, `long_body` 96, `untested` 0,
+  `dead_candidate` 0. Untested did not regress; fan-out rose with non-call/type/field
+  reference edges and the new shaping/verify/edit-check helpers.
+- `--metrics` → 1,444 defs, 26,489 lines, 6,922 approximate complexity (214 test definitions).
+- `--clones` → 62 clone groups; `--doc-drift` (with plausibility filter) → 75 candidates;
+  `--deps` → **3 package modules, 3 edges, 1,189 calls, 0 cycles** (core ← host/MCP);
+  `--external-surface` → 9,379 external call/dot references across 86 unique names.
+- Cache round-trip on self (`--cache=$TMP --cache-stats` twice): first run 78 misses / 78
+  stores, second run 78 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
+  entry or injecting semantically invalid cache data (`Ref.from` out of range / forged path)
+  self-heals; `--no-cache` stdout identical. Parser mode is
+  `exact-first+m0-fallback/v2` (format v1 unchanged); `--cache-prune` removes only `v1`;
+  `--cache-max-entries`/`--cache-max-bytes` evict oldest-mtime entries and report `evicted=`.
+- `--max-tokens`, `--offset`, and `--limit` shape/page every query verb's rows (complete
+  XML/JSON with `shown`/`withheld`/`total`/`over_ceiling`/`offset`/`limit`; plain-text fallback
+  uses whole lines); omitted rows exit `3`. `--pack-task` v2 obeys its byte budget.
 - External-corpus golden diff (unchanged `small` = `landnav-osm` and real workspace `skywatch`)
   is byte-identical before/after for map, `--for --json`, `--defs`, `--callers`, `--outline`,
   `--metrics`, `--pack-task`, `--max-tokens`, MCP tools/list + 2 calls, and batch XML/JSON.
 
-## Next loop (from the wave-2 report)
+## Next loop (after the follow-up wave)
 
-- Retire remaining name-heuristic gaps with typed/K2-assisted resolution and align
-  batch/MCP `test-gate` with the CLI Blood-planner semantics.
+- Retire remaining name-heuristic gaps with typed/K2-assisted resolution and align batch
+  `test-gate` with the CLI Blood-planner semantics.
 - Triage `--doc-drift` false positives (e.g. env-var names in doc comments) and review top
-  quality-panel rows (`edit_check_strong_*`, `detail_*`, `around_*`, `explain_rank_*`).
-- Add manifest/graph cache + prune, then parallel deterministic parse and cache benchmark
-  gates; measure cold vs warm on self and larger corpora.
-- Add post-apply `blood check`/`blood test` verification and atomic write/backup for edits.
-- Extend MCP hardening (tool annotations, pagination/caps, error taxonomy) and `--wrap`
-  recipes; keep CLI primary.
+  quality-panel rows (`edit_check_*`, `detail_*`, `around_*`, `explain_rank_*`).
+- Add manifest/graph cache + parallel deterministic parse and cache benchmark gates; measure
+  cold vs warm on self and larger corpora.
+- Consider multi-file edit transactions/backup/rollback and dirty/untracked edit guards.
+- Add `--wrap` agent recipes and optional git-history MCP only if the MCP capability boundary
+  (`caps: [.Stdio]`) is deliberately revisited; keep CLI primary.

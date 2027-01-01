@@ -18,6 +18,14 @@ priv fn p1_find_path(idx: Index, name: str, path: str) -> u64 {
     u64.MAX
 }
 
+
+priv fn p1_def_id_in(defs: [Def], name: str) -> u64 {
+    for i in 0..defs.len() {
+        if defs[i].name == name { return i }
+    }
+    u64.MAX
+}
+
 priv fn p1_has(refs: Vec<Ref>, name: str, kind: str, qual: str) -> bool {
     for r in refs {
         if r.name == name && r.kind == kind && r.qual == qual { return true }
@@ -229,6 +237,67 @@ test "phase1 blood test planner sibling naming inline tests and all_reaching" {
 }
 
 
+test "phase1 qualified member lookup resolves service trait layer impl members" {
+    let src: str = "namespace demo.mem\nstruct Widget { pub n: u64 }\nservice Store { fn get() -> u64 }\ntrait Render { fn draw(x: Self) -> u64 }\nlayer MemStore: Store { fn get() -> u64 { 1u64 } }\nimpl Render for Widget { fn draw(x: Self) -> u64 { 2u64 } }\nfn Widget.bump(w: Widget) -> u64 { 3u64 }\nfn pkg.Line.other(l: Widget) -> u64 { 4u64 }\nfn svc_caller() -> u64 { Store.get() }\nfn impl_caller(w: Widget) -> u64 { w.draw() + w.bump() }\n"
+    let idx: Index = build([SourceFile { path: "mem.blood", text: src }])
+    let store_get: Vec<u64> = find_defs(idx, "Store.get")
+    assert store_get.len() == 1u64 && idx.defs[store_get[0]].kind == "fn"
+    let mem_get: Vec<u64> = find_defs(idx, "MemStore.get")
+    assert mem_get.len() == 1u64 && mem_get[0] != store_get[0]
+    let render_draw: Vec<u64> = find_defs(idx, "Render.draw")
+    assert render_draw.len() == 1u64 && idx.defs[render_draw[0]].parent == "Render"
+    let widget_draw: Vec<u64> = find_defs(idx, "Widget.draw")
+    assert widget_draw.len() == 1u64 && idx.defs[widget_draw[0]].owner_type == "Widget"
+    let widget_bump: Vec<u64> = find_defs(idx, "Widget.bump")
+    assert widget_bump.len() == 1u64
+    let line_other: Vec<u64> = find_defs(idx, "Line.other")
+    assert line_other.len() == 1u64
+    let qualified_line: Vec<u64> = find_defs(idx, "pkg.Line.other")
+    assert qualified_line.len() == 1u64 && qualified_line[0] == line_other[0]
+    let unqualified_get: Vec<u64> = find_defs(idx, "get")
+    assert unqualified_get.len() == 2u64
+    let svc_caller: u64 = p1_find(idx, "svc_caller")
+    assert idx.out_adj[svc_caller].contains(store_get[0])
+    let svc_rows: Vec<CallerRow> = caller_rows(idx, store_get.clone())
+    assert svc_rows.len() == 1u64 && svc_rows[0].def_id == svc_caller
+    let impl_caller: u64 = p1_find(idx, "impl_caller")
+    let impl_rows: Vec<CallerRow> = caller_rows(idx, widget_draw.clone())
+    assert impl_rows.len() == 1u64 && impl_rows[0].def_id == impl_caller
+    let imp: Vec<ImpactRow> = impact_rows(idx, store_get.clone(), 8u64)
+    assert imp.len() >= 1u64
+    let ux: str = uses_xml(idx, "Store.get")
+    assert ux.contains("found='1'")
+    assert ux.contains("in='svc_caller'")
+}
+
+test "phase1 props and spec/tests sibling naming are test-like" {
+    let lib: SourceFile = SourceFile { path: "src/lib.blood", text: "namespace demo.lib\npub fn leaf() -> u64 { 1u64 }\npub fn mid() -> u64 { leaf() }\nprop \"leaf property\" { leaf() }\ntest \"inline leaf\" { leaf() }\n" }
+    let spec: SourceFile = SourceFile { path: "src/lib_spec.blood", text: "namespace demo.lib\nprop \"spec property\" { 1u64 }\ntest \"spec sibling\" { 1u64 }\n" }
+    let tests_file: SourceFile = SourceFile { path: "src/tests.blood", text: "namespace demo.lib\ntest \"dir tests sibling\" { 1u64 }\nprop \"dir prop sibling\" { 1u64 }\n" }
+    let idx: Index = build([lib, spec, tests_file])
+    let leaf: u64 = p1_find(idx, "leaf")
+    let prop_id: u64 = p1_find(idx, "leaf property")
+    assert idx.defs[prop_id].kind == "prop"
+    let local: Vec<u64> = blood_test_plan(idx, [leaf], false)
+    let local_names: Vec<str> = Vec.new()
+    for id in local { local_names.push(idx.defs[id].name.clone()) }
+    assert local_names.contains("leaf property")
+    assert local_names.contains("inline leaf")
+    assert local_names.contains("spec property")
+    assert local_names.contains("spec sibling")
+    assert local_names.contains("dir tests sibling")
+    assert local_names.contains("dir prop sibling")
+    let all: Vec<u64> = blood_test_plan(idx, [leaf], true)
+    assert all.len() >= local.len()
+    let rt: Vec<u64> = reaching_tests(idx, [leaf])
+    let rt_names: Vec<str> = Vec.new()
+    for id in rt { rt_names.push(idx.defs[id].name.clone()) }
+    assert rt_names.contains("leaf property")
+    assert rt_names.contains("inline leaf")
+    assert blood_test_plan_note(false).contains("prop")
+    assert !blood_test_plan_note(false).contains("props excluded")
+}
+
 test "phase1 qualified cross-package calls resolve to the named package target" {
     let ws: SourceFile = SourceFile { path: "workspace.blood", text: "Workspace { members: [\"pkg/a\", \"pkg/b\"] }\n" }
     let pa: SourceFile = SourceFile { path: "pkg/a/package.blood", text: "Package {\n    name: \"a\"\n    src: \".\"\n    deps: [Dep { name: \"b\" }]\n}\n" }
@@ -256,4 +325,100 @@ test "phase1 qualified external call does not bind to a same-name local definiti
     let main_id: u64 = p1_find_path(idx, "main", "app.blood")
     assert idx.out_adj[main_id].len() == 0u64
     assert idx.external == 1u64 && idx.unresolved == 0u64
+}
+
+test "phase1 non-call refs resolve to defs and add graph edges and sites" {
+    let src: str = "namespace demo.nc\npub const LIMIT: u64 = 10u64\nfn secret() -> u64 { 1u64 }\nstruct Widget { pub count: u64, label: str }\nenum Mode { Fast, Slow }\nfn use_all(w: Widget, m: Mode) -> u64 {\n    let f: u64 = LIMIT;\n    let cb = secret;\n    let x: u64 = w.count;\n    let y: Mode = Mode.Fast;\n    0u64\n}\n"
+    let parsed: Parsed = parse_source("nc.blood", src.clone())
+    let defs: Vec<Def> = parsed.defs.clone()
+    let ns0: str = parsed.ns.clone()
+    let use_id: u64 = p1_def_id_in(defs.view_of(), "use_all")
+    assert use_id != u64.MAX
+    let refs: Vec<Ref> = Vec.new<Ref>()
+    refs.push(Ref { from: use_id, name: "LIMIT", kind: "path", line: 8u64, recv: "", qual: "LIMIT", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "secret", kind: "path", line: 9u64, recv: "", qual: "secret", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "Mode", kind: "path", line: 10u64, recv: "", qual: "Mode", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "Widget", kind: "type", line: 6u64, recv: "", qual: "", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "count", kind: "field", line: 11u64, recv: "", qual: "Widget.count", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "label", kind: "field", line: 11u64, recv: "Widget", qual: "w.label", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "Fast", kind: "variant", line: 12u64, recv: "", qual: "Mode.Fast", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "Slow", kind: "variant", line: 12u64, recv: "", qual: "Slow", span_lo: 0u64, span_hi: 0u64 })
+    refs.push(Ref { from: use_id, name: "MISSING_CONST", kind: "path", line: 12u64, recv: "", qual: "MISSING_CONST", span_lo: 0u64, span_hi: 0u64 })
+    let idx: Index = build_from_parsed([SourceFile { path: "nc.blood", text: src }], [Parsed { defs, refs, ns: ns0, exact: true }])
+    let limit_id: u64 = p1_find(idx, "LIMIT")
+    let secret_id: u64 = p1_find(idx, "secret")
+    let widget_id: u64 = p1_find(idx, "Widget")
+    let count_id: u64 = p1_find(idx, "Widget.count")
+    let label_id: u64 = p1_find(idx, "Widget.label")
+    let mode_id: u64 = p1_find(idx, "Mode")
+    let fast_id: u64 = p1_find(idx, "Mode.Fast")
+    let slow_id: u64 = p1_find(idx, "Mode.Slow")
+    assert limit_id != u64.MAX && secret_id != u64.MAX && widget_id != u64.MAX
+    assert count_id != u64.MAX && label_id != u64.MAX && mode_id != u64.MAX
+    assert fast_id != u64.MAX && slow_id != u64.MAX
+    let out: Vec<u64> = idx.out_adj[use_id]
+    assert out.contains(limit_id)
+    assert out.contains(secret_id)
+    assert out.contains(widget_id)
+    assert out.contains(mode_id)
+    assert out.contains(count_id)
+    assert out.contains(label_id)
+    assert out.contains(fast_id)
+    assert out.contains(slow_id)
+    assert idx.unresolved == 0u64 && idx.external == 0u64 && idx.ambiguous == 0u64
+    let dead: Vec<u64> = dead_defs(idx)
+    assert !dead.contains(secret_id)
+    let rows: Vec<CallerRow> = caller_rows(idx, [secret_id])
+    assert rows.len() == 1u64 && rows[0].def_id == use_id
+    let saw_path: bool = false
+    let saw_field: bool = false
+    let saw_variant: bool = false
+    let saw_type: bool = false
+    for s in idx.sites {
+        if s.from != use_id { continue }
+        if s.kind == "path" && s.prov == "path" { saw_path = true }
+        if s.kind == "field" && s.prov == "field" { saw_field = true }
+        if s.kind == "variant" && s.prov == "variant" { saw_variant = true }
+        if s.kind == "type" && s.prov == "type" { saw_type = true }
+    }
+    assert saw_path && saw_field && saw_variant && saw_type
+}
+
+test "phase1 package dependency gating blocks undeclared cross-package symbols" {
+    let plib: SourceFile = SourceFile { path: "lib/package.blood", text: "Package { name: \"lib\" src: \".\" }\n" }
+    let pother: SourceFile = SourceFile { path: "other/package.blood", text: "Package { name: \"other\" src: \".\" }\n" }
+    let pok: SourceFile = SourceFile { path: "ok/package.blood", text: "Package { name: \"ok\" src: \".\" deps: [Dep { name: \"lib\" }] }\n" }
+    let pbad: SourceFile = SourceFile { path: "bad/package.blood", text: "Package { name: \"bad\" src: \".\" }\n" }
+    let lib_src: SourceFile = SourceFile { path: "lib/shared.blood", text: "namespace lib.ns\npub const MARK: u64 = 1u64\npub fn shared() -> u64 { 1u64 }\n" }
+    let other_src: SourceFile = SourceFile { path: "other/shared.blood", text: "namespace other.ns\npub const MARK: u64 = 2u64\npub fn shared() -> u64 { 2u64 }\n" }
+    let ok_src: SourceFile = SourceFile { path: "ok/app.blood", text: "namespace ok.app\npub fn ok_local() -> u64 { 1u64 }\npub fn ok_caller() -> u64 { shared() + ok_local() }\npub fn ok_path() -> u64 { MARK }\n" }
+    let bad_src: SourceFile = SourceFile { path: "bad/app.blood", text: "namespace bad.app\npub fn bad_local() -> u64 { 1u64 }\npub fn bad_caller() -> u64 { shared() + bad_local() }\npub fn bad_path() -> u64 { MARK }\n" }
+    let idx: Index = build([plib, pother, pok, pbad, lib_src, other_src, ok_src, bad_src])
+    let ok_caller: u64 = p1_find_path(idx, "ok_caller", "ok/app.blood")
+    let bad_caller: u64 = p1_find_path(idx, "bad_caller", "bad/app.blood")
+    let ok_path: u64 = p1_find_path(idx, "ok_path", "ok/app.blood")
+    let bad_path: u64 = p1_find_path(idx, "bad_path", "bad/app.blood")
+    let ok_local: u64 = p1_find_path(idx, "ok_local", "ok/app.blood")
+    let bad_local: u64 = p1_find_path(idx, "bad_local", "bad/app.blood")
+    let lib_shared: u64 = p1_find_path(idx, "shared", "lib/shared.blood")
+    let other_shared: u64 = p1_find_path(idx, "shared", "other/shared.blood")
+    let lib_mark: u64 = p1_find_path(idx, "MARK", "lib/shared.blood")
+    let other_mark: u64 = p1_find_path(idx, "MARK", "other/shared.blood")
+    assert ok_caller != u64.MAX && bad_caller != u64.MAX && lib_shared != u64.MAX && other_shared != u64.MAX
+    assert ok_path != u64.MAX && bad_path != u64.MAX && lib_mark != u64.MAX && other_mark != u64.MAX
+    let ok_out: Vec<u64> = idx.out_adj[ok_caller]
+    assert ok_out.contains(lib_shared)
+    assert !ok_out.contains(other_shared)
+    assert ok_out.contains(ok_local)
+    let bad_out: Vec<u64> = idx.out_adj[bad_caller]
+    assert bad_out.contains(bad_local)
+    assert !bad_out.contains(lib_shared)
+    assert !bad_out.contains(other_shared)
+    let ok_path_out: Vec<u64> = idx.out_adj[ok_path]
+    assert ok_path_out.contains(lib_mark)
+    assert !ok_path_out.contains(other_mark)
+    let bad_path_out: Vec<u64> = idx.out_adj[bad_path]
+    assert !bad_path_out.contains(lib_mark)
+    assert !bad_path_out.contains(other_mark)
+    assert idx.unresolved == 1u64 && idx.external == 0u64 && idx.ambiguous == 0u64
 }

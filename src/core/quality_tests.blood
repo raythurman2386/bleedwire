@@ -34,6 +34,14 @@ test "history: quality snapshot has stable keys, collision suffix, and metrics" 
     assert snap == again
 }
 
+test "history: props mark reaching definitions as tested in quality snapshots" {
+    let a: str = "pub fn target() -> u64 { 1u64 }\nprop \"target prop\" { target() }\npub fn untested() -> u64 { 2u64 }\n"
+    let idx: Index = build([SourceFile { path: "src/a.blood", text: a }])
+    let snap: str = quality_snapshot_json(idx)
+    assert snap.contains("\"name\":\"target\",\"lines\":1,\"approx_cc\":0,\"fan_in\":1,\"fan_out\":0,\"has_test\":1")
+    assert snap.contains("\"name\":\"untested\",\"lines\":1,\"approx_cc\":0,\"fan_in\":0,\"fan_out\":0,\"has_test\":0")
+}
+
 test "history: quality delta reports increased metrics and has_test regression, not new defs" {
     let base_idx: Index = hist_test_base_index()
     let cur_idx: Index = hist_test_cur_index()

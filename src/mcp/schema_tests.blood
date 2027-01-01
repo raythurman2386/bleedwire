@@ -11,7 +11,7 @@ test "mcp tools/list advertises the bleedwire tool surface" {
     let tools: std.json.Value = v.get("result")?.get("tools")?
     let names: Vec<str> = Vec.new()
     let len: u64 = tools.len()
-    assert len == 38u64
+    assert len == 42u64
     for i in 0..len {
         let tool: std.json.Value = tools.at(i)?
         let name_val: std.json.Value = tool.get("name")?
@@ -25,8 +25,19 @@ test "mcp tools/list advertises the bleedwire tool surface" {
         assert schema.get("type")? == std.json.Value.Str { value: "object" }
         assert schema.get("properties")? is std.json.Value.Object { .. }
         assert schema.get("required")? is std.json.Value.List { .. }
+        let annotations: std.json.Value = tool.get("annotations")?
+        assert annotations.get("readOnlyHint")? == std.json.Value.Bool { value: true }
+        let props: std.json.Value = schema.get("properties")?
+        assert props.get("offset")? is std.json.Value.Object { .. }
+        assert props.get("limit")? is std.json.Value.Object { .. }
+        assert props.get("max_tokens")? is std.json.Value.Object { .. }
     }
-    for expected in ["bleedwire_map", "bleedwire_defs", "bleedwire_callers", "bleedwire_callees", "bleedwire_impact", "bleedwire_for", "bleedwire_grep", "bleedwire_dead_code", "bleedwire_test_gate", "bleedwire_expand", "bleedwire_outline", "bleedwire_tree", "bleedwire_path", "bleedwire_connect", "bleedwire_around", "bleedwire_uses", "bleedwire_exemplar", "bleedwire_pack_task", "bleedwire_metrics", "bleedwire_quality_panel", "bleedwire_affected", "bleedwire_from_trace", "bleedwire_deps", "bleedwire_external_surface", "bleedwire_graph_query", "bleedwire_clones", "bleedwire_pack_signatures", "bleedwire_skeleton", "bleedwire_slice", "bleedwire_arch", "bleedwire_pack_task_budget", "bleedwire_recall", "bleedwire_lego", "bleedwire_doc_drift", "bleedwire_detail", "bleedwire_explain_rank", "bleedwire_edit_check_strong", "bleedwire_edit_safety"] {
+    assert !resp.contains("\"type\":\"number\"")
+    assert resp.contains("\"type\":\"integer\"")
+    assert resp.contains("\"all_reaching\":{\"type\":\"boolean\"")
+    assert resp.contains("\"baseline\":{\"type\":\"string\"")
+    assert resp.contains("\"description\":\"Baseline snapshot JSON text produced by bleedwire_quality_snapshot.\"")
+    for expected in ["bleedwire_map", "bleedwire_defs", "bleedwire_callers", "bleedwire_callees", "bleedwire_impact", "bleedwire_for", "bleedwire_grep", "bleedwire_dead_code", "bleedwire_test_gate", "bleedwire_expand", "bleedwire_outline", "bleedwire_tree", "bleedwire_path", "bleedwire_connect", "bleedwire_around", "bleedwire_uses", "bleedwire_exemplar", "bleedwire_pack_task", "bleedwire_metrics", "bleedwire_quality_panel", "bleedwire_quality_snapshot", "bleedwire_quality_delta", "bleedwire_affected", "bleedwire_from_trace", "bleedwire_deps", "bleedwire_external_surface", "bleedwire_graph_query", "bleedwire_clones", "bleedwire_pack_signatures", "bleedwire_skeleton", "bleedwire_slice", "bleedwire_arch", "bleedwire_pack_task_budget", "bleedwire_recall", "bleedwire_lego", "bleedwire_doc_drift", "bleedwire_detail", "bleedwire_explain_rank", "bleedwire_edit_check_strong", "bleedwire_edit_safety", "bleedwire_skipped", "bleedwire_doctor"] {
         assert names.contains(expected)
     }
 }
@@ -77,6 +88,20 @@ test "mcp tools/call validates arguments for pure query verbs" {
     assert mcp_test_is_error(bad_json_metrics)?
     let bad_json_qp: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"json\":[]}")
     assert mcp_test_is_error(bad_json_qp)?
+
+    let gate_bad_all: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"target\",\"all_reaching\":\"yes\"}")
+    assert mcp_test_is_error(gate_bad_all)?
+    assert mcp_test_content_text(gate_bad_all)?.contains("all_reaching")
+
+    let qs_bad_json: str = mcp_test_call(idx, "bleedwire_quality_snapshot", "{\"json\":\"yes\"}")
+    assert mcp_test_is_error(qs_bad_json)?
+    let qd_missing: str = mcp_test_call(idx, "bleedwire_quality_delta", "{}")
+    assert mcp_test_is_error(qd_missing)?
+    assert mcp_test_content_text(qd_missing)?.contains("baseline")
+    let qd_bad_type: str = mcp_test_call(idx, "bleedwire_quality_delta", "{\"baseline\":5}")
+    assert mcp_test_is_error(qd_bad_type)?
+    let qd_bad_json: str = mcp_test_call(idx, "bleedwire_quality_delta", "{\"baseline\":\"{}\",\"json\":\"yes\"}")
+    assert mcp_test_is_error(qd_bad_json)?
 }
 
 test "mcp tools/call validates arguments for extended verbs" {
@@ -143,6 +168,11 @@ test "mcp tools/call validates arguments for extended verbs" {
 
     let dt_missing: str = mcp_test_call(idx, "bleedwire_detail", "{}")
     assert mcp_test_is_error(dt_missing)?
+    let dt_missing_def: str = mcp_test_call(idx, "bleedwire_detail", "{\"name\":\"nope_xyz\"}")
+    assert mcp_test_is_error(dt_missing_def)?
+    assert mcp_test_content_text(dt_missing_def)? == "no definition matches 'nope_xyz'"
+    let dt_missing_def_json: str = mcp_test_call(idx, "bleedwire_detail", "{\"name\":\"nope_xyz\",\"json\":true}")
+    assert mcp_test_is_error(dt_missing_def_json)?
     let dt_bad: str = mcp_test_call(idx, "bleedwire_detail", "{\"name\":\"compute\",\"level\":\"x\"}")
     assert mcp_test_is_error(dt_bad)?
 
@@ -152,6 +182,10 @@ test "mcp tools/call validates arguments for extended verbs" {
     assert mcp_test_is_error(er_bad_k)?
     let er_default: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\"}")
     assert !mcp_test_is_error(er_default)?
+    assert mcp_test_content_text(er_default)?.contains("top_k='10'")
+    let er_zero: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\",\"top_k\":0}")
+    assert !mcp_test_is_error(er_zero)?
+    assert mcp_test_content_text(er_zero)?.contains("top_k='10'")
 
     let ec_missing_arg: str = mcp_test_call(idx, "bleedwire_edit_check_strong", "{}")
     assert mcp_test_is_error(ec_missing_arg)?

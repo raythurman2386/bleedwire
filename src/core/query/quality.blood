@@ -263,13 +263,139 @@ priv fn q_path_suffix_match(def_path: str, wanted: str) -> bool {
     false
 }
 
+priv fn q_path_under(path: str, dir: str) -> bool {
+    if dir.len() == 0u64 { return true }
+    if path.len() < dir.len() { return false }
+    let k: u64 = 0u64
+    while k < dir.len() {
+        if path.byte(k) != dir.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+priv fn q_base_name(path: str) -> str {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i + 1u64 }
+        i += 1u64
+    }
+    path[last..path.len()].clone()
+}
+
+priv fn q_dir_prefix(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i; found = true }
+        i += 1u64
+    }
+    if !found { return "" }
+    path[0u64..last + 1u64].clone()
+}
+
+priv fn q_trim_trailing_slash(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == '/' { n -= 1u64 }
+    if n == s.len() { s.clone() } else { s[0u64..n].clone() }
+}
+
+priv fn q_list_contains(xs: Vec<str>, s: str) -> bool {
+    for e in xs {
+        if e == s { return true }
+    }
+    false
+}
+
+/// Nearest declared manifest package index for `path`, or `u64.MAX` when unowned.
+priv fn q_manifest_pkg_index(path: str, pkgs: [ManifestPackage]) -> u64 {
+    let found: bool = false
+    let best_len: u64 = 0u64
+    let best: u64 = u64.MAX
+    let pi: u64 = 0u64
+    while pi < pkgs.len() {
+        let p: ManifestPackage = pkgs[pi]
+        if q_path_under(path, p.dir) {
+            if !found || p.dir.len() > best_len {
+                found = true
+                best_len = p.dir.len()
+                best = pi
+            }
+        }
+        pi += 1u64
+    }
+    best
+}
+
+/// Defs selected by a `package.blood` / `workspace.blood` manifest path suffix or a declared
+/// package directory. Deterministic: package membership is the nearest-manifest ownership rule
+/// used by the index; workspace membership is the workspace manifest's directory prefix.
+priv fn q_manifest_affected_ids(idx: Index, wanted: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let minfo: ManifestInfo = manifest_info(idx)
+    let pkgs: [ManifestPackage] = minfo.packages.view_of()
+    let pkg_sel: Vec<bool> = Vec.filled(pkgs.len(), false)
+    let wanted_dir: str = q_trim_trailing_slash(wanted.clone())
+    let mut_any_pkg: bool = false
+    for pi in 0..pkgs.len() {
+        let p: ManifestPackage = pkgs[pi]
+        let mut_hit: bool = false
+        if q_path_suffix_match(p.path, wanted) { mut_hit = true }
+        if wanted_dir.len() > 0u64 {
+            let pd: str = q_trim_trailing_slash(p.dir.clone())
+            if pd.len() > 0u64 && (wanted_dir == pd || q_path_suffix_match(pd, wanted_dir)) {
+                mut_hit = true
+            }
+        }
+        if mut_hit {
+            pkg_sel[pi] = true
+            mut_any_pkg = true
+        }
+    }
+    let ws_dirs: Vec<str> = Vec.new()
+    for f in idx.files {
+        if is_manifest_path(f.path) && q_base_name(f.path) == "workspace.blood"
+            && q_path_suffix_match(f.path, wanted) {
+            let d: str = q_dir_prefix(f.path.clone())
+            if !q_list_contains(ws_dirs, d.clone()) { ws_dirs.push(d) }
+        }
+    }
+    if !mut_any_pkg && ws_dirs.len() == 0u64 { return out }
+    for i in 0..idx.defs.len() {
+        let dp: str = idx.defs[i].path.clone()
+        let mut_hit: bool = false
+        if mut_any_pkg {
+            let owner: u64 = q_manifest_pkg_index(dp.clone(), pkgs)
+            if owner != u64.MAX && pkg_sel[owner] { mut_hit = true }
+        }
+        if !mut_hit && ws_dirs.len() > 0u64 {
+            for wd in ws_dirs {
+                if q_path_under(dp, wd) { mut_hit = true }
+            }
+        }
+        if mut_hit { out.push(i) }
+    }
+    out
+}
+
+priv fn q_affected_ids(idx: Index, wanted: str) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if q_path_suffix_match(idx.defs[i].path, wanted) { ids.push(i) }
+    }
+    let extra: Vec<u64> = q_manifest_affected_ids(idx, wanted)
+    for id in extra {
+        if !q_contains_u64(ids, id) { ids.push(id) }
+    }
+    ids
+}
+
 /// Defs in files matching a path suffix plus their reaching tests, as XML.
 pub fn affected_xml(idx: Index, path: str) -> str {
     let wanted: str = q_norm_rel(path.trim().clone())
-    let ids: Vec<u64> = Vec.new()
-    for i in 0..idx.defs.len() {
-        if q_path_suffix_match(idx.defs[i].path.clone(), wanted) { ids.push(i) }
-    }
+    let ids: Vec<u64> = q_affected_ids(idx, wanted)
     let ordered: Vec<u64> = source_order(idx, ids.clone())
     let tests: Vec<u64> = if ordered.len() > 0u64 { reaching_tests(idx, ordered.clone()) } else { Vec.new<u64>() }
     let ordered_tests: Vec<u64> = source_order(idx, tests)
@@ -291,10 +417,7 @@ pub fn affected_xml(idx: Index, path: str) -> str {
 /// Defs in files matching a path suffix plus their reaching tests, as JSON.
 pub fn affected_json(idx: Index, path: str) -> str {
     let wanted: str = q_norm_rel(path.trim().clone())
-    let ids: Vec<u64> = Vec.new()
-    for i in 0..idx.defs.len() {
-        if q_path_suffix_match(idx.defs[i].path.clone(), wanted) { ids.push(i) }
-    }
+    let ids: Vec<u64> = q_affected_ids(idx, wanted)
     let ordered: Vec<u64> = source_order(idx, ids.clone())
     let tests: Vec<u64> = if ordered.len() > 0u64 { reaching_tests(idx, ordered.clone()) } else { Vec.new<u64>() }
     let ordered_tests: Vec<u64> = source_order(idx, tests)

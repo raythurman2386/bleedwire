@@ -25,6 +25,31 @@ test "mcp initialize negotiates protocol version and declares tools capability" 
     let resp_bad: str = handle_request(idx, req_bad) ?? ""
     let vb: std.json.Value = std.json.decode<std.json.Value>(resp_bad)?
     assert vb.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+
+    let req_supported: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+    let resp_supported: str = handle_request(idx, req_supported) ?? ""
+    let vs: std.json.Value = std.json.decode<std.json.Value>(resp_supported)?
+    assert vs.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+}
+
+test "mcp initialize falls back to default for unknown protocol versions" {
+    let idx: Index = mcp_test_index()
+    let req_unknown: str = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}"
+    let resp_unknown: str = handle_request(idx, req_unknown) ?? ""
+    let vu: std.json.Value = std.json.decode<std.json.Value>(resp_unknown)?
+    assert vu.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+    assert vu.get("result")?.get("capabilities")?.get("tools")? == std.json.decode<std.json.Value>("{}")?
+    assert vu.get("result")?.get("serverInfo")?.get("name")? == std.json.Value.Str { value: "bleedwire" }
+
+    let req_old: str = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+    let resp_old: str = handle_request(idx, req_old) ?? ""
+    let vo: std.json.Value = std.json.decode<std.json.Value>(resp_old)?
+    assert vo.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
+
+    let req_empty: str = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"\"}}"
+    let resp_empty: str = handle_request(idx, req_empty) ?? ""
+    let ve: std.json.Value = std.json.decode<std.json.Value>(resp_empty)?
+    assert ve.get("result")?.get("protocolVersion")? == std.json.Value.Str { value: "2025-03-26" }
 }
 
 test "mcp ping, shutdown, exit and notifications" {
@@ -127,7 +152,10 @@ test "mcp serve answers pipelined lines, flushes final line, and stops on exit" 
         assert v1.get("id")? == std.json.Value.Null
         assert v1.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32700")?
         let v2: std.json.Value = std.json.decode<std.json.Value>(lines[2])?
-        assert v2.get("result")?.get("tools")?.len() >= 10u64
+        let tools_val: std.json.Value = v2.get("result")?.get("tools")?
+        assert tools_val.len() == 42u64
+        let first_tool: std.json.Value = tools_val.at(0)?
+        assert first_tool.get("annotations")?.get("readOnlyHint")? == std.json.Value.Bool { value: true }
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
     provide { std.sys.Stdio.Capture } {
@@ -180,4 +208,29 @@ test "mcp serve bounds line size, strips CRLF, and rejects invalid UTF-8" {
         let v: std.json.Value = std.json.decode<std.json.Value>(out.trim_end().clone())?
         assert v.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32700")?
     }
+}
+
+test "mcp tools/list supports cursor/limit pagination and rejects bad cursors" {
+    let idx: Index = mcp_test_index()
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{\"limit\":10}}"
+    let r1: str = handle_request(idx, req) ?? ""
+    let v1: std.json.Value = std.json.decode<std.json.Value>(r1)?
+    assert v1.get("result")?.get("tools")?.len() == 10u64
+    assert v1.get("result")?.get("nextCursor")? == std.json.Value.Str { value: "10" }
+    let req2: str = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/list\",\"params\":{\"cursor\":\"10\",\"limit\":10}}"
+    let r2: str = handle_request(idx, req2) ?? ""
+    let v2: std.json.Value = std.json.decode<std.json.Value>(r2)?
+    assert v2.get("result")?.get("tools")?.len() == 10u64
+    assert v2.get("result")?.get("nextCursor")? == std.json.Value.Str { value: "20" }
+    let req3: str = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/list\",\"params\":{\"cursor\":\"30\",\"limit\":20}}"
+    let r3: str = handle_request(idx, req3) ?? ""
+    let v3: std.json.Value = std.json.decode<std.json.Value>(r3)?
+    assert v3.get("result")?.get("tools")?.len() == 12u64
+    assert !r3.contains("nextCursor")
+    let bad: str = handle_request(idx, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/list\",\"params\":{\"cursor\":\"nope\"}}") ?? ""
+    let vb: std.json.Value = std.json.decode<std.json.Value>(bad)?
+    assert vb.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32602")?
+    let badl: str = handle_request(idx, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/list\",\"params\":{\"limit\":0}}") ?? ""
+    let vl: std.json.Value = std.json.decode<std.json.Value>(badl)?
+    assert vl.get("error")?.get("code")? == std.json.decode<std.json.Value>("-32602")?
 }

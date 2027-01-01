@@ -34,24 +34,29 @@ features.
   disabled. Pass `--no-cache` or set `BLEEDWIRE_NO_CACHE=1` for cache-free runs.
 - **What is cached:** per-file parse results only (`Parsed`: namespace, exact flag, defs with
   spans/docs/sigs/attrs, refs). Cache key is BLAKE3 over format version, parser mode
-  (`exact-first+m0-fallback`), source path, and source content (length-prefixed). Layout:
+  (`exact-first+m0-fallback/v2`), source path, and source content (length-prefixed). Layout:
   `<root>/v1/parse/<first 2 hex>/<64 hex>.cache`. `package.blood` / `workspace.blood`
   manifests are read by the manifest reader each run and never stored in the parse cache;
 graph/resolution/rank results are never cached.
 - **Format and safety:** magic `bleedwire.parse-cache/v1\n`, strict length-prefixed UTF-8
   text encoding with bounded item counts (`CACHE_MAX_ITEMS = 1,000,000`); a decoder rejects
-  bad magic, truncation, trailing bytes, malformed numbers/lengths/bools/counts. Corrupt or
-  unreadable entries return `None`, count as `load_errors`, are reparsed, and are rewritten
+  bad magic, truncation, trailing bytes, malformed numbers/lengths/bools/counts, and semantic
+  inconsistencies such as an out-of-range `Ref.from` or inconsistent line/span ranges. A cached
+  `Def.path` that disagrees with the requested source path is also rejected. Corrupt, invalid,
+  or unreadable entries return `None`, count as `load_errors`, are reparsed, and are rewritten
   (self-heal). Stores are best-effort atomic writes (`Fs.write_atomic`) after
   `make_dir_all`; write failures silently leave the cache entry absent.
 - **Stats:** `--cache-stats` writes one line to stderr after loading:
-  `bleedwire: cache enabled=1 hits=<n> misses=<n> stores=<n> load_errors=<n>`
+  `bleedwire: cache enabled=1 hits=<n> misses=<n> stores=<n> load_errors=<n> evicted=<n>`
   (`enabled=0` when disabled). `hits + misses` covers non-manifest source files when a cache
-  root is active; manifests and excluded/skipped files are not counted.
+  root is active; manifests and excluded/skipped files are not counted; `evicted` counts files
+  removed by `--cache-max-bytes`/`--cache-max-entries` during that run.
 - **Determinism:** cached runs and `--no-cache` runs produce byte-identical stdout.
-- **No pruning or parallel parse yet:** old entries accumulate under the cache root until
-  removed manually; there is no `--cache-prune`, size limit, manifest/graph cache, or parallel
-  crawler. `v1` entries from a different format version/parser mode simply become misses.
+- **Pruning and limits:** `--cache-prune` removes only `<cache_root>/v1` and reports removed
+  files. `--cache-max-bytes=N` and `--cache-max-entries=N` enforce caps under `<cache_root>/v1`
+  after cache load/store by evicting oldest-mtime entries first (path tie-break); `0` disables
+  the corresponding cap. There is still no manifest/graph cache or parallel crawler. `v1`
+  entries from a different parser mode simply become misses.
 
 ### CLI knobs
 
@@ -62,7 +67,14 @@ graph/resolution/rank results are never cached.
 | `--top-k=N` | `200` | Map rows; `200` also acts as the unset sentinel for `--for` (25), `--exemplar` (10), `--hotspots`/`--cochange` (20), `--explain-rank` (10); `--recall`/`--lego` map 200→0→renderer default 10. |
 | `--depth=N` | `64` | `--impact` depth; `--detail` level (sentinel `64` → level `1`; `0`/`1`/`2`). |
 | `--max-bytes=N` | `0` → `16000` | `--pack-task` v2 byte budget (`0` = default 16000). |
-| `--max-tokens=N` | `0` (off) | Shapes `map` and `--for` only: byte ceiling `floor(N*23/10)`, whole-row omission; exit `3` when rows withheld or `over_ceiling='1'`. Ignored by other modes/`--pack-task`/`--batch`/`--mcp`. |
+| `--max-tokens=N` | `0` (off) | Universal row-level budget for single-shot query verbs: byte ceiling `floor(N*23/10)`, whole-row omission, metadata `est_tokens`/`max_tokens`/`fit_bytes`/`shown`/`withheld`/`total`/`over_ceiling`; exit `3` when rows withheld or `over_ceiling='1'`. Ignored by `--pack-task`/`--batch`; MCP tools take per-call `max_tokens`. |
+| `--offset=N` | `0` | Row offset for universal pagination. |
+| `--limit=N` | `0` (all) | Row limit for universal pagination. |
+| `--max-file-size=N` | `0` (unlimited) | Skip source files larger than N bytes (`too-large`); manifests still load. |
+| `--no-ignore` | off | Disable root/per-directory `.gitignore` and `.ignore` filtering in the crawl. |
+| `--cache-prune` | off | Remove only `<cache_root>/v1` and report counts (`bleedwire.cache-prune/v1`). |
+| `--cache-max-bytes=N` | `0` (off) | Evict oldest-mtime entries under `<cache_root>/v1` until total bytes <= N. |
+| `--cache-max-entries=N` | `0` (off) | Evict entries until at most N cache files remain under `<cache_root>/v1`. |
 | `--all-reaching` | off | `--test-gate` planner: transitive reverse-call reachability in addition to sibling tests. |
 | `--docs-dir=DIR` | none | `--recall` corpus root for `.md`/`.txt`/`.markdown` files. |
 | `--cache=DIR` | env default | Parse-cache root; non-empty required; explicit flag overrides default and `BLEEDWIRE_NO_CACHE`. |
@@ -71,6 +83,7 @@ graph/resolution/rank results are never cached.
 | `--json` / `--json-output` | off | JSON mirror. |
 | `--apply` / `--dry-run` | dry-run | Last flag wins; only edit verbs use `--apply`. |
 | `--force` | off | Only `--safe-delete` uses it (skip direct-caller refusal). |
+| `--verify[=parse\|check\|test\|all]` | `parse` | With `--apply`, post-write content/parse check and optional `blood check`/`blood test` gates (`write-verify-failed` on failure). |
 | `--edit-payload=FILE\|-` | none | Payload source for edit verbs; `-` reads stdin; missing/unreadable file → `missing-payload` (not empty). |
 | `--batch=FILE` | none | Batch query file; overrides query mode after index load. |
 | `--mcp` | off | Serve MCP over stdio; overrides batch/query mode after index load (`--skipped` returns first). |
@@ -83,13 +96,14 @@ Invalid/missing numeric values silently fall back to the knob's default; unknown
 Compiled in and not configurable in `0.1.0` (source in parentheses):
 
 - Only files ending `.blood` are indexed (`src/host/crawl.blood`). Manifests (`package.blood`,
-  `workspace.blood`) are read as data and contribute no symbols; the package/workspace
-  manifests declare the workspace members and capabilities.
-- Skipped directory names: any starting with `.`, plus `target`, `build`, `dist`, `out`
-  (`build` reason), `node_modules`, `vendor` (`vendor`), `__pycache__` (`cache`)
-  (`src/host/crawl.blood`). There is no `.gitignore`/`.ignore` parsing and no opt-out flag yet.
-  Unreadable/invalid-UTF-8 source files are skipped with reason `unreadable` and disclosed by
-  `--skipped`.
+  `workspace.blood`) are read as data and contribute no symbols; root workspace members scope
+  the crawl, and package/workspace manifests drive ownership/dependency tiers.
+- Default crawl skips hidden dirs plus `target`, `build`, `dist`, `out` (`build`),
+  `node_modules`/`vendor` (`vendor`), `__pycache__` (`cache`); root `workspace.blood` can
+  include explicit `vendor/...` members. `.gitignore` and `.ignore` rules (including backslash
+  escapes) are honored unless `--no-ignore` (`ignored` reason); non-member files are
+  `non-member`, oversized sources `too-large`, unreadable/UTF-8 failures `unreadable` (all
+  disclosed by `--skipped`). Max file size is `--max-file-size=N`.
 - Resolution: tiered heuristic (same file → namespace → owner type → package/workspace →
   all), candidate fan-out cap `MAX_FANOUT = 16` (`capped=` disclosure), weighted edges
   (`weight = 1/limit` for multi-candidate refs, provenance `call`/`dot`/`final-segment`/`impl`/
@@ -107,7 +121,7 @@ Compiled in and not configurable in `0.1.0` (source in parentheses):
 - Shaping/analysis defaults: `--clones` min body lines `4`; `--pack-signatures` top-k `50`;
   `--slice` shows at most `120` matching lines; `--recall`/`--lego` default `10` rows;
   `--explain-rank` default top-k `10`; edit diff preview cap `80` changed lines (`EV_DIFF_MAX_LINES`).
-- Cache: format `v1`, parser mode `exact-first+m0-fallback`, max decoded items `1,000,000`
+- Cache: format `v1`, parser mode `exact-first+m0-fallback/v2`, max decoded items `1,000,000`
   (`src/core/cache.blood`; filesystem I/O and environment root in `src/host/cache_io.blood`).
 - MCP maximum inbound line: `4194304` bytes (4 MiB) (`src/mcp/server.blood`).
 - Quality snapshot schema `bleedwire.quality/v1` (version `1`); delta schema
@@ -118,10 +132,11 @@ Compiled in and not configurable in `0.1.0` (source in parentheses):
 History verbs (`--hotspots`, `--cochange`, `--owners`, `--pr-context`) and `--doctor`'s
 `git_available` check invoke `git` from `PATH` with `git -C <PATH> ...`:
 
-- Run bleedwire from the repository root or pass the repository root as `PATH`. Indexed file
-  paths are crawl paths relative to `PATH`; `--pr-context` matches git's repo-relative changed
-  paths against those indexed paths, so a subdirectory `PATH` only matches files beneath it.
-- `--cochange=PATH` and `--owners=PATH` expect repo-relative paths (passed to git after `--`).
+- Run bleedwire from the repository root or pass any subdirectory/absolute root as `PATH`;
+  history converts git repo-relative paths to the crawler's indexed path spelling (and back to
+  `:(top,literal)` pathspecs for `--cochange`/`--owners`).
+- `--cochange=PATH` and `--owners=PATH` accept indexed path spellings (and legacy repo-relative
+  paths); `--pr-context` matches changed files in the crawl subtree.
 - `--hotspots` checks `git rev-parse --show-toplevel` from `PATH` (falling back to its parent
   when `PATH` is a file) before running `git log`.
 - `--pr-context=BASE`: empty or leading-`-` base is refused with `invalid-base` (exit `1`);
@@ -134,7 +149,7 @@ History verbs (`--hotspots`, `--cochange`, `--owners`, `--pr-context`) and `--do
 - `BLOOD_CC`: C compiler used by the Blood toolchain when building (locally `clang`).
 - `BLOOD_NO_VERDICT_CACHE=1`: forces fresh `blood test` execution by disabling the Blood test
   verdict cache.
-- `BLOOD_VERSION` (`0.0.25`) and `BLOOD_REPO` (`anomalyco/blood`): pinned in
+- `BLOOD_VERSION` (`0.0.30`) and `BLOOD_REPO` (`anomalyco/blood`): pinned in
   `.github/workflows/ci.yml` for installing the Blood toolchain.
 - `BIN`: override the binary path for `scripts/ci-smoke.sh` (default `target/bleedwire`).
 
@@ -143,9 +158,7 @@ History verbs (`--hotspots`, `--cochange`, `--owners`, `--pr-context`) and `--do
 From `docs/ROADMAP.md`; none of these exist or have any effect today:
 
 - `.bleedwirerc` project config (excludes, defaults), further `BLEEDWIRE_*` knobs.
-- Cache manifest/graph hash, prune/limit command, cache size cap, parallel parse
-  (`std.tasks`), and cold/warm perf gates.
-- `.gitignore`/`.ignore` ingestion with `--no-ignore`; explicit `--max-file-size`,
-  `--max-memory`/deadline; `--doctor` toolchain/cache/parser-vendor checks.
-- `--wrap=AGENT` config recipes, `--mcp-tools` profiles, `--help-task`, shell completions,
-  post-apply `blood check` verification, and an HTTP MCP transport.
+- Cache manifest/graph hash, parallel parse (`std.tasks`), and cold/warm perf gates.
+- `--max-memory`/deadline; `--doctor` toolchain/cache/parser-vendor diagnostics beyond index/git.
+- `--wrap=AGENT` config recipes, `--mcp-tools` profiles, `--help-task`, shell completions, and
+  an HTTP MCP transport.

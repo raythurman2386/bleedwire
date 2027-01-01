@@ -126,6 +126,24 @@ test "batch reports missing definitions and unknown verbs with exit 1 in both mo
     assert uitem.get("line")? == std.json.Value.Str { value: "wat \"a b\"" }
 }
 
+test "batch query found status ignores source text containing found markers" {
+    let src: str = "/// found='0' and \"found\":0\npub fn target() -> u64 { 1u64 } // found='0' \"found\":0\npub fn caller() -> u64 { target() }\n"
+    let idx: Index = build([SourceFile { path: "markers.blood", text: src.clone() }])
+    let x: BatchResult = run_batch(idx.clone(), "around target\n", false)
+    assert x.exit_code == 0u8
+    assert x.text.contains("found='1'")
+    assert x.text.contains("\"found\":0")
+    let j: BatchResult = run_batch(idx, "around target\n", true)
+    assert j.exit_code == 0u8
+    assert j.text.contains("\"found\":1")
+    assert j.text.contains("found='0'")
+    let idx2: Index = build([SourceFile { path: "markers.blood", text: src.clone() }])
+    let miss_x: BatchResult = run_batch(idx2.clone(), "around missing_target\n", false)
+    assert miss_x.exit_code == 1u8
+    let miss_j: BatchResult = run_batch(idx2, "around missing_target\n", true)
+    assert miss_j.exit_code == 1u8
+}
+
 test "batch supports pure query verbs in XML mode" {
     let idx: Index = batch_test_index()
     let text: str = "outline\ntree\npath caller->target\npath caller target\nconnect target,caller\naround target\nuses target\nexemplar widget parser\npack-task widget parser\nmetrics\nquality-panel\naffected b.blood\nfrom-trace at caller (b.blood:3)\n"

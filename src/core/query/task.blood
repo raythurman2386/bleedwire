@@ -12,7 +12,7 @@ pub fn exemplar_xml(idx: Index, task: str, k: u64) -> str {
     let items: Vec<RankItem> = Vec.new()
     for i in 0..idx.defs.len() {
         let d: Def = idx.defs[i]
-        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        if !is_printable_kind(d.kind) || is_test_kind(d.kind) { continue }
         let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
         items.push(RankItem { key, id: i })
     }
@@ -44,7 +44,7 @@ pub fn exemplar_json(idx: Index, task: str, k: u64) -> str {
     let items: Vec<RankItem> = Vec.new()
     for i in 0..idx.defs.len() {
         let d: Def = idx.defs[i]
-        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        if !is_printable_kind(d.kind) || is_test_kind(d.kind) { continue }
         let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
         items.push(RankItem { key, id: i })
     }
@@ -168,7 +168,7 @@ priv fn q_pack_plan(idx: Index, task: str, max_bytes: u64, json_mode: bool) -> (
     let items: Vec<RankItem> = Vec.new()
     for i in 0..idx.defs.len() {
         let d: Def = idx.defs[i]
-        if !is_printable_kind(d.kind) || d.kind == "test" { continue }
+        if !is_printable_kind(d.kind) || is_test_kind(d.kind) { continue }
         let key: u64 = if scores[i] > 0.0f64 { u64.MAX - score_key(scores[i]) } else { u64.MAX }
         items.push(RankItem { key, id: i })
     }
