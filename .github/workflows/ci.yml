@@ -234,3 +234,9 @@ jobs:
 
       - name: Portable smoke script
         run: bash scripts/ci-smoke.sh
+
+      - name: Held-out Blood eval suite
+        run: bash scripts/eval.sh
+
+      - name: Benchmark regression gates
+        run: bash scripts/bench.sh

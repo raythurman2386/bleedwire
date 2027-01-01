@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Currency types, fixed-point Money value object, and formatting utilities.
+namespace money
+
+@derive(Copy)
+pub enum Currency {
+    Usd,
+    Eur,
+    Gbp,
+}
+
+pub enum MoneyError {
+    CurrencyMismatch,
+    NegativeAmount,
+    Overflow,
+}
+
+/// Auditable values emit a compact tag for settlement logs.
+pub trait Auditable {
+    fn audit_tag(item: Self) -> str
+}
+
+/// Fixed-point monetary amount stored in integer minor units (cents).
+@derive(Copy)
+pub struct Money {
+    pub cents: i64,
+    pub currency: Currency,
+}
+
+/// Compare two currency discriminants for equality.
+pub fn same_currency(a: Currency, b: Currency) -> bool {
+    match a {
+        Currency.Usd => match b { Currency.Usd => true, _ => false },
+        Currency.Eur => match b { Currency.Eur => true, _ => false },
+        Currency.Gbp => match b { Currency.Gbp => true, _ => false },
+    }
+}
+
+/// Render a 3-letter ISO currency code string.
+pub fn currency_code(c: Currency) -> str {
+    match c {
+        Currency.Usd => "USD",
+        Currency.Eur => "EUR",
+        Currency.Gbp => "GBP",
+    }
+}
+
+impl Auditable for Money {
+    fn audit_tag(item: Self) -> str {
+        "${currency_code(item.currency)}:${item.cents}"
+    }
+}
+
+/// Construct a non-negative Money value, rejecting negative minor-unit counts.
+pub fn Money.new(cents: i64, currency: Currency) -> Money fails { MoneyError } {
+    if cents < 0i64 {
+        fail MoneyError.NegativeAmount
+    }
+    Money { cents, currency }
+}
+
+/// Add two Money values of the same currency, failing on currency mismatch.
+pub fn Money.add(m: Money, other: Money) -> Money fails { MoneyError } {
+    if !same_currency(m.currency, other.currency) {
+        fail MoneyError.CurrencyMismatch
+    }
+    let sum: i64 = m.cents + other.cents
+    if sum < 0i64 {
+        fail MoneyError.Overflow
+    }
+    Money { cents: sum, currency: m.currency }
+}
+
+/// Scale a monetary amount by basis points (1 bps = 1/10000).
+pub fn Money.scale_bps(m: Money, bps: i64) -> Money {
+    let scaled: i64 = (m.cents * bps) / 10000i64
+    Money { cents: scaled, currency: m.currency }
+}
+
+/// Return true when the monetary amount is exactly zero cents.
+pub fn Money.is_zero(m: Money) -> bool {
+    m.cents == 0i64
+}
+
+/// Format an integer cent count into a human-readable decimal string like "12.05".
+pub fn format_cents(cents: i64) -> str {
+    let neg: bool = cents < 0i64
+    let abs_cents: i64 = if neg { 0i64 - cents } else { cents }
+    let whole: i64 = abs_cents / 100i64
+    let frac: i64 = abs_cents % 100i64
+    let pad: str = if frac < 10i64 { "0" } else { "" }
+    if neg {
+        "-${whole}.${pad}${frac}"
+    } else {
+        "${whole}.${pad}${frac}"
+    }
+}
+
+/// Dead helper retained from an earlier rounding prototype; intentionally unreferenced.
+priv fn legacy_round_half_up(cents: i64, unit: i64) -> i64 {
+    if unit <= 0i64 {
+        return cents
+    }
+    let half: i64 = unit / 2i64
+    ((cents + half) / unit) * unit
+}

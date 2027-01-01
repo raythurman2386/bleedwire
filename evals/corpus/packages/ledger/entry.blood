@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Ledger entry records, validation rules, and fee calculation.
+namespace ledger
+
+@derive(Copy)
+pub enum EntryKind {
+    Debit,
+    Credit,
+    Fee,
+}
+
+pub enum LedgerError {
+    InvalidEntry,
+    BalanceDrift,
+    AccountFrozen,
+}
+
+/// Single posting entry targeting a named ledger account.
+pub struct Entry {
+    pub id: u64,
+    pub account: str,
+    pub kind: EntryKind,
+    pub amount: money.Money,
+}
+
+/// Validate that a ledger entry has a non-empty account name and non-zero amount.
+pub fn validate_entry(entry: Entry) -> bool fails { LedgerError } {
+    if entry.account.len() == 0u64 {
+        fail LedgerError.InvalidEntry
+    }
+    if entry.account == "frozen" {
+        fail LedgerError.AccountFrozen
+    }
+    if entry.amount.is_zero() {
+        fail LedgerError.InvalidEntry
+    }
+    true
+}
+
+/// Compute a settlement processing fee from a monetary amount and basis-point rate.
+pub fn compute_fee(amount: money.Money, rate_bps: i64) -> money.Money {
+    if rate_bps <= 0i64 {
+        return money.Money { cents: 0i64, currency: amount.currency }
+    }
+    amount.scale_bps(rate_bps)
+}
+
+/// Deliberate local-shadowing fixture: parameter and local binding share names with
+/// `validate_entry` and `compute_fee` without calling either function.
+pub fn shadowed_demo(validate_entry: i64) -> i64 {
+    let compute_fee: i64 = validate_entry + 10i64
+    if compute_fee > 100i64 {
+        compute_fee - 100i64
+    } else {
+        compute_fee
+    }
+}
+
+/// Dead helper left behind from an obsolete audit checksum; intentionally unreferenced.
+priv fn unused_checksum(raw: u64) -> u64 {
+    let mixed: u64 = (raw * 2654435761u64) ^ (raw >> 16u64)
+    mixed % 65521u64
+}

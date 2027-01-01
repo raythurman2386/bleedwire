@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Unit tests for ledger posting, fee deduction, reconciliation, and window clamping.
+namespace ledger
+
+test "post entry applies fee and validates" {
+    let e: Entry = Entry {
+        id: 1u64,
+        account: "checking",
+        kind: EntryKind.Credit,
+        amount: money.Money { cents: 10000i64, currency: money.Currency.Usd },
+    }
+    let delta: i64 = post_entry(e, 100i64) catch { _ => 0i64 }
+    assert(delta == 9900i64)
+}
+
+test "post batch aggregates entries" {
+    let items: Vec<Entry> = Vec.new()
+    items.push(Entry {
+        id: 1u64,
+        account: "checking",
+        kind: EntryKind.Credit,
+        amount: money.Money { cents: 5000i64, currency: money.Currency.Usd },
+    })
+    items.push(Entry {
+        id: 2u64,
+        account: "checking",
+        kind: EntryKind.Debit,
+        amount: money.Money { cents: 2000i64, currency: money.Currency.Usd },
+    })
+    let total: i64 = post_batch(items.view_of(), 0i64) catch { _ => 0i64 }
+    assert(total == 3000i64)
+}
+
+test "reconcile balances formats net summary" {
+    let items: Vec<Entry> = Vec.new()
+    items.push(Entry {
+        id: 3u64,
+        account: "savings",
+        kind: EntryKind.Credit,
+        amount: money.Money { cents: 1250i64, currency: money.Currency.Usd },
+    })
+    let summary: str = reconcile_balances(items.view_of())
+    assert(summary == "net=12.50")
+}
+
+test "normalize debit window clamps range" {
+    let samples: Vec<i64> = Vec.new()
+    samples.push(-5i64)
+    samples.push(50i64)
+    samples.push(500i64)
+    let clamped: Vec<i64> = normalize_debit_window(samples.view_of(), 0i64, 100i64)
+    assert(clamped.len() == 3u64)
+    assert(clamped[0] == 0i64)
+    assert(clamped[2] == 100i64)
+}

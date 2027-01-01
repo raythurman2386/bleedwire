@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure money arithmetic and currency representation package.
+Package {
+    name: "money"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+    test_deps: []
+}

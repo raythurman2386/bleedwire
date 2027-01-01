@@ -1,0 +1,297 @@
+{
+  "schema": "bleedwire.eval-suite/v1",
+  "corpus": "evals/corpus",
+  "thresholds": {
+    "defs_precision_min": 1.0,
+    "defs_recall_min": 1.0,
+    "callers_precision_min": 1.0,
+    "callers_recall_min": 1.0,
+    "callees_precision_min": 1.0,
+    "callees_recall_min": 1.0,
+    "impact_precision_min": 1.0,
+    "impact_recall_min": 1.0,
+    "for_top1_min": 0.6,
+    "for_top3_min": 0.9,
+    "test_gate_precision_min": 1.0,
+    "test_gate_recall_min": 1.0,
+    "dead_code_precision_min": 1.0,
+    "dead_code_recall_min": 1.0,
+    "clones_precision_min": 1.0,
+    "clones_recall_min": 1.0,
+    "determinism_pass_min": 1.0
+  },
+  "defs": [
+    {
+      "id": "defs-validate-entry",
+      "symbol": "validate_entry",
+      "expected": ["validate_entry"],
+      "forbidden": ["shadowed_demo"]
+    },
+    {
+      "id": "defs-qualified-method",
+      "symbol": "Money.scale_bps",
+      "expected": ["Money.scale_bps"],
+      "forbidden": ["Money.add"]
+    },
+    {
+      "id": "defs-unqualified-method",
+      "symbol": "scale_bps",
+      "expected": ["Money.scale_bps"],
+      "forbidden": ["compute_fee"]
+    },
+    {
+      "id": "defs-cross-package-fn",
+      "symbol": "format_cents",
+      "expected": ["format_cents"],
+      "forbidden": ["currency_code"]
+    }
+  ],
+  "callers": [
+    {
+      "id": "callers-validate-entry-no-shadow",
+      "symbol": "validate_entry",
+      "expected": ["apply_fee_and_validate"],
+      "forbidden": ["shadowed_demo", "post_batch"]
+    },
+    {
+      "id": "callers-compute-fee-no-shadow",
+      "symbol": "compute_fee",
+      "expected": ["apply_fee_and_validate"],
+      "forbidden": ["shadowed_demo", "reconcile_balances"]
+    },
+    {
+      "id": "callers-format-cents-cross-pkg",
+      "symbol": "format_cents",
+      "expected": [
+        "run_settlement",
+        "reconcile_balances",
+        "format cents decimal string"
+      ],
+      "forbidden": ["post_entry", "shadowed_demo"]
+    }
+  ],
+  "callees": [
+    {
+      "id": "callees-apply-fee-and-validate",
+      "symbol": "apply_fee_and_validate",
+      "filter_kind": "fn",
+      "expected": ["validate_entry", "compute_fee"],
+      "forbidden": ["shadowed_demo", "post_entry"]
+    },
+    {
+      "id": "callees-run-settlement",
+      "symbol": "run_settlement",
+      "filter_kind": "fn",
+      "expected": [
+        "shadowed_demo",
+        "post_batch",
+        "reconcile_balances",
+        "normalize_debit_window",
+        "normalize_credit_window",
+        "format_cents"
+      ],
+      "forbidden": ["unused_checksum", "legacy_round_half_up"]
+    },
+    {
+      "id": "callees-reconcile-balances",
+      "symbol": "reconcile_balances",
+      "filter_kind": "fn",
+      "expected": ["summarize_entries", "format_cents"],
+      "forbidden": ["post_batch", "validate_entry"]
+    }
+  ],
+  "impact": [
+    {
+      "id": "impact-validate-entry-chain-no-shadow",
+      "symbol": "validate_entry",
+      "expected": [
+        "apply_fee_and_validate",
+        "post_entry",
+        "post_batch",
+        "post entry applies fee and validates",
+        "run_settlement",
+        "post batch aggregates entries",
+        "main"
+      ],
+      "forbidden": ["shadowed_demo", "reconcile_balances", "unused_checksum"]
+    },
+    {
+      "id": "impact-compute-fee-chain-no-shadow",
+      "symbol": "compute_fee",
+      "expected": [
+        "apply_fee_and_validate",
+        "post_entry",
+        "post_batch",
+        "post entry applies fee and validates",
+        "run_settlement",
+        "post batch aggregates entries",
+        "main"
+      ],
+      "forbidden": ["shadowed_demo", "format_cents", "legacy_round_half_up"]
+    }
+  ],
+  "for_retrieval": [
+    {
+      "id": "for-sym-reconcile-balances",
+      "kind": "symbol",
+      "query": "reconcile_balances",
+      "expected": ["reconcile_balances"]
+    },
+    {
+      "id": "for-sym-compute-fee",
+      "kind": "symbol",
+      "query": "compute_fee",
+      "expected": ["compute_fee"]
+    },
+    {
+      "id": "for-sym-validate-entry",
+      "kind": "symbol",
+      "query": "validate_entry",
+      "expected": ["validate_entry"]
+    },
+    {
+      "id": "for-sym-format-cents",
+      "kind": "symbol",
+      "query": "format_cents",
+      "expected": ["format_cents"]
+    },
+    {
+      "id": "for-sym-money-scale-bps",
+      "kind": "symbol",
+      "query": "Money.scale_bps",
+      "expected": ["Money.scale_bps"]
+    },
+    {
+      "id": "for-nl-format-cents",
+      "kind": "nl",
+      "query": "format integer cents decimal string",
+      "expected": ["format_cents"]
+    },
+    {
+      "id": "for-nl-reconcile-summary",
+      "kind": "nl",
+      "query": "reconcile net balance summary",
+      "expected": ["reconcile_balances"]
+    },
+    {
+      "id": "for-nl-clamp-debit-window",
+      "kind": "nl",
+      "query": "clamp window debit observations",
+      "expected": ["normalize_debit_window"]
+    },
+    {
+      "id": "for-nl-validate-frozen-entry",
+      "kind": "nl",
+      "query": "validate ledger entry frozen account",
+      "expected": ["validate_entry"]
+    },
+    {
+      "id": "for-nl-settlement-fee-bps",
+      "kind": "nl",
+      "query": "basis points settlement fee",
+      "expected": ["compute_fee", "apply_fee_and_validate"]
+    }
+  ],
+  "test_gate": [
+    {
+      "id": "test-gate-post-entry-direct",
+      "symbol": "post_entry",
+      "extra_args": [],
+      "expected_rc": 4,
+      "expected_tests": [
+        "post entry applies fee and validates",
+        "post batch aggregates entries",
+        "reconcile balances formats net summary",
+        "normalize debit window clamps range"
+      ],
+      "forbidden_tests": ["money add same currency"]
+    },
+    {
+      "id": "test-gate-validate-entry-all-reaching",
+      "symbol": "validate_entry",
+      "extra_args": ["--all-reaching"],
+      "expected_rc": 4,
+      "expected_tests": [
+        "post entry applies fee and validates",
+        "post batch aggregates entries"
+      ],
+      "forbidden_tests": [
+        "reconcile balances formats net summary",
+        "money add same currency"
+      ]
+    },
+    {
+      "id": "test-gate-format-cents",
+      "symbol": "format_cents",
+      "extra_args": [],
+      "expected_rc": 4,
+      "expected_tests": [
+        "money add same currency",
+        "money scale basis points",
+        "format cents decimal string"
+      ],
+      "forbidden_tests": ["normalize debit window clamps range"]
+    }
+  ],
+  "dead_code": {
+    "expected": ["legacy_round_half_up", "unused_checksum"],
+    "forbidden": [
+      "validate_entry",
+      "compute_fee",
+      "format_cents",
+      "post_batch",
+      "run_settlement",
+      "main"
+    ]
+  },
+  "clones": {
+    "min_lines": 6,
+    "expected_groups": [
+      ["normalize_credit_window", "normalize_debit_window"]
+    ]
+  },
+  "determinism": [
+    {
+      "id": "det-map",
+      "args": ["--top-k=20"],
+      "xml_root": "r",
+      "json_schema": "bleedwire.map/v1"
+    },
+    {
+      "id": "det-defs",
+      "args": ["--defs=validate_entry"],
+      "xml_root": "defs",
+      "json_key": "defs"
+    },
+    {
+      "id": "det-callers",
+      "args": ["--callers=validate_entry"],
+      "xml_root": "callers",
+      "json_key": "rows"
+    },
+    {
+      "id": "det-impact",
+      "args": ["--impact=validate_entry"],
+      "xml_root": "impact",
+      "json_key": "rows"
+    },
+    {
+      "id": "det-for",
+      "args": ["--for=reconcile net balance summary", "--top-k=5"],
+      "xml_root": "for",
+      "json_key": "rows"
+    },
+    {
+      "id": "det-dead-code",
+      "args": ["--dead-code"],
+      "xml_root": "dead",
+      "json_key": "dead"
+    },
+    {
+      "id": "det-clones",
+      "args": ["--clones=6"],
+      "xml_root": "clones",
+      "json_schema": "bleedwire.clones/v1"
+    }
+  ]
+}
