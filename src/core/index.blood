@@ -315,13 +315,16 @@ priv fn pkg_dep_allows(src_mpkg: u64, cand_mpkg: u64, deps: [str], cand_name: st
     str_list_contains(deps, cand_name)
 }
 
-/// Cross-package guard for one candidate: same package/declared dep match, or a local/namespace/
+/// Cross-package guard for one candidate: private/non-pub symbols are never visible across
+/// declared package boundaries; otherwise same package/declared dep match, or a local/namespace/
 /// receiver-owner/qualified-path match, is allowed; an unrelated undeclared package is blocked.
 priv fn cand_pkg_allowed(
     rv: str, qual: str, c: u64, defs: [Def], def_file: [u64], def_ns: [u64],
-    def_mpkg: [u64], def_pkg_name: [str], src_file: u64, src_ns: u64, src_ns_live: bool,
+    def_mpkg: [u64], def_pkg_name: [str], def_pub_cross: [bool], src_file: u64, src_ns: u64, src_ns_live: bool,
     src_mpkg: u64, deps: [str],
 ) -> bool {
+    let cross_pkg: bool = src_mpkg != u64.MAX && def_mpkg[c] != u64.MAX && src_mpkg != def_mpkg[c]
+    if cross_pkg && !def_pub_cross[c] { return false }
     if pkg_dep_allows(src_mpkg, def_mpkg[c], deps, def_pkg_name[c]) { return true }
     if def_file[c] == src_file { return true }
     if src_ns_live && def_ns[c] == src_ns
@@ -334,6 +337,62 @@ priv fn cand_pkg_allowed(
     false
 }
 
+/// Compute cross-package visibility for every def: `pub` is visible; `priv` is hidden;
+/// bare (`""`) top-level items and struct fields are package-private (hidden across packages),
+/// while enum variants, variant fields, trait/service members, and trait `impl` methods
+/// inherit visibility from their enclosing container / target type.
+priv fn compute_def_pub_cross(defs: [Def], def_mpkg: [u64]) -> Vec<bool> {
+    let n: u64 = defs.len()
+    let container_vis: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..n {
+        let d: Def = defs[i]
+        if d.kind == "struct" || d.kind == "enum" || d.kind == "trait"
+            || d.kind == "service" || d.kind == "layer" {
+            let is_pub: bool = d.vis == "pub"
+            let mpkg: u64 = def_mpkg[i]
+            container_vis.insert("${mpkg}|${d.name}", is_pub)
+            let short: str = final_segment(d.name.clone())
+            if short != d.name {
+                container_vis.insert("${mpkg}|${short}", is_pub)
+            }
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let d: Def = defs[i]
+        if d.vis == "pub" {
+            out.push(true)
+        } else if d.vis == "priv" {
+            out.push(false)
+        } else {
+            let mpkg: u64 = def_mpkg[i]
+            if d.kind == "variant" {
+                let ppub: bool = container_vis.lookup_str("${mpkg}|${d.parent}") ?? false
+                out.push(ppub)
+            } else if d.kind == "field" && contains_dot(d.parent.clone()) {
+                let enum_name: str = prefix_before_last_dot(d.parent.clone())
+                let ppub: bool = container_vis.lookup_str("${mpkg}|${enum_name}") ?? false
+                out.push(ppub)
+            } else if d.kind == "fn" && d.parent.starts_with("impl ") {
+                if d.owner_type.len() > 0u64 {
+                    match container_vis.lookup_str("${mpkg}|${d.owner_type}") {
+                        Option.Some(v) => out.push(v),
+                        Option.None => out.push(true),
+                    }
+                } else {
+                    out.push(true)
+                }
+            } else if d.kind == "fn" && d.parent.len() > 0u64 {
+                let ppub: bool = container_vis.lookup_str("${mpkg}|${d.parent}") ?? false
+                out.push(ppub)
+            } else {
+                out.push(false)
+            }
+        }
+    }
+    out
+}
+
 priv fn cross_field_insert(mut m: Map<str, str>, key: str, fty: str) {
     match m.lookup_str(key.clone()) {
         Option.None => { m.insert(key.clone(), fty.clone()) }
@@ -343,26 +402,158 @@ priv fn cross_field_insert(mut m: Map<str, str>, key: str, fty: str) {
     }
 }
 
-/// Resolve a deferred cross-file `Type.field` receiver hint against the workspace field-type map.
-/// Prefers the caller's namespace when present; leaves conflicting unqualified entries unresolved.
-priv fn resolve_recv_hint(recv: str, src_ns: str, field_types: Map<str, str>) -> str {
-    if recv.len() == 0u64 || !contains_dot(recv.clone()) { return recv.clone() }
+priv fn lookup_typed_fact(m: Map<str, str>, key: str, src_ns: str) -> str {
+    if key.len() == 0u64 { return "" }
+    if src_ns.len() > 0u64 {
+        if m.lookup_str("${src_ns}|${key}") is Option.Some(v) {
+            if v != "*" { return v }
+        }
+    }
+    if m.lookup_str(key) is Option.Some(v) {
+        if v != "*" { return v }
+    }
+    ""
+}
+
+/// Resolve a deferred cross-file receiver hint (`Type.field`, `fn()`, `Type.method()`, or
+/// chained `make().field.sub()`) against workspace field-type and fn-return-type maps.
+priv fn resolve_recv_hint_depth(
+    recv: str, src_ns: str, field_types: Map<str, str>, fn_ret_types: Map<str, str>, depth: u64,
+) -> str {
+    if recv.len() == 0u64 || depth > 6u64 { return "" }
+    if recv.ends_with("()") {
+        let base_call: str = recv[0u64..recv.len() - 2u64].clone()
+        let direct: str = lookup_typed_fact(fn_ret_types, base_call.clone(), src_ns.clone())
+        if direct.len() > 0u64 { return direct }
+        if contains_dot(base_call.clone()) {
+            let pfx: str = prefix_before_last_dot(base_call.clone())
+            let mem: str = final_segment(base_call.clone())
+            let resolved_base: str = resolve_recv_hint_depth(pfx.clone(), src_ns.clone(), field_types, fn_ret_types, depth + 1u64)
+            if resolved_base.len() > 0u64 {
+                let by_base: str = lookup_typed_fact(fn_ret_types, "${resolved_base}.${mem}", src_ns.clone())
+                if by_base.len() > 0u64 { return by_base }
+                if mem == "new" || mem == "clone" || mem == "default" { return resolved_base }
+            }
+            let by_leaf: str = lookup_typed_fact(fn_ret_types, "${final_segment(pfx)}.${mem}", src_ns)
+            if by_leaf.len() > 0u64 { return by_leaf }
+        }
+        return ""
+    }
+    if !contains_dot(recv.clone()) { return recv.clone() }
     let seg: str = final_segment(recv.clone())
     if seg.len() > 0u64 {
         let c: u8 = seg.byte(0u64)
         if c == '_' || (c >= 'a' && c <= 'z') {
-            if src_ns.len() > 0u64 {
-                if field_types.lookup_str("${src_ns}|${recv}") is Option.Some(v) {
-                    if v != "*" { return v }
-                }
-            }
-            if field_types.lookup_str(recv) is Option.Some(v) {
-                if v != "*" { return v }
+            let direct: str = lookup_typed_fact(field_types, recv.clone(), src_ns.clone())
+            if direct.len() > 0u64 { return direct }
+            let pfx: str = prefix_before_last_dot(recv.clone())
+            let resolved_base: str = resolve_recv_hint_depth(pfx, src_ns.clone(), field_types, fn_ret_types, depth + 1u64)
+            if resolved_base.len() > 0u64 {
+                return lookup_typed_fact(field_types, "${resolved_base}.${seg}", src_ns)
             }
             return ""
         }
     }
     recv.clone()
+}
+
+priv fn resolve_recv_hint(
+    recv: str, src_ns: str, field_types: Map<str, str>, fn_ret_types: Map<str, str>,
+) -> str {
+    resolve_recv_hint_depth(recv, src_ns, field_types, fn_ret_types, 0u64)
+}
+
+/// Parse `"impl Trait for Type"` into `(trait_name, for_type)`, or `("", "")` if not matching.
+priv fn split_impl_header(name: str) -> (str, str) {
+    if !name.starts_with("impl ") { return ("", "") }
+    let rest: str = name[5u64..name.len()].clone()
+    let sep: str = " for "
+    if rest.len() <= sep.len() { return ("", "") }
+    let i: u64 = 0u64
+    let lim: u64 = rest.len() - sep.len()
+    while i <= lim {
+        if rest[i..i + sep.len()] == sep {
+            return (rest[0u64..i].clone(), rest[i + sep.len()..rest.len()].clone())
+        }
+        i += 1u64
+    }
+    ("", "")
+}
+
+/// Synthesize generated method defs for custom (non-standard) traits derived via `@derive(...)`
+/// or `@derive impl Trait for Type;` when the trait is defined in the workspace.
+priv fn synthesize_custom_derive_methods(mut defs: Vec<Def>, mut refs: Vec<Ref>) {
+    let orig_n: u64 = defs.len()
+    let trait_methods: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let existing_methods: Set<str> = Set.new<str>()
+    for i in 0..orig_n {
+        let d: Def = defs[i]
+        if d.kind == "fn" && d.parent.len() > 0u64 {
+            if d.parent.starts_with("impl ") {
+                existing_methods.insert("${d.parent}|${d.final_name}")
+            } else {
+                map_push(mut trait_methods, d.parent.clone(), i)
+                let sp: str = final_segment(d.parent.clone())
+                if sp != d.parent { map_push(mut trait_methods, sp, i) }
+            }
+        }
+    }
+    let new_defs: Vec<Def> = Vec.new()
+    for i in 0..orig_n {
+        let d: Def = defs[i]
+        if !d.generated || d.kind != "impl" { continue }
+        let (tr_name, for_name) = split_impl_header(d.name.clone())
+        if tr_name.len() == 0u64 || for_name.len() == 0u64 { continue }
+        let mlist_opt: Option<Vec<u64>> = match trait_methods.lookup_str(tr_name.clone()) {
+            Option.Some(v) => Option<Vec<u64>>.Some(v),
+            Option.None => trait_methods.lookup_str(final_segment(tr_name.clone())),
+        }
+        if mlist_opt is Option.Some(mlist) {
+            let short_ty: str = final_segment(d.owner_type.clone())
+            for mid in mlist {
+                let tm: Def = defs[mid]
+                let key: str = "${d.name}|${tm.final_name}"
+                if !existing_methods.insert(key) { continue }
+                let mret: str = if tm.ret_type == "Self" { short_ty.clone() } else { tm.ret_type.clone() }
+                let new_id: u64 = orig_n + new_defs.len()
+                new_defs.push(Def {
+                    name: tm.final_name.clone(),
+                    final_name: tm.final_name.clone(),
+                    kind: "fn".clone(),
+                    ns: d.ns.clone(),
+                    path: d.path.clone(),
+                    parent: d.name.clone(),
+                    line: d.line,
+                    end_line: d.end_line,
+                    vis: d.vis.clone(),
+                    doc: "".clone(),
+                    sig: "@derive ${tm.sig}",
+                    is_method: true,
+                    owner_type: d.owner_type.clone(),
+                    span_lo: d.span_lo,
+                    span_hi: d.span_hi,
+                    attrs: ["derive".clone()],
+                    ret_type: mret,
+                    generated: true,
+                })
+                if short_ty.len() > 0u64 && short_ty.byte(0u64) >= 'A' && short_ty.byte(0u64) <= 'Z' {
+                    refs.push(Ref {
+                        from: new_id,
+                        name: short_ty.clone(),
+                        kind: "type".clone(),
+                        line: d.line,
+                        recv: "".clone(),
+                        qual: "".clone(),
+                        span_lo: d.span_lo,
+                        span_hi: d.span_hi,
+                    })
+                }
+            }
+        }
+    }
+    for nd in move new_defs {
+        defs.push(move nd)
+    }
 }
 
 /// For non-call refs (fields, variants, paths) with a receiver hint, narrow candidates whose
@@ -469,7 +660,7 @@ priv fn is_builtin_type_name(s: str) -> bool {
 ///   2. the qualifier root is a known builtin/prelude/std type (`u64`, `Vec`, `Option`, ...);
 ///   3. the inferred receiver is a builtin/prelude/std type or `std.*`.
 /// Otherwise the ref stays `unresolved`; same-package unknown calls are never external.
-priv fn is_external_ref(r: Ref, own_pkg: str, deps: [str], pkg_names: [str]) -> bool {
+priv fn is_external_ref(r: Ref, eff_recv: str, own_pkg: str, deps: [str], pkg_names: [str]) -> bool {
     let q: str = r.qual
     if q.len() > 0u64 {
         let root: str = qual_root(q)
@@ -484,7 +675,7 @@ priv fn is_external_ref(r: Ref, own_pkg: str, deps: [str], pkg_names: [str]) -> 
         }
         if is_builtin_type_name(root) { return true }
     }
-    let rv: str = r.recv
+    let rv: str = if eff_recv.len() > 0u64 { eff_recv } else { r.recv }
     if rv.len() > 0u64 {
         if is_builtin_type_name(rv) || rv == "std" || rv.starts_with("std.") { return true }
     }
@@ -671,6 +862,7 @@ priv fn site_prov(r: Ref, recv: str, defs: [Def], to: u64, multi: bool) -> str {
 }
 
 priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>) -> Index {
+    synthesize_custom_derive_methods(mut defs, mut refs)
     let n: u64 = defs.len()
     let by_final: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(n)
     let by_path: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(n)
@@ -744,8 +936,51 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         def_pkg_name.push(rec_pkg_name[fid].clone())
         def_mpkg.push(rec_mpkg[fid])
     }
+    let def_pub_cross: Vec<bool> = compute_def_pub_cross(defs.view_of(), def_mpkg.view_of())
     let cross_field_types: Map<str, str> = Map.new<str, str>()
+    let cross_fn_ret_types: Map<str, str> = Map.new<str, str>()
     let seen_field_def: Set<u64> = Set.new<u64>()
+    for i in 0..n {
+        let d: Def = defs[i]
+        if d.kind == "field" && d.ret_type.len() > 0u64 && d.parent.len() > 0u64 {
+            seen_field_def.insert(i)
+            let k1: str = "${d.parent}.${d.final_name}"
+            cross_field_insert(mut cross_field_types, k1.clone(), d.ret_type.clone())
+            if d.ns.len() > 0u64 {
+                cross_field_insert(mut cross_field_types, "${d.ns}|${k1}", d.ret_type.clone())
+            }
+            let sp: str = final_segment(d.parent.clone())
+            if sp != d.parent {
+                let k2: str = "${sp}.${d.final_name}"
+                cross_field_insert(mut cross_field_types, k2.clone(), d.ret_type.clone())
+                if d.ns.len() > 0u64 {
+                    cross_field_insert(mut cross_field_types, "${d.ns}|${k2}", d.ret_type.clone())
+                }
+            }
+        } else if d.kind == "fn" && d.ret_type.len() > 0u64 {
+            if d.owner_type.len() > 0u64 {
+                let m1: str = "${d.owner_type}.${d.final_name}"
+                cross_field_insert(mut cross_fn_ret_types, m1.clone(), d.ret_type.clone())
+                if d.ns.len() > 0u64 {
+                    cross_field_insert(mut cross_fn_ret_types, "${d.ns}|${m1}", d.ret_type.clone())
+                }
+                let so: str = final_segment(d.owner_type.clone())
+                if so != d.owner_type {
+                    let m2: str = "${so}.${d.final_name}"
+                    cross_field_insert(mut cross_fn_ret_types, m2.clone(), d.ret_type.clone())
+                    if d.ns.len() > 0u64 {
+                        cross_field_insert(mut cross_fn_ret_types, "${d.ns}|${m2}", d.ret_type.clone())
+                    }
+                }
+            } else {
+                cross_field_insert(mut cross_fn_ret_types, d.name.clone(), d.ret_type.clone())
+                if d.ns.len() > 0u64 {
+                    cross_field_insert(mut cross_fn_ret_types, "${d.ns}|${d.name}", d.ret_type.clone())
+                    cross_field_insert(mut cross_fn_ret_types, "${d.ns}.${d.name}", d.ret_type.clone())
+                }
+            }
+        }
+    }
     for r in refs {
         if r.kind == "type" && r.from < n && defs[r.from].kind == "field" {
             if !seen_field_def.insert(r.from) { continue }
@@ -796,10 +1031,12 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
             by_path.lookup_str(key.clone())
         }
         let own_pkg: str = if r.from < n { rec_pkg_name[def_file[r.from]] } else { "" }
+        let src_ns_name: str = if r.from < n { defs[r.from].ns } else { "" }
+        let eff_recv: str = resolve_recv_hint(r.recv.clone(), src_ns_name, cross_field_types, cross_fn_ret_types)
         match cands_opt {
             Option.None => {
                 if is_call {
-                    if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                    if is_external_ref(r, eff_recv, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
                         external += 1u64
                     } else {
                         unresolved += 1u64
@@ -831,7 +1068,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 }
                 let use_pool: bool = dotted_qual && matched.len() > 0u64
                 if is_call && dotted_qual && matched.len() == 0u64 {
-                    if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                    if is_external_ref(r, eff_recv.clone(), own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
                         external += 1u64
                         continue
                     }
@@ -845,8 +1082,6 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 if r.kind == "path" && dotted_qual && matched.len() == 0u64 {
                     continue
                 }
-                let src_ns_name: str = if r.from < n { defs[r.from].ns } else { "" }
-                let eff_recv: str = resolve_recv_hint(r.recv.clone(), src_ns_name, cross_field_types)
                 let raw_pool: Vec<u64> = if use_pool {
                     matched
                 } else {
@@ -877,7 +1112,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                     let src_mpkg: u64 = rec_mpkg[src_file]
                     let src_deps: Vec<str> = rec_deps[src_file].clone()
                     for c in narrowed.view_of() {
-                        if cand_pkg_allowed(eff_recv, eff_qual, c, defs.view_of(), def_file.view_of(), def_ns.view_of(), def_mpkg.view_of(), def_pkg_name.view_of(), src_file, src_ns, src_ns_live, src_mpkg, src_deps.view_of()) {
+                        if cand_pkg_allowed(eff_recv, eff_qual, c, defs.view_of(), def_file.view_of(), def_ns.view_of(), def_mpkg.view_of(), def_pkg_name.view_of(), def_pub_cross.view_of(), src_file, src_ns, src_ns_live, src_mpkg, src_deps.view_of()) {
                             filtered.push(c)
                         }
                     }
@@ -886,7 +1121,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 }
                 if filtered.len() == 0u64 {
                     if is_call {
-                        if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                        if is_external_ref(r, eff_recv, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
                             external += 1u64
                         } else {
                             unresolved += 1u64
@@ -902,12 +1137,12 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                     edges.push(EdgeKey { from: r.from, to })
                     continue
                 }
-                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), filtered.view_of(), r.from, r.kind == "dot", eff_recv, mut chosen)
+                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), filtered.view_of(), r.from, r.kind == "dot", eff_recv.clone(), mut chosen)
             }
         }
         if chosen.len() == 0u64 {
             if is_call {
-                if is_external_ref(r, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
+                if is_external_ref(r, eff_recv, own_pkg, minfo.deps.view_of(), minfo.names.view_of()) {
                     external += 1u64
                 } else {
                     unresolved += 1u64
@@ -920,12 +1155,10 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         let limit: u64 = if chosen.len() > MAX_FANOUT { MAX_FANOUT } else { chosen.len() }
         if chosen.len() > MAX_FANOUT { capped += 1u64 }
         let share: f64 = 1.0f64 / limit.to_f64()
-        let multi_ns: str = if r.from < n { defs[r.from].ns } else { "" }
-        let multi_recv: str = resolve_recv_hint(r.recv, multi_ns, cross_field_types)
         for k in 0..limit {
             let to: u64 = chosen[k]
             if to == r.from { continue }
-            let prov: str = site_prov(r, multi_recv, defs.view_of(), to, multi)
+            let prov: str = site_prov(r, eff_recv, defs.view_of(), to, multi)
             sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: share })
             edges.push(EdgeKey { from: r.from, to })
             if multi && is_call { def_amb[to] += 1u64 }

@@ -84,6 +84,7 @@ priv fn ex_path_recv_hint(st: ExactState, name: str) -> str {
         return ""
     }
     if st.cur_env.lookup_str(name.clone()) is Option.Some(v) { return v }
+    if st.const_types.lookup_str(name.clone()) is Option.Some(v) { return v }
     let fh: str = ex_field_hint(st, name.clone())
     if fh.len() > 0u64 { return fh }
     let seg: str = final_segment(name.clone())
@@ -124,11 +125,57 @@ priv fn ex_variant_owner_name(st: ExactState, path: str, owner_hint: str) -> str
 }
 
 priv fn ex_is_deferred_field_hint(hint: str) -> bool {
+    if hint.ends_with("()") { return true }
     if !contains_dot(hint.clone()) { return false }
     let seg: str = final_segment(hint)
     if seg.len() == 0u64 { return false }
     let c: u8 = seg.byte(0u64)
     c == '_' || (c >= 'a' && c <= 'z')
+}
+
+priv fn ex_dot_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '.' { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn ex_lookup_fn_ret(st: ExactState, cp: str) -> str {
+    if cp.len() == 0u64 { return "" }
+    if st.fn_ret_types.lookup_str(cp.clone()) is Option.Some(v) { return v }
+    if contains_dot(cp.clone()) {
+        let pfx: str = prefix_before_last_dot(cp.clone())
+        let leaf: str = final_segment(cp.clone())
+        let short_p: str = final_segment(pfx)
+        if st.fn_ret_types.lookup_str("${short_p}.${leaf}") is Option.Some(v) { return v }
+    }
+    ""
+}
+
+priv fn ex_recv_elem_hint(tree: blood.Surface, id: blood.SurfaceExprId, st: ExactState) -> str {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return "" }
+    match tree.exprs[ix].kind {
+        .Path { name } => {
+            if st.cur_elem_env.lookup_str(name.clone()) is Option.Some(v) { return v }
+            "".clone()
+        },
+        .Pinned { name, .. } => {
+            if st.cur_elem_env.lookup_str(name.clone()) is Option.Some(v) { return v }
+            "".clone()
+        },
+        .DotCall { recv, member, .. } => {
+            if member == "clone" || member == "view_of" {
+                return ex_recv_elem_hint(tree, recv, st)
+            }
+            "".clone()
+        },
+        .Move { value } => ex_recv_elem_hint(tree, value, st),
+        _ => "".clone(),
+    }
 }
 
 priv fn ex_variant_recv(st: ExactState, path: str, owner_hint: str) -> str {
@@ -219,14 +266,28 @@ priv fn ex_recv_hint(tree: blood.Surface, id: blood.SurfaceExprId, st: ExactStat
             if base_ty.len() > 0u64 {
                 let ft: str = ex_field_type_for(st, base_ty.clone(), name.clone())
                 if ft.len() > 0u64 { return ft }
-                if !contains_dot(base_ty.clone()) { return "${base_ty}.${name}" }
+                if ex_dot_count(base_ty.clone()) < 4u64 { return "${base_ty}.${name}" }
                 return ""
             }
             ex_field_hint(st, name)
         },
+        .Call { callee, .. } => {
+            let cp: str = ex_expr_path_name(tree, callee)
+            if cp.len() == 0u64 { return "" }
+            let rt: str = ex_lookup_fn_ret(st, cp.clone())
+            if rt.len() > 0u64 { return rt }
+            if !contains_dot(cp.clone()) && st.cur_locals.contains(cp.clone()) { return "" }
+            if ex_dot_count(cp.clone()) < 4u64 { return "${cp}()" }
+            "".clone()
+        },
         .DotCall { recv, member, .. } => {
-            if member == "clone" || member == "new" {
-                return ex_recv_hint(tree, recv, st)
+            let base_ty: str = ex_recv_hint(tree, recv, st)
+            if member == "clone" { return base_ty }
+            if base_ty.len() > 0u64 {
+                let rt: str = ex_lookup_fn_ret(st, "${base_ty}.${member}")
+                if rt.len() > 0u64 { return rt }
+                if member == "new" { return base_ty }
+                if ex_dot_count(base_ty.clone()) < 4u64 { return "${base_ty}.${member}()" }
             }
             "".clone()
         },
@@ -240,9 +301,31 @@ priv fn ex_recv_hint(tree: blood.Surface, id: blood.SurfaceExprId, st: ExactStat
         .Construct { head, .. } => {
             let hp: str = ex_expr_path_name(tree, head)
             if hp.len() == 0u64 { return "" }
+            if hp == "Self" { return ex_owner_short(st) }
             let found: str = ex_enum_variant_owner(st, hp.clone())
             if found.len() > 0u64 { return final_segment(found) }
             final_segment(hp)
+        },
+        .Propagate { operand } => ex_recv_hint(tree, operand, st),
+        .TryResult { operand } => ex_recv_hint(tree, operand, st),
+        .Move { value } => ex_recv_hint(tree, value, st),
+        .Default { operand, fallback } => {
+            let eh: str = ex_recv_elem_hint(tree, operand, st)
+            if eh.len() > 0u64 { return eh }
+            let fh: str = ex_recv_hint(tree, fallback, st)
+            if fh.len() > 0u64 { return fh }
+            ex_recv_hint(tree, operand, st)
+        },
+        .Index { base, .. } => ex_recv_elem_hint(tree, base, st),
+        .If { then_branch, else_branch, .. } => {
+            let th: str = ex_recv_hint(tree, then_branch, st)
+            if th.len() > 0u64 { return th }
+            if else_branch is Option.Some(eb) { return ex_recv_hint(tree, eb, st) }
+            "".clone()
+        },
+        .Block { tail, .. } => {
+            if tail is Option.Some(t) { return ex_recv_hint(tree, t, st) }
+            "".clone()
         },
         _ => "".clone(),
     }
@@ -256,6 +339,7 @@ priv fn ex_span_ok(span: blood.TextSpan) -> bool {
 }
 
 priv fn ex_env_hint_norm(hint: str) -> str {
+    if hint.ends_with("()") { return hint.clone() }
     if contains_dot(hint.clone()) {
         let seg: str = final_segment(hint.clone())
         if seg.len() > 0u64 {
@@ -646,7 +730,8 @@ priv fn ex_walk_expr_atom(tree: blood.Surface, mut st: ExactState, id: blood.Sur
         .Unary { operand } => ex_walk_expr(tree, mut st, operand),
         .Field { base, name } => {
             let written: str = ex_expr_path_name(tree, id)
-            if written.len() > 0u64 && ex_enum_variant_owner(st, written.clone()).len() > 0u64 {
+            let upper_mem: bool = name.len() > 0u64 && name.byte(0u64) >= 'A' && name.byte(0u64) <= 'Z'
+            if written.len() > 0u64 && (ex_enum_variant_owner(st, written.clone()).len() > 0u64 || upper_mem) {
                 ex_emit_path_ref(mut st, written, e.span)
             } else {
                 ex_emit_field_ref(tree, mut st, id, base, name.clone(), e.span)
@@ -688,11 +773,23 @@ priv fn ex_walk_expr_format(tree: blood.Surface, mut st: ExactState, id: blood.S
             for p in params { ex_walk_opt_type(tree, p.ty, mut st) }
             ex_walk_opt_type(tree, ret, mut st)
             let saved_locals: Set<str> = st.cur_locals.clone()
+            let saved_env: Map<str, str> = st.cur_env.clone()
+            let saved_elem: Map<str, str> = st.cur_elem_env.clone()
             for p in params {
-                if p.name != "_" && p.name.len() > 0u64 { st.cur_locals.insert(p.name.clone()) }
+                if p.name != "_" && p.name.len() > 0u64 {
+                    st.cur_locals.insert(p.name.clone())
+                    if p.ty is Option.Some(t) {
+                        let h: str = ex_type_hint(tree, t, st.cur_owner.clone())
+                        if h.len() > 0u64 { st.cur_env.insert(p.name.clone(), h) }
+                        let eh: str = ex_type_elem_hint(tree, t, st.cur_owner.clone())
+                        if eh.len() > 0u64 { st.cur_elem_env.insert(p.name.clone(), eh) }
+                    }
+                }
             }
             ex_walk_expr(tree, mut st, body)
             st.cur_locals = saved_locals
+            st.cur_env = saved_env
+            st.cur_elem_env = saved_elem
         },
         .Applied { base, type_args } => {
             ex_walk_expr(tree, mut st, base)
@@ -913,16 +1010,24 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
         .Let { name, ty, value, body } => {
             ex_walk_opt_type(tree, ty, mut st)
             let mut_hint: str = ""
+            let mut_elem: str = ""
             if ty is Option.Some(t) {
                 mut_hint = ex_type_hint(tree, t, st.cur_owner.clone())
+                mut_elem = ex_type_elem_hint(tree, t, st.cur_owner.clone())
             } else {
                 mut_hint = ex_recv_hint(tree, value, st)
+                mut_elem = ex_recv_elem_hint(tree, value, st)
             }
             ex_walk_expr(tree, mut st, value)
             if name != "_" && name.len() > 0u64 {
                 st.cur_locals.insert(name.clone())
                 if mut_hint.len() > 0u64 {
                     st.cur_env.insert(name.clone(), ex_env_hint_norm(mut_hint))
+                } else {
+                    st.cur_env.insert(name.clone(), "".clone())
+                }
+                if mut_elem.len() > 0u64 {
+                    st.cur_elem_env.insert(name.clone(), mut_elem)
                 }
             }
             ex_walk_expr(tree, mut st, body)
@@ -943,25 +1048,39 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
         },
         .Block { stmts, tail } => {
             let saved_locals: Set<str> = st.cur_locals.clone()
+            let saved_env: Map<str, str> = st.cur_env.clone()
+            let saved_elem: Map<str, str> = st.cur_elem_env.clone()
             for s in stmts { ex_walk_expr(tree, mut st, s) }
             ex_walk_opt_expr(tree, tail, mut st)
             st.cur_locals = saved_locals
+            st.cur_env = saved_env
+            st.cur_elem_env = saved_elem
         },
         .For { pat, ty, access, start, end, body, otherwise } => {
             ex_walk_opt_type(tree, ty, mut st)
             let mut_hint: str = ""
-            if ty is Option.Some(t) { mut_hint = ex_type_hint(tree, t, st.cur_owner.clone()) }
+            if ty is Option.Some(t) {
+                mut_hint = ex_type_hint(tree, t, st.cur_owner.clone())
+            } else {
+                mut_hint = ex_recv_elem_hint(tree, start, st)
+            }
             ex_walk_expr(tree, mut st, start)
             ex_walk_opt_expr(tree, end, mut st)
             let saved_locals: Set<str> = st.cur_locals.clone()
+            let saved_env: Map<str, str> = st.cur_env.clone()
+            let saved_elem: Map<str, str> = st.cur_elem_env.clone()
             ex_walk_pat(tree, mut st, pat, mut_hint.clone())
             ex_bind_pat(tree, mut st, pat, mut_hint)
             ex_walk_expr(tree, mut st, body)
             st.cur_locals = saved_locals
+            st.cur_env = saved_env
+            st.cur_elem_env = saved_elem
             ex_walk_opt_expr(tree, otherwise, mut st)
         },
         .TailLoop { init, body } => {
             let saved_locals: Set<str> = st.cur_locals.clone()
+            let saved_env: Map<str, str> = st.cur_env.clone()
+            let saved_elem: Map<str, str> = st.cur_elem_env.clone()
             for it in init {
                 ex_walk_opt_type(tree, it.ty, mut st)
                 ex_walk_expr(tree, mut st, it.value)
@@ -969,19 +1088,29 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
             }
             ex_walk_expr(tree, mut st, body)
             st.cur_locals = saved_locals
+            st.cur_env = saved_env
+            st.cur_elem_env = saved_elem
         },
         .Comprehension { item, pat, ty, access, source, end, filter } => {
             ex_walk_opt_type(tree, ty, mut st)
             let mut_hint: str = ""
-            if ty is Option.Some(t) { mut_hint = ex_type_hint(tree, t, st.cur_owner.clone()) }
+            if ty is Option.Some(t) {
+                mut_hint = ex_type_hint(tree, t, st.cur_owner.clone())
+            } else {
+                mut_hint = ex_recv_elem_hint(tree, source, st)
+            }
             ex_walk_expr(tree, mut st, source)
             ex_walk_opt_expr(tree, end, mut st)
             let saved_locals: Set<str> = st.cur_locals.clone()
+            let saved_env: Map<str, str> = st.cur_env.clone()
+            let saved_elem: Map<str, str> = st.cur_elem_env.clone()
             ex_walk_pat(tree, mut st, pat, mut_hint.clone())
             ex_bind_pat(tree, mut st, pat, mut_hint)
             ex_walk_expr(tree, mut st, item)
             ex_walk_opt_expr(tree, filter, mut st)
             st.cur_locals = saved_locals
+            st.cur_env = saved_env
+            st.cur_elem_env = saved_elem
         },
         .While { cond, body } => {
             ex_walk_expr(tree, mut st, cond)
@@ -1004,22 +1133,30 @@ priv fn ex_walk_expr_branches(tree: blood.Surface, mut st: ExactState, id: blood
             ex_walk_expr(tree, mut st, scrutinee)
             for a in arms {
                 let saved_locals: Set<str> = st.cur_locals.clone()
+                let saved_env: Map<str, str> = st.cur_env.clone()
+                let saved_elem: Map<str, str> = st.cur_elem_env.clone()
                 ex_walk_pat(tree, mut st, a.pat, oh)
                 ex_bind_pat(tree, mut st, a.pat, oh)
                 ex_walk_opt_expr(tree, a.guard, mut st)
                 ex_walk_expr(tree, mut st, a.body)
                 st.cur_locals = saved_locals
+                st.cur_env = saved_env
+                st.cur_elem_env = saved_elem
             }
         },
         .Try { body, arms, pass_on } => {
             ex_walk_expr(tree, mut st, body)
             for a in arms {
                 let saved_locals: Set<str> = st.cur_locals.clone()
+                let saved_env: Map<str, str> = st.cur_env.clone()
+                let saved_elem: Map<str, str> = st.cur_elem_env.clone()
                 ex_walk_pat(tree, mut st, a.pat, "".clone())
                 ex_bind_pat(tree, mut st, a.pat, "".clone())
                 ex_walk_opt_expr(tree, a.guard, mut st)
                 ex_walk_expr(tree, mut st, a.body)
                 st.cur_locals = saved_locals
+                st.cur_env = saved_env
+                st.cur_elem_env = saved_elem
             }
         },
         .QuoteMatch { scrutinee, arms } => {
@@ -1029,11 +1166,15 @@ priv fn ex_walk_expr_branches(tree: blood.Surface, mut st: ExactState, id: blood
                 match a {
                     .Arm { arm } => {
                         let saved_locals: Set<str> = st.cur_locals.clone()
+                        let saved_env: Map<str, str> = st.cur_env.clone()
+                        let saved_elem: Map<str, str> = st.cur_elem_env.clone()
                         ex_walk_pat(tree, mut st, arm.pat, oh)
                         ex_bind_pat(tree, mut st, arm.pat, oh)
                         ex_walk_opt_expr(tree, arm.guard, mut st)
                         ex_walk_expr(tree, mut st, arm.body)
                         st.cur_locals = saved_locals
+                        st.cur_env = saved_env
+                        st.cur_elem_env = saved_elem
                     },
                     .Splice { expr } => ex_walk_expr(tree, mut st, expr),
                 }

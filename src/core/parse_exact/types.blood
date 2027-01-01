@@ -25,6 +25,33 @@ priv fn ex_type_hint(tree: blood.Surface, ty: blood.SurfaceTyId, owner_type: str
     }
 }
 
+/// Element / inner type hint for container and wrapper types (`Vec<T>`, `Option<T>`, `Result<T, E>`,
+/// `Map<K, V>`, `[T]`, `[T; N]`, `buf T`), or "" for non-container shapes.
+priv fn ex_type_elem_hint(tree: blood.Surface, ty: blood.SurfaceTyId, owner_type: str) -> str {
+    let ix: u64 = ty.index()
+    if ix >= tree.types.len() { return "" }
+    match tree.types[ix].kind {
+        .Path { name, args } => {
+            let short: str = final_segment(name)
+            if (short == "Vec" || short == "Option" || short == "Result"
+                || short == "Box" || short == "Set" || short == "Buf" || short == "Slice")
+                && args.len() >= 1u64 {
+                return ex_type_hint(tree, args[0], owner_type)
+            }
+            if (short == "Map" || short == "OrderedMap") && args.len() >= 2u64 {
+                return ex_type_hint(tree, args[1], owner_type)
+            }
+            "".clone()
+        }
+        .Slice { elem } => ex_type_hint(tree, elem, owner_type),
+        .Buf { elem } => ex_type_hint(tree, elem, owner_type),
+        .Array { elem, len } => ex_type_hint(tree, elem, owner_type),
+        .View { elem } => ex_type_elem_hint(tree, elem, owner_type),
+        .Any { ty: inner } => ex_type_elem_hint(tree, inner, owner_type),
+        _ => "".clone(),
+    }
+}
+
 /// Primary written path name of a type (`impl Trait for pkg.Type<T>` -> `pkg.Type`).
 priv fn ex_type_path(tree: blood.Surface, ty: blood.SurfaceTyId) -> str {
     let ix: u64 = ty.index()
@@ -140,6 +167,8 @@ priv fn ex_walk_params(tree: blood.Surface, params: Vec<blood.SurfaceParam>, own
         if p.name != "_" && p.name.len() > 0u64 { st.cur_locals.insert(p.name.clone()) }
         let h: str = ex_type_hint(tree, p.ty, owner_type)
         if h.len() > 0u64 && p.name != "_" { st.cur_env.insert(p.name.clone(), h) }
+        let eh: str = ex_type_elem_hint(tree, p.ty, owner_type)
+        if eh.len() > 0u64 && p.name != "_" { st.cur_elem_env.insert(p.name.clone(), eh) }
     }
 }
 

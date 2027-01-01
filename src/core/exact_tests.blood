@@ -247,3 +247,91 @@ test "ex_body_brace skips every header clause and nested literals/comments" {
     assert e.byte(eb) == '{'
     assert e[eb..e.len()].starts_with("{ n: u64 }")
 }
+
+test "exact parser extracts return types, field types, Self, container hints, and block shadowing" {
+    let src: str = "namespace demo.typed\npub struct Item { pub id: u64 }\npub struct BoxA { pub val: u64 }\npub struct BoxB { pub val: u64 }\npub const DEFAULT_BOX: BoxA = BoxA { val: 1u64 }\npub fn make_a() -> BoxA { BoxA { val: 2u64 } }\npub fn BoxA.clone_self(a: Self) -> Self {\n    let s: Self = BoxA { val: a.val }\n    s.ping()\n    s\n}\npub fn BoxA.ping(a: BoxA) -> u64 { a.val }\npub fn BoxB.ping(b: BoxB) -> u64 { b.val }\npub fn run(items: Vec<Item>, opt: Option<BoxA>) -> u64 {\n    let a = make_a()\n    let r1 = a.ping()\n    let r2 = DEFAULT_BOX.ping()\n    let unwrapped = opt ?? BoxA { val: 0u64 }\n    let r3 = unwrapped.ping()\n    let r4: u64 = 0u64\n    for it in items {\n        r4 = r4 + it.id\n    }\n    let x: BoxA = BoxA { val: 3u64 }\n    {\n        let x: BoxB = BoxB { val: 4u64 }\n        let _ = x.ping()\n    }\n    let r5 = x.ping()\n    r1 + r2 + r3 + r4 + r5\n}\n"
+    let Option.Some(p) = parse_source_exact("typed.blood", src) else { assert false; return }
+    assert p.exact
+    let make_a_id: u64 = 999999u64
+    let clone_self_id: u64 = 999999u64
+    let item_id_field: u64 = 999999u64
+    let const_id: u64 = 999999u64
+    let run_id: u64 = 999999u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "make_a" { make_a_id = i }
+        if d.name == "BoxA.clone_self" { clone_self_id = i }
+        if d.name == "Item.id" { item_id_field = i }
+        if d.name == "DEFAULT_BOX" { const_id = i }
+        if d.name == "run" { run_id = i }
+    }
+    assert make_a_id != 999999u64 && clone_self_id != 999999u64 && item_id_field != 999999u64
+    assert const_id != 999999u64 && run_id != 999999u64
+    assert p.defs[make_a_id].ret_type == "BoxA"
+    assert p.defs[clone_self_id].ret_type == "BoxA"
+    assert p.defs[item_id_field].ret_type == "u64"
+    assert p.defs[const_id].ret_type == "BoxA"
+    let saw_self_ping: bool = false
+    let run_box_a_pings: u64 = 0u64
+    let run_box_b_pings: u64 = 0u64
+    let saw_item_field: bool = false
+    for r in p.refs {
+        if r.from == clone_self_id && r.kind == "dot" && r.name == "ping" && r.recv == "BoxA" {
+            saw_self_ping = true
+        }
+        if r.from == run_id && r.kind == "dot" && r.name == "ping" {
+            if r.recv == "BoxA" { run_box_a_pings += 1u64 }
+            if r.recv == "BoxB" { run_box_b_pings += 1u64 }
+        }
+        if r.from == run_id && r.kind == "field" && r.name == "it.id" && r.recv == "Item" {
+            saw_item_field = true
+        }
+    }
+    assert saw_self_ping
+    // a.ping(), DEFAULT_BOX.ping(), unwrapped.ping(), and outer x.ping() after shadowed block
+    assert run_box_a_pings == 4u64
+    assert run_box_b_pings == 1u64
+    assert saw_item_field
+}
+
+test "exact parser synthesizes @derive impls and standard derived methods" {
+    let src: str = "namespace demo.derives\n@derive(Eq, Ord, std.Hash, Show, Clone, Default, Copy)\npub struct Point { pub x: u64 }\n@derive(Eq, Show)\npub enum Color { Red, Blue }\npub struct Tag { pub id: u64 }\n@derive impl Show for Tag;\n"
+    let Option.Some(p) = parse_source_exact("derives.blood", src) else { assert false; return }
+    assert p.exact
+    let saw_point_eq: bool = false
+    let saw_point_cmp: bool = false
+    let saw_point_hash: bool = false
+    let saw_point_show: bool = false
+    let saw_point_clone: bool = false
+    let saw_point_default: bool = false
+    let saw_point_copy_impl: bool = false
+    let saw_color_eq: bool = false
+    let saw_color_show: bool = false
+    let saw_tag_show: bool = false
+    for d in p.defs {
+        if d.name == "Point" { assert !d.generated }
+        if d.kind == "impl" && d.name == "impl Copy for Point" {
+            assert d.generated && d.owner_type == "Point" && d.attrs.contains("derive")
+            saw_point_copy_impl = true
+        }
+        if d.kind == "fn" && d.owner_type == "Point" && d.generated {
+            assert d.is_method && d.attrs.contains("derive") && d.vis == "pub"
+            if d.name == "eq" && d.ret_type == "bool" { saw_point_eq = true }
+            if d.name == "cmp" && d.ret_type == "Ordering" { saw_point_cmp = true }
+            if d.name == "hash" && d.ret_type == "u64" { saw_point_hash = true }
+            if d.name == "show" && d.ret_type == "str" { saw_point_show = true }
+            if d.name == "clone" && d.ret_type == "Point" { saw_point_clone = true }
+            if d.name == "default" && d.ret_type == "Point" { saw_point_default = true }
+        }
+        if d.kind == "fn" && d.owner_type == "Color" && d.generated {
+            if d.name == "eq" && d.ret_type == "bool" { saw_color_eq = true }
+            if d.name == "show" && d.ret_type == "str" { saw_color_show = true }
+        }
+        if d.kind == "fn" && d.owner_type == "Tag" && d.generated && d.name == "show" {
+            saw_tag_show = true
+        }
+    }
+    assert saw_point_eq && saw_point_cmp && saw_point_hash && saw_point_show
+    assert saw_point_clone && saw_point_default && saw_point_copy_impl
+    assert saw_color_eq && saw_color_show && saw_tag_show
+}

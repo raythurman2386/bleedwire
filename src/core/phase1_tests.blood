@@ -571,3 +571,146 @@ test "phase1 cross-file field hints respect namespaces when struct names collide
     assert idx.out_adj[use_id].contains(other_text)
     assert !idx.out_adj[use_id].contains(leaf_text)
 }
+
+test "phase1 typed resolution uses param, let, field, return, and Self facts without fan-out" {
+    let f1: SourceFile = SourceFile {
+        path: "alpha.blood",
+        text: "namespace app\npub trait Stepper { fn step(x: Self) -> Self }\npub struct Target { pub code: u64 }\npub fn Target.finish(t: Target) -> u64 { t.code }\npub struct Alpha { pub value: u64 }\npub fn make_alpha() -> Alpha { Alpha { value: 1u64 } }\nimpl Stepper for Alpha { fn step(a: Self) -> Self { Alpha { value: a.value + 1u64 } } }\npub fn Alpha.build(a: Self) -> Target { Target { code: a.value } }\npub fn Alpha.run(a: Self) -> u64 { let next: Self = a.step(); next.value }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "beta.blood",
+        text: "namespace app\npub struct OtherTarget { pub code: u64 }\npub fn OtherTarget.finish(t: OtherTarget) -> u64 { t.code }\npub struct Beta { pub value: u64 }\npub fn make_beta() -> Beta { Beta { value: 2u64 } }\nimpl Stepper for Beta { fn step(b: Self) -> Self { Beta { value: b.value + 2u64 } } }\npub fn Beta.build(b: Self) -> OtherTarget { OtherTarget { code: b.value } }\npub fn Beta.run(b: Self) -> u64 { b.value }\n",
+    }
+    let f3: SourceFile = SourceFile {
+        path: "caller.blood",
+        text: "namespace app\npub fn use_alpha_param(a: Alpha) -> u64 { a.run() + a.value }\npub fn use_beta_let() -> u64 {\n    let b: Beta = make_beta()\n    b.run() + b.value\n}\npub fn use_alpha_chain() -> u64 {\n    let a = make_alpha()\n    a.step().build().finish()\n}\n",
+    }
+    let idx: Index = build([f1, f2, f3])
+    let alpha_run: u64 = p1_find_path(idx, "Alpha.run", "alpha.blood")
+    let alpha_val: u64 = p1_find_path(idx, "Alpha.value", "alpha.blood")
+    let alpha_build: u64 = p1_find_path(idx, "Alpha.build", "alpha.blood")
+    let target_finish: u64 = p1_find_path(idx, "Target.finish", "alpha.blood")
+    let beta_run: u64 = p1_find_path(idx, "Beta.run", "beta.blood")
+    let beta_val: u64 = p1_find_path(idx, "Beta.value", "beta.blood")
+    let other_finish: u64 = p1_find_path(idx, "OtherTarget.finish", "beta.blood")
+    let alpha_step: u64 = u64.MAX
+    let beta_step: u64 = u64.MAX
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.kind == "fn" && d.name == "step" && d.owner_type == "Alpha" { alpha_step = i }
+        if d.kind == "fn" && d.name == "step" && d.owner_type == "Beta" { beta_step = i }
+    }
+    let use_ap: u64 = p1_find_path(idx, "use_alpha_param", "caller.blood")
+    let use_bl: u64 = p1_find_path(idx, "use_beta_let", "caller.blood")
+    let use_ac: u64 = p1_find_path(idx, "use_alpha_chain", "caller.blood")
+    assert alpha_run != u64.MAX && beta_run != u64.MAX && use_ap != u64.MAX && use_bl != u64.MAX && use_ac != u64.MAX
+    // Param typed resolution
+    assert idx.out_adj[use_ap].contains(alpha_run) && idx.out_adj[use_ap].contains(alpha_val)
+    assert !idx.out_adj[use_ap].contains(beta_run) && !idx.out_adj[use_ap].contains(beta_val)
+    // Let annotation typed resolution
+    assert idx.out_adj[use_bl].contains(beta_run) && idx.out_adj[use_bl].contains(beta_val)
+    assert !idx.out_adj[use_bl].contains(alpha_run) && !idx.out_adj[use_bl].contains(alpha_val)
+    // Cross-file return type + chained method return resolution
+    assert idx.out_adj[use_ac].contains(alpha_step) && idx.out_adj[use_ac].contains(alpha_build)
+    assert idx.out_adj[use_ac].contains(target_finish)
+    assert !idx.out_adj[use_ac].contains(beta_step) && !idx.out_adj[use_ac].contains(other_finish)
+    // Self inside Alpha.run resolves to Alpha.step and Alpha.value (not Beta)
+    assert idx.out_adj[alpha_run].contains(alpha_step) && idx.out_adj[alpha_run].contains(alpha_val)
+    assert !idx.out_adj[alpha_run].contains(beta_step) && !idx.out_adj[alpha_run].contains(beta_val)
+    assert idx.ambiguous == 0u64 && idx.unresolved == 0u64
+}
+
+test "phase1 @derive methods resolve callers, defs, and impact without unresolved refs" {
+    let f1: SourceFile = SourceFile {
+        path: "types.blood",
+        text: "namespace der\npub trait Describe { fn describe(x: Self) -> str }\n@derive(Eq, Show, Default)\npub struct Point { pub x: u64, pub y: u64 }\n@derive(Describe)\npub struct Card { pub id: u64 }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "use.blood",
+        text: "namespace der\npub fn render_all(p: Point, q: Point, c: Card) -> str {\n    let d = Point.default()\n    let same = p.eq(q)\n    let _ = same\n    let s1 = d.show()\n    let s2 = c.describe()\n    s1 + s2\n}\n",
+    }
+    let idx: Index = build([f1, f2])
+    let render_id: u64 = p1_find_path(idx, "render_all", "use.blood")
+    let point_id: u64 = p1_find_path(idx, "Point", "types.blood")
+    let card_id: u64 = p1_find_path(idx, "Card", "types.blood")
+    let mut_show: u64 = u64.MAX
+    let mut_eq: u64 = u64.MAX
+    let mut_def: u64 = u64.MAX
+    let mut_desc: u64 = u64.MAX
+    for i in 0..idx.defs.len() {
+        let d: Def = idx.defs[i]
+        if d.generated && d.kind == "fn" {
+            if d.owner_type == "Point" && d.name == "show" { mut_show = i }
+            if d.owner_type == "Point" && d.name == "eq" { mut_eq = i }
+            if d.owner_type == "Point" && d.name == "default" { mut_def = i }
+            if d.owner_type == "Card" && d.name == "describe" { mut_desc = i }
+        }
+    }
+    assert render_id != u64.MAX && point_id != u64.MAX && card_id != u64.MAX
+    assert mut_show != u64.MAX && mut_eq != u64.MAX && mut_def != u64.MAX && mut_desc != u64.MAX
+    assert idx.unresolved == 0u64 && idx.external == 0u64
+    assert idx.out_adj[render_id].contains(mut_show)
+    assert idx.out_adj[render_id].contains(mut_eq)
+    assert idx.out_adj[render_id].contains(mut_def)
+    assert idx.out_adj[render_id].contains(mut_desc)
+    let show_callers: Vec<CallerRow> = caller_rows(idx, [mut_show])
+    assert show_callers.len() == 1u64 && show_callers[0].def_id == render_id
+    let desc_callers: Vec<CallerRow> = caller_rows(idx, [mut_desc])
+    assert desc_callers.len() == 1u64 && desc_callers[0].def_id == render_id
+    let p_imp: Vec<ImpactRow> = impact_rows(idx, [point_id], 8u64)
+    let saw_render_p: bool = false
+    for row in p_imp { if row.def_id == render_id { saw_render_p = true } }
+    assert saw_render_p
+    let c_imp: Vec<ImpactRow> = impact_rows(idx, [card_id], 8u64)
+    let saw_render_c: bool = false
+    for row in c_imp { if row.def_id == render_id { saw_render_c = true } }
+    assert saw_render_c
+}
+
+test "phase1 cross-package priv and bare symbols are hidden across package boundaries" {
+    let pa: SourceFile = SourceFile { path: "a/package.blood", text: "Package { name: \"pkg_a\" src: \".\" }\n" }
+    let pb: SourceFile = SourceFile { path: "b/package.blood", text: "Package { name: \"pkg_b\" src: \".\" deps: [Dep { name: \"pkg_a\" }] }\n" }
+    let a1: SourceFile = SourceFile {
+        path: "a/lib.blood",
+        text: "namespace pkg_a\npub fn api() -> u64 { 1u64 }\npriv fn secret() -> u64 { 2u64 }\nfn internal() -> u64 { 3u64 }\npub struct Rec { pub open: u64, priv hidden: u64, pkg_only: u64 }\npub fn Rec.pub_m(r: Rec) -> u64 { r.open }\npriv fn Rec.priv_m(r: Rec) -> u64 { r.hidden }\npub enum Status { Ok, Err }\npriv enum PrivEnum { Hidden }\n",
+    }
+    let a2: SourceFile = SourceFile {
+        path: "a/same_pkg.blood",
+        text: "namespace pkg_a\npub fn same_pkg_use(r: Rec) -> u64 {\n    let _ = PrivEnum.Hidden\n    secret() + internal() + r.hidden + r.pkg_only + r.priv_m()\n}\n",
+    }
+    let b1: SourceFile = SourceFile {
+        path: "b/app.blood",
+        text: "namespace pkg_b\npriv fn local_only() -> u64 { 9u64 }\npub fn cross_use(r: Rec) -> u64 {\n    let _ = Status.Ok\n    let _ = PrivEnum.Hidden\n    api() + secret() + internal() + r.open + r.hidden + r.pkg_only + r.pub_m() + r.priv_m() + local_only()\n}\n",
+    }
+    let idx: Index = build([pa, pb, a1, a2, b1])
+    let api_id: u64 = p1_find_path(idx, "api", "a/lib.blood")
+    let secret_id: u64 = p1_find_path(idx, "secret", "a/lib.blood")
+    let internal_id: u64 = p1_find_path(idx, "internal", "a/lib.blood")
+    let open_id: u64 = p1_find_path(idx, "Rec.open", "a/lib.blood")
+    let hidden_id: u64 = p1_find_path(idx, "Rec.hidden", "a/lib.blood")
+    let pkg_only_id: u64 = p1_find_path(idx, "Rec.pkg_only", "a/lib.blood")
+    let pub_m_id: u64 = p1_find_path(idx, "Rec.pub_m", "a/lib.blood")
+    let priv_m_id: u64 = p1_find_path(idx, "Rec.priv_m", "a/lib.blood")
+    let ok_var_id: u64 = p1_find_path(idx, "Status.Ok", "a/lib.blood")
+    let priv_var_id: u64 = p1_find_path(idx, "PrivEnum.Hidden", "a/lib.blood")
+    let same_id: u64 = p1_find_path(idx, "same_pkg_use", "a/same_pkg.blood")
+    let cross_id: u64 = p1_find_path(idx, "cross_use", "b/app.blood")
+    let local_id: u64 = p1_find_path(idx, "local_only", "b/app.blood")
+    assert api_id != u64.MAX && secret_id != u64.MAX && internal_id != u64.MAX
+    assert open_id != u64.MAX && hidden_id != u64.MAX && pkg_only_id != u64.MAX
+    assert pub_m_id != u64.MAX && priv_m_id != u64.MAX && ok_var_id != u64.MAX && priv_var_id != u64.MAX
+    assert same_id != u64.MAX && cross_id != u64.MAX && local_id != u64.MAX
+    // Same-package caller sees priv and bare items in pkg_a
+    let sout: Vec<u64> = idx.out_adj[same_id]
+    assert sout.contains(secret_id) && sout.contains(internal_id)
+    assert sout.contains(hidden_id) && sout.contains(pkg_only_id)
+    assert sout.contains(priv_m_id) && sout.contains(priv_var_id)
+    // Cross-package caller in pkg_b sees pub items (and pub enum variants + own priv)
+    let cout: Vec<u64> = idx.out_adj[cross_id]
+    assert cout.contains(api_id) && cout.contains(open_id) && cout.contains(pub_m_id)
+    assert cout.contains(ok_var_id) && cout.contains(local_id)
+    // Cross-package caller in pkg_b does NOT resolve priv or bare items from pkg_a
+    assert !cout.contains(secret_id) && !cout.contains(internal_id)
+    assert !cout.contains(hidden_id) && !cout.contains(pkg_only_id)
+    assert !cout.contains(priv_m_id) && !cout.contains(priv_var_id)
+}

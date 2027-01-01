@@ -30,6 +30,11 @@ pub struct Def {
     pub span_hi: u64 = 0u64
     /// Written attribute paths, e.g. "derive", "inline" (exact parser only).
     pub attrs: Vec<str> = []
+    /// Extracted return type (fn/sig), field type (field), or value type (const) hint
+    /// (final segment, with `Self` resolved to `owner_type`; exact parser only).
+    pub ret_type: str = ""
+    /// True for compiler/derive-synthesized definitions (e.g. `@derive(...)` impls and methods).
+    pub generated: bool = false
 }
 
 pub struct Ref {

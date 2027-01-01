@@ -15,10 +15,13 @@ priv struct ExactState {
     stamp: u32,
     cur_from: u64,
     cur_env: Map<str, str>,
+    cur_elem_env: Map<str, str>,
     cur_locals: Set<str>,
     cur_owner: str,
     enum_variants: Map<str, str>,
     struct_names: Map<str, str>,
+    fn_ret_types: Map<str, str>,
+    const_types: Map<str, str>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -45,10 +48,13 @@ pub fn parse_source_exact(path: str, src: str) -> Option<Parsed> {
         stamp: 0u32,
         cur_from: 0u64,
         cur_env: Map.new<str, str>(),
+        cur_elem_env: Map.new<str, str>(),
         cur_locals: Set.new<str>(),
         cur_owner: "".clone(),
         enum_variants: Map.new<str, str>(),
         struct_names: Map.new<str, str>(),
+        fn_ret_types: Map.new<str, str>(),
+        const_types: Map.new<str, str>(),
     }
     ex_collect_field_types(tree, mut st)
     for i in 0..tree.items.len() {
