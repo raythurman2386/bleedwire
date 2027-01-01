@@ -17,7 +17,7 @@
 namespace bleedwire
 
 pub const CACHE_FORMAT_VERSION: u64 = 1u64
-pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback/v2"
+pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback/v3"
 pub const CACHE_MAGIC: str = "bleedwire.parse-cache/v1\n"
 
 priv const CACHE_KEY_TAG: str = "bleedwire.parse-cache-key/v1"

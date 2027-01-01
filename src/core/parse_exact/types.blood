@@ -136,7 +136,8 @@ priv fn ex_walk_params(tree: blood.Surface, params: Vec<blood.SurfaceParam>, own
         ex_walk_type(tree, p.ty, mut st)
         for a in p.attrs { for arg in a.args { ex_walk_expr(tree, mut st, arg.value) } }
         if p.default is Option.Some(v) { ex_walk_expr(tree, mut st, v) }
-        // params are hints for receiver inference too
+        // params are local bindings (never top-level path refs) and receiver hints
+        if p.name != "_" && p.name.len() > 0u64 { st.cur_locals.insert(p.name.clone()) }
         let h: str = ex_type_hint(tree, p.ty, owner_type)
         if h.len() > 0u64 && p.name != "_" { st.cur_env.insert(p.name.clone(), h) }
     }

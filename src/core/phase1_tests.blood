@@ -422,3 +422,152 @@ test "phase1 package dependency gating blocks undeclared cross-package symbols" 
     assert !bad_path_out.contains(other_mark)
     assert idx.unresolved == 1u64 && idx.external == 0u64 && idx.ambiguous == 0u64
 }
+
+test "phase1 local params, lets, and field shorthands do not link to methods or unrelated defs" {
+    let f1: SourceFile = SourceFile {
+        path: "vein/view.blood",
+        text: "namespace vein\npub struct View { pub out: str }\npub fn View.status(v: View, s: str) -> str { s }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "heart/answer.blood",
+        text: "namespace heart\npub struct Reply { pub status: u64, pub body: str }\npub fn route(x: str) -> str { x }\npub fn refuse(status: u64, why: str) -> Reply { Reply { status, body: why } }\npub fn want_of(req: u64) -> u64 { let route = req; route }\n",
+    }
+    let f3: SourceFile = SourceFile {
+        path: "heart/check.blood",
+        text: "namespace heart\npub fn ask(x: str) -> str { x }\npub struct Browser { pub id: u64 }\npub fn Browser.ask(b: Browser, s: str) -> str { s }\npub fn judge(ask: str) -> str { ask }\n",
+    }
+    let idx: Index = build([f1, f2, f3])
+    let view_status: u64 = p1_find_path(idx, "View.status", "vein/view.blood")
+    let refuse_id: u64 = p1_find_path(idx, "refuse", "heart/answer.blood")
+    let route_id: u64 = p1_find_path(idx, "route", "heart/answer.blood")
+    let want_of_id: u64 = p1_find_path(idx, "want_of", "heart/answer.blood")
+    let free_ask: u64 = p1_find_path(idx, "ask", "heart/check.blood")
+    let browser_ask: u64 = p1_find_path(idx, "Browser.ask", "heart/check.blood")
+    let judge_id: u64 = p1_find_path(idx, "judge", "heart/check.blood")
+    assert view_status != u64.MAX && refuse_id != u64.MAX && route_id != u64.MAX && want_of_id != u64.MAX
+    assert free_ask != u64.MAX && browser_ask != u64.MAX && judge_id != u64.MAX
+    assert !idx.out_adj[refuse_id].contains(view_status)
+    assert !idx.out_adj[want_of_id].contains(route_id)
+    assert !idx.out_adj[judge_id].contains(browser_ask)
+    assert !idx.out_adj[judge_id].contains(free_ask)
+}
+
+test "phase1 cross-file constructor field chain narrows method receiver" {
+    let f1: SourceFile = SourceFile {
+        path: "vein/check.blood",
+        text: "namespace vein\npub struct Row { pub body: str }\npub struct Check { pub row: Row }\npub fn Row.text(r: Row, k: str) -> str { k }\npub fn Check.new() -> Check { Check { row: Row { body: \"\" } } }\npub fn Check.text(c: Check, k: str) -> str { c.row.text(k) }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "vein/view.blood",
+        text: "namespace vein\npub struct View { pub out: str }\npub fn View.text(v: View, s: str) -> str { s }\n",
+    }
+    let f3: SourceFile = SourceFile {
+        path: "vein/check_tests.blood",
+        text: "namespace vein\ntest \"row text\" {\n    let r = Check.new().row.clone()\n    assert r.text(\"a\") == \"a\"\n    assert Check.new().text(\"b\") == \"b\"\n}\n",
+    }
+    let idx: Index = build([f1, f2, f3])
+    let row_text: u64 = p1_find_path(idx, "Row.text", "vein/check.blood")
+    let check_text: u64 = p1_find_path(idx, "Check.text", "vein/check.blood")
+    let view_text: u64 = p1_find_path(idx, "View.text", "vein/view.blood")
+    let t_id: u64 = p1_find_path(idx, "row text", "vein/check_tests.blood")
+    assert row_text != u64.MAX && check_text != u64.MAX && view_text != u64.MAX && t_id != u64.MAX
+    let out: Vec<u64> = idx.out_adj[t_id]
+    assert out.contains(row_text)
+    assert out.contains(check_text)
+    assert !out.contains(view_text)
+}
+
+test "phase1 function value references still create caller and impact edges" {
+    let f1: SourceFile = SourceFile {
+        path: "app.blood",
+        text: "namespace demo\npub fn plain_path(p: str) -> str { p }\npub fn f(x: str) -> str { x }\npub fn use_val() -> str { let f = plain_path; f(\"/\") }\ntest \"uses val\" { assert use_val() == \"/\" }\n",
+    }
+    let idx: Index = build([f1])
+    let plain_id: u64 = p1_find_path(idx, "plain_path", "app.blood")
+    let use_id: u64 = p1_find_path(idx, "use_val", "app.blood")
+    let t_id: u64 = p1_find_path(idx, "uses val", "app.blood")
+    assert plain_id != u64.MAX && use_id != u64.MAX && t_id != u64.MAX
+    let rows: Vec<CallerRow> = caller_rows(idx, [plain_id])
+    assert rows.len() == 1u64 && rows[0].def_id == use_id
+    let imp: Vec<ImpactRow> = impact_rows(idx, [plain_id], 16u64)
+    let saw_use: bool = false
+    let saw_test: bool = false
+    for r in imp {
+        if r.def_id == use_id { saw_use = true }
+        if r.def_id == t_id { saw_test = true }
+    }
+    assert saw_use && saw_test
+}
+
+test "phase1 matching cross-file struct field preserves enum variant links" {
+    let f1: SourceFile = SourceFile {
+        path: "heart/types.blood",
+        text: "namespace heart\npub enum Does { Summary, Reminder, Cleanup }\npub struct Job { pub does: Does }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "heart/jobs.blood",
+        text: "namespace heart\npub fn do_run(j: Job) -> u64 {\n    match j.does {\n        .Summary => 1u64,\n        .Reminder => 2u64,\n        .Cleanup => 3u64,\n    }\n}\n",
+    }
+    let idx: Index = build([f1, f2])
+    let run_id: u64 = p1_find_path(idx, "do_run", "heart/jobs.blood")
+    let sum_id: u64 = p1_find_path(idx, "Does.Summary", "heart/types.blood")
+    let rem_id: u64 = p1_find_path(idx, "Does.Reminder", "heart/types.blood")
+    let cln_id: u64 = p1_find_path(idx, "Does.Cleanup", "heart/types.blood")
+    assert run_id != u64.MAX && sum_id != u64.MAX && rem_id != u64.MAX && cln_id != u64.MAX
+    let out: Vec<u64> = idx.out_adj[run_id]
+    assert out.contains(sum_id)
+    assert out.contains(rem_id)
+    assert out.contains(cln_id)
+}
+
+test "phase1 unmatched receiver hint falls back instead of dropping real field ref" {
+    let f1: SourceFile = SourceFile {
+        path: "app/places.blood",
+        text: "namespace app\npub struct Place { pub id: str }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "app/score.blood",
+        text: "namespace app\npub struct Score { pub place: str }\npub fn ranking(list: Vec<Place>) -> str {\n    let out: str = \"\"\n    for place in list { out = place.id }\n    out\n}\n",
+    }
+    let idx: Index = build([f1, f2])
+    let rank_id: u64 = p1_find_path(idx, "ranking", "app/score.blood")
+    let pid: u64 = p1_find_path(idx, "Place.id", "app/places.blood")
+    assert rank_id != u64.MAX && pid != u64.MAX
+    assert idx.out_adj[rank_id].contains(pid)
+}
+
+test "phase1 function parameter does not leak into later struct field default" {
+    let f1: SourceFile = SourceFile {
+        path: "defaults.blood",
+        text: "namespace demo\npub const shorthand_const: u64 = 7u64\npub fn before(shorthand_const: u64) -> u64 { shorthand_const }\npub struct Later { pub value: u64 = shorthand_const }\n",
+    }
+    let idx: Index = build([f1])
+    let c_id: u64 = p1_find_path(idx, "shorthand_const", "defaults.blood")
+    let before_id: u64 = p1_find_path(idx, "before", "defaults.blood")
+    let field_id: u64 = p1_find_path(idx, "Later.value", "defaults.blood")
+    assert c_id != u64.MAX && before_id != u64.MAX && field_id != u64.MAX
+    assert !idx.out_adj[before_id].contains(c_id)
+    assert idx.out_adj[field_id].contains(c_id)
+}
+
+test "phase1 cross-file field hints respect namespaces when struct names collide" {
+    let f1: SourceFile = SourceFile {
+        path: "other/dup.blood",
+        text: "namespace other\npub struct Leaf { pub v: u64 }\npub fn Leaf.text(l: Leaf) -> u64 { l.v }\npub struct Dup { pub row: Leaf }\n",
+    }
+    let f2: SourceFile = SourceFile {
+        path: "demo/dup.blood",
+        text: "namespace demo\npub struct Other { pub v: u64 }\npub fn Other.text(o: Other) -> u64 { o.v }\npub struct Dup { pub row: Other }\npub fn Dup.new() -> Dup { Dup { row: Other { v: 1u64 } } }\n",
+    }
+    let f3: SourceFile = SourceFile {
+        path: "demo/use.blood",
+        text: "namespace demo\npub fn use_dup() -> u64 {\n    let r = Dup.new().row.clone()\n    r.text()\n}\n",
+    }
+    let idx: Index = build([f1, f2, f3])
+    let use_id: u64 = p1_find_path(idx, "use_dup", "demo/use.blood")
+    let other_text: u64 = p1_find_path(idx, "Other.text", "demo/dup.blood")
+    let leaf_text: u64 = p1_find_path(idx, "Leaf.text", "other/dup.blood")
+    assert use_id != u64.MAX && other_text != u64.MAX && leaf_text != u64.MAX
+    assert idx.out_adj[use_id].contains(other_text)
+    assert !idx.out_adj[use_id].contains(leaf_text)
+}
