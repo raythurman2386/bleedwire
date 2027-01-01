@@ -527,7 +527,7 @@ test "phase1 unmatched receiver hint falls back instead of dropping real field r
     }
     let f2: SourceFile = SourceFile {
         path: "app/score.blood",
-        text: "namespace app\npub fn ranking(list: Vec<Place>) -> str {\n    let out: str = \"\"\n    for place in list { out = place.id }\n    out\n}\n",
+        text: "namespace app\npub struct Score { pub place: str }\npub fn ranking(list: Vec<Place>) -> str {\n    let out: str = \"\"\n    for place in list { out = place.id }\n    out\n}\n",
     }
     let idx: Index = build([f1, f2])
     let rank_id: u64 = p1_find_path(idx, "ranking", "app/score.blood")
