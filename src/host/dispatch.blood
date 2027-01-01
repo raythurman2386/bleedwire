@@ -41,7 +41,11 @@ priv fn run_report_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.Stdi
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     if o.mode == "quality-panel" {
-        let out: str = if o.json { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+        let out: str = if o.json {
+            quality_panel_opts_json(idx, o.quality_preset, o.quality_cut, Map.new<str, u64>())
+        } else {
+            quality_panel_opts_xml(idx, o.quality_preset, o.quality_cut, Map.new<str, u64>())
+        }
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     Option<u8>.None
@@ -274,6 +278,28 @@ priv fn emit_quality_delta_error(o: Opts, tag: str) -> u8 needs { std.sys.Stdio 
     1u8
 }
 
+priv fn run_quality_panel(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let churn: Map<str, u64> = Map.new()
+    if git_available(o.root) {
+        if hist_load_churn(o.root) is Option.Some(cd) {
+            for r in cd.rows {
+                churn.insert(r.path.clone(), r.commits)
+            }
+        }
+    }
+    let out: str = if o.json {
+        quality_panel_opts_json(idx, o.quality_preset, o.quality_cut, churn)
+    } else {
+        quality_panel_opts_xml(idx, o.quality_preset, o.quality_cut, churn)
+    }
+    emit_out(out, o, 0u8)
+}
+
+priv fn quality_acks_path(root: str) -> str {
+    if root.len() == 0u64 || root == "." { return ".bleedwire_quality_acks".clone() }
+    if root.ends_with("/") { "${root}.bleedwire_quality_acks" } else { "${root}/.bleedwire_quality_acks" }
+}
+
 priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let baseline: str = ""
     if o.query.len() == 0u64 {
@@ -301,8 +327,39 @@ priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.
             return emit_quality_delta_error(o, "git-unavailable")
         }
     }
-    let out: str = if o.json { quality_delta_json(idx, baseline) } else { quality_delta_xml(idx, baseline) }
-    let base: u8 = if out.contains("error='bad-baseline'") || out.contains("\"error\":\"bad-baseline\"") { 1u8 } else if out.contains("d_lines=") || out.contains("\"d_lines\":") { 2u8 } else { 0u8 }
+    let acks_path: str = quality_acks_path(o.root)
+    let existing_acks: str = read_text_opt(acks_path) ?? ""
+    if o.quality_ack {
+        let m: QualityAckMerge = quality_merge_acks(idx, baseline, existing_acks, o.quality_ack_reason)
+        if !m.ok {
+            return emit_quality_delta_error(o, m.error)
+        }
+        if m.total > 0u64 && m.ledger_text != existing_acks {
+            let wrote: bool = try {
+                std.sys.write_text(acks_path, m.ledger_text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote {
+                return emit_quality_delta_error(o, "ack-write-failed")
+            }
+        }
+        let out_ack: str = if o.json {
+            "{\"schema\":\"bleedwire.quality-ack/v1\",\"path\":${json_escape(acks_path)},\"added\":${m.added},\"updated\":${m.updated},\"total\":${m.total},\"stale_acks\":${m.stale},\"bad_acks\":${m.bad_lines}}\n"
+        } else {
+            "<quality-ack schema='bleedwire.quality-ack/v1' path='${xml_escape(acks_path)}' added='${m.added}' updated='${m.updated}' total='${m.total}' stale_acks='${m.stale}' bad_acks='${m.bad_lines}'/>\n"
+        }
+        return emit_out(out_ack, o, 0u8)
+    }
+    let out: str = if o.json {
+        quality_delta_with_acks_json(idx, baseline, existing_acks)
+    } else {
+        quality_delta_with_acks_xml(idx, baseline, existing_acks)
+    }
+    let is_err: bool = out.contains("error='bad-baseline'") || out.contains("\"error\":\"bad-baseline\"")
+    let has_debt: bool = if o.json { !out.contains("\"rows\":[]") } else { out.contains("<row ") }
+    let base: u8 = if is_err { 1u8 } else if has_debt { 2u8 } else { 0u8 }
     emit_out(out, o, base)
 }
 
@@ -826,6 +883,7 @@ priv fn run_knowledge_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.S
 
 priv fn run_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if o.mode == "run-trace" { return run_trace_mode(idx, o) }
+    if o.mode == "quality-panel" { return run_quality_panel(idx, o) }
     if run_map_modes(idx, o) is Option.Some(code) { return code }
     if run_report_modes(idx, o) is Option.Some(code) { return code }
     if run_neighbor_modes(idx, o) is Option.Some(code) { return code }

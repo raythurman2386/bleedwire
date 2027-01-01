@@ -32,6 +32,10 @@ priv struct Opts {
     no_ignore: bool,
     all_reaching: bool,
     verify: bool,
+    quality_preset: str,
+    quality_cut: u64,
+    quality_ack: bool,
+    quality_ack_reason: str,
 }
 
 priv fn find_eq(a: str) -> Option<u64> {
@@ -182,6 +186,25 @@ priv fn apply_history_flag(mut o: Opts, flag: str, val: str) -> bool {
     if flag == "pr-context" { o.mode = "pr-context"; o.query = val.clone(); return true }
     if flag == "quality-snapshot" { o.mode = "quality-snapshot"; o.query = val.clone(); return true }
     if flag == "quality-delta" { o.mode = "quality-delta"; o.query = val.clone(); return true }
+    if flag == "quality-preset" {
+        if val == "strict" || val == "default" || val == "lenient" {
+            o.quality_preset = val.clone()
+        } else {
+            o.mode = "bad"
+        }
+        return true
+    }
+    if flag == "quality-cut" {
+        let c: u64 = parse_u64_or(val, 0u64)
+        if c == 0u64 { o.mode = "bad" } else { o.quality_cut = c }
+        return true
+    }
+    if flag == "quality-ack" {
+        o.quality_ack = true
+        o.quality_ack_reason = val.clone()
+        if o.mode == "map" { o.mode = "quality-delta" }
+        return true
+    }
     if flag == "situ" { o.mode = "situ"; o.query = val.clone(); return true }
     false
 }
@@ -231,7 +254,7 @@ priv fn is_known_value_flag(flag: str) -> bool {
     if flag == "edit-check-strong" || flag == "edit-safety" || flag == "verify" { return true }
     if flag == "graph-query" || flag == "recall" || flag == "lego" || flag == "slice" || flag == "detail" || flag == "doc-drift" { return true }
     if flag == "clones" || flag == "pack-signatures" || flag == "explain-rank" || flag == "arch" || flag == "docs-dir" { return true }
-    if flag == "hotspots" || flag == "cochange" || flag == "owners" || flag == "pr-context" || flag == "quality-snapshot" || flag == "quality-delta" || flag == "situ" { return true }
+    if flag == "hotspots" || flag == "cochange" || flag == "owners" || flag == "pr-context" || flag == "quality-snapshot" || flag == "quality-delta" || flag == "quality-preset" || flag == "quality-cut" || flag == "quality-ack" || flag == "situ" { return true }
     if flag == "top-k" || flag == "depth" || flag == "max-bytes" || flag == "max-tokens" || flag == "max-file-size" || flag == "offset" || flag == "limit" || flag == "cache-max-bytes" || flag == "cache-max-entries" || flag == "json-output" { return true }
     if flag == "batch" || flag == "exclude" || flag == "cache" { return true }
     false
@@ -254,7 +277,7 @@ priv fn apply_value_flag(mut o: Opts, flag: str, val: str) -> bool needs { std.s
 }
 
 priv fn parse_opts(args: Vec<str>) -> Opts needs { std.sys.Stdio } {
-    let o: Opts = Opts { root: ".", mode: "map", query: "", top_k: 200u64, depth: 64u64, json: false, batch_path: "", mcp: false, max_bytes: 0u64, max_tokens: 0u64, max_file_size: 0u64, offset: 0u64, limit: 0u64, cache_max_bytes: 0u64, cache_max_entries: 0u64, verify_mode: "", edit_payload: "", apply: false, force: false, excludes: Vec.new<str>(), docs_dir: "", cache_dir: "", no_cache: false, cache_stats: false, cache_prune: false, no_ignore: false, all_reaching: false, verify: false }
+    let o: Opts = Opts { root: ".", mode: "map", query: "", top_k: 200u64, depth: 64u64, json: false, batch_path: "", mcp: false, max_bytes: 0u64, max_tokens: 0u64, max_file_size: 0u64, offset: 0u64, limit: 0u64, cache_max_bytes: 0u64, cache_max_entries: 0u64, verify_mode: "", edit_payload: "", apply: false, force: false, excludes: Vec.new<str>(), docs_dir: "", cache_dir: "", no_cache: false, cache_stats: false, cache_prune: false, no_ignore: false, all_reaching: false, verify: false, quality_preset: "default", quality_cut: 0u64, quality_ack: false, quality_ack_reason: "" }
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -282,7 +305,7 @@ priv fn parse_opts(args: Vec<str>) -> Opts needs { std.sys.Stdio } {
                     o.mode = "bad"
                     return o
                 }
-                let optional_bare: bool = flag == "quality-delta" || flag == "test-gate" || flag == "situ"
+                let optional_bare: bool = flag == "quality-delta" || flag == "quality-ack" || flag == "test-gate" || flag == "situ"
                 if optional_bare && i + 1u64 < args.len() && args[i + 1u64].starts_with("-") {
                     val = "".clone()
                 } else if i + 1u64 < args.len() {

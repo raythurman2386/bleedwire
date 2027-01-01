@@ -110,17 +110,183 @@ pub fn metrics_json(idx: Index) -> str {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 10. quality-panel
+// 10. quality-panel (orthogonal evidence families + presets/cuts)
+
+priv const QP_SCHEMA: str = "bleedwire.quality-panel/v1"
+
+priv struct QPanelConfig {
+    bar_cc: u64,
+    bar_lines: u64,
+    bar_nest: u64,
+    bar_params: u64,
+    bar_fan_out: u64,
+    bar_fan_in: u64,
+    bar_churn: u64,
+    default_cut: u64,
+    use_historical: bool,
+}
+
+priv fn qp_norm_preset(preset: str) -> str {
+    if preset == "strict" { return "strict".clone() }
+    if preset == "lenient" { return "lenient".clone() }
+    "default".clone()
+}
+
+priv fn qp_config(preset: str) -> QPanelConfig {
+    if preset == "strict" {
+        return QPanelConfig {
+            bar_cc: 6u64,
+            bar_lines: 40u64,
+            bar_nest: 3u64,
+            bar_params: 4u64,
+            bar_fan_out: 6u64,
+            bar_fan_in: 4u64,
+            bar_churn: 5u64,
+            default_cut: 2u64,
+            use_historical: false,
+        }
+    }
+    if preset == "lenient" {
+        return QPanelConfig {
+            bar_cc: 10u64,
+            bar_lines: 60u64,
+            bar_nest: 5u64,
+            bar_params: 6u64,
+            bar_fan_out: 10u64,
+            bar_fan_in: 8u64,
+            bar_churn: 5u64,
+            default_cut: 1u64,
+            use_historical: true,
+        }
+    }
+    QPanelConfig {
+        bar_cc: 8u64,
+        bar_lines: 50u64,
+        bar_nest: 4u64,
+        bar_params: 5u64,
+        bar_fan_out: 8u64,
+        bar_fan_in: 5u64,
+        bar_churn: 5u64,
+        default_cut: 2u64,
+        use_historical: true,
+    }
+}
+
+/// Approximate maximum brace nesting depth inside a definition's body (excluding outer `{}`).
+priv fn qp_max_nesting(src: str) -> u64 {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let depth: u64 = 0u64
+    let max_d: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                let q: u8 = src.byte(i)
+                if q == '\\' { i += 2u64; continue }
+                i += 1u64
+                if q == '"' { break }
+            }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let q: u8 = src.byte(i)
+                if q == '\\' { i += 2u64; continue }
+                i += 1u64
+                if q == '\'' { break }
+            }
+            continue
+        }
+        if b == '{' {
+            depth += 1u64
+            if depth > max_d { max_d = depth }
+        } else if b == '}' {
+            if depth > 0u64 { depth -= 1u64 }
+        }
+        i += 1u64
+    }
+    if max_d > 0u64 { max_d - 1u64 } else { 0u64 }
+}
+
+/// Per-def count of doc-drift missing-symbol claims (reusing `docdrift.blood` scanners).
+priv fn qp_doc_drift_flags(idx: Index) -> Vec<bool> {
+    let n: u64 = idx.defs.len()
+    let flags: Vec<bool> = Vec.filled(n, false)
+    let names: Map<str, u64> = Map.with_capacity<str, u64>(n * 2u64 + 8u64)
+    for i in 0..n {
+        let d: Def = idx.defs[i]
+        if d.name.len() > 0u64 && !names.contains_str(d.name) {
+            names.insert(d.name.clone(), 1u64)
+        }
+        if d.final_name.len() > 0u64 && !names.contains_str(d.final_name) {
+            names.insert(d.final_name.clone(), 1u64)
+        }
+    }
+    let st: DdState = DdState {
+        names,
+        seen: Map.new<str, u64>(),
+        rows: Vec.new(),
+        checked: 0u64,
+        all_drift: 0u64,
+        filter: "",
+    }
+    for i in 0..n {
+        let d: Def = idx.defs[i]
+        if d.doc.trim().len() == 0u64 { continue }
+        let before: u64 = st.rows.len()
+        let claim: str = dd_clip(d.doc)
+        dd_scan_backticks(mut st, d.doc, d.path, d.line, d.name, claim)
+        dd_scan_calls(mut st, d.doc, d.path, d.line, d.name, claim)
+        if st.rows.len() > before {
+            flags[i] = true
+        }
+    }
+    flags
+}
+
+/// Per-def clone peer count from Type-2 token-skeleton clone groups.
+priv fn qp_clone_peers(idx: Index) -> Vec<u64> {
+    let n: u64 = idx.defs.len()
+    let peers: Vec<u64> = Vec.filled(n, 0u64)
+    let res: ClResult = cl_find_groups(idx, CL_DEFAULT_MIN_LINES)
+    for g in res.groups {
+        let k: u64 = if g.members.len() > 1u64 { g.members.len() - 1u64 } else { 0u64 }
+        for mid in g.members {
+            if mid < n && k > peers[mid] {
+                peers[mid] = k
+            }
+        }
+    }
+    peers
+}
+
+priv fn qp_push_sep(mut s: str, sep: str, tok: str) {
+    if s.len() > 0u64 { s.push(sep) }
+    s.push(tok)
+}
 
 priv struct QRiskRow {
     id: u64,
-    count: u64,
+    agreement: u64,
+    deep_untested: bool,
     rank_key: u64,
     path: str,
     line: u64,
+    families: str,
     signals: str,
+    join: str,
+    why: str,
     cc: u64,
     lines: u64,
+    nest: u64,
+    params: u64,
     fan_in: u64,
     fan_out: u64,
 }
@@ -131,8 +297,11 @@ impl std.Eq for QRiskRow {
 
 impl std.Ord for QRiskRow {
     @inline fn cmp(a: Self, b: Self) -> Ordering {
-        if a.count != b.count {
-            return if a.count > b.count { Ordering.Less } else { Ordering.Greater }
+        if a.agreement != b.agreement {
+            return if a.agreement > b.agreement { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.deep_untested != b.deep_untested {
+            return if a.deep_untested { Ordering.Less } else { Ordering.Greater }
         }
         if a.rank_key != b.rank_key {
             return if a.rank_key < b.rank_key { Ordering.Less } else { Ordering.Greater }
@@ -144,93 +313,306 @@ impl std.Ord for QRiskRow {
     @inline fn unordered(_v: Self) -> bool { false }
 }
 
-priv fn q_quality_rows(idx: Index) -> Vec<QRiskRow> {
+priv struct QPanelReport {
+    preset: str,
+    cut: u64,
+    cut_reachable: bool,
+    total_families: u64,
+    enabled_families: str,
+    enabled_n: u64,
+    available_families: u64,
+    unavailable: str,
+    defs: u64,
+    below_cut: u64,
+    no_family: u64,
+    deep_untested: u64,
+    tested_scope: u64,
+    cfg: QPanelConfig,
+    rows: Vec<QRiskRow>,
+}
+
+priv fn q_quality_report(idx: Index, preset_raw: str, cut_opt: u64, churn: Map<str, u64>) -> QPanelReport {
+    let preset: str = qp_norm_preset(preset_raw)
+    let cfg: QPanelConfig = qp_config(preset)
+    let cut: u64 = if cut_opt > 0u64 { cut_opt } else { cfg.default_cut }
+    let has_historical: bool = churn.len() > 0u64
+    let enabled_families: str = if cfg.use_historical {
+        "structural,coupling,coverage,lexical,duplication,historical".clone()
+    } else {
+        "structural,coupling,coverage,lexical,duplication".clone()
+    }
+    let enabled_n: u64 = if cfg.use_historical { 6u64 } else { 5u64 }
+    let available_families: u64 = if cfg.use_historical && has_historical { 6u64 } else { 5u64 }
+    let unavailable: str = if cfg.use_historical && !has_historical { "historical".clone() } else { "".clone() }
+    let cut_reachable: bool = cut <= available_families
+
     let tested: Vec<bool> = q_reachable_from_tests(idx)
     let dead_ids: Vec<u64> = dead_defs(idx)
     let n: u64 = idx.defs.len()
     let dead: Vec<bool> = Vec.filled(n, false)
     for id in dead_ids { dead[id] = true }
-    let rows: Vec<QRiskRow> = Vec.new()
+    let drift: Vec<bool> = qp_doc_drift_flags(idx)
+    let clone_peers: Vec<u64> = qp_clone_peers(idx)
     let file_idx: Map<str, u64> = q_file_index(idx)
+
+    let rows: Vec<QRiskRow> = Vec.new()
+    let defs: u64 = 0u64
+    let below_cut: u64 = 0u64
+    let no_family: u64 = 0u64
+    let deep_untested_n: u64 = 0u64
+    let tested_scope: u64 = 0u64
+
     for i in 0..n {
         let d: Def = idx.defs[i]
         if !is_printable_kind(d.kind) { continue }
+        defs += 1u64
+        if tested[i] { tested_scope += 1u64 }
+        let src: str = q_def_source(idx, i, file_idx)
         let m: QMetric = q_def_metric(idx, i, file_idx)
-        let mut_count: u64 = 0u64
-        let mut_sig: str = ""
-        if m.cc >= 8u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("high_complexity") }
-        if m.lines >= 50u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("long_body") }
-        if m.fan_out >= 8u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("high_fan_out") }
+        let nest: u64 = qp_max_nesting(src)
+
+        let fam_count: u64 = 0u64
+        let fams: str = ""
+        let sigs: str = ""
+        let why: str = ""
+
+        // Family 1: structural (cc, lines, nesting, params)
+        let struct_hit: bool = false
+        let struct_why: str = ""
+        if m.cc >= cfg.bar_cc {
+            struct_hit = true
+            qp_push_sep(mut sigs, " ", "high_complexity")
+            qp_push_sep(mut struct_why, " ", "cc=${m.cc}")
+        }
+        if m.lines >= cfg.bar_lines {
+            struct_hit = true
+            qp_push_sep(mut sigs, " ", "long_body")
+            qp_push_sep(mut struct_why, " ", "lines=${m.lines}")
+        }
+        if nest >= cfg.bar_nest {
+            struct_hit = true
+            qp_push_sep(mut sigs, " ", "deep_nesting")
+            qp_push_sep(mut struct_why, " ", "nest=${nest}")
+        }
+        if m.params >= cfg.bar_params {
+            struct_hit = true
+            qp_push_sep(mut sigs, " ", "many_params")
+            qp_push_sep(mut struct_why, " ", "params=${m.params}")
+        }
+        if struct_hit {
+            fam_count += 1u64
+            qp_push_sep(mut fams, ",", "structural")
+            qp_push_sep(mut why, "; ", "structural(${struct_why})")
+        }
+
+        // Family 2: coupling (fan_out, fan_in, dead_candidate)
+        let coup_hit: bool = false
+        let coup_why: str = ""
+        if m.fan_out >= cfg.bar_fan_out {
+            coup_hit = true
+            qp_push_sep(mut sigs, " ", "high_fan_out")
+            qp_push_sep(mut coup_why, " ", "fan_out=${m.fan_out}")
+        }
+        if m.fan_in >= cfg.bar_fan_in {
+            coup_hit = true
+            qp_push_sep(mut sigs, " ", "many_callers")
+            qp_push_sep(mut coup_why, " ", "fan_in=${m.fan_in}")
+        }
+        if dead[i] {
+            coup_hit = true
+            qp_push_sep(mut sigs, " ", "dead_candidate")
+            qp_push_sep(mut coup_why, " ", "dead_candidate")
+        }
+        if coup_hit {
+            fam_count += 1u64
+            qp_push_sep(mut fams, ",", "coupling")
+            qp_push_sep(mut why, "; ", "coupling(${coup_why})")
+        }
+
+        // Family 3: coverage (untested)
+        let cov_hit: bool = false
         let untestable_skip: bool = d.name == "main" || d.final_name == "main" || d.parent.len() > 0u64
         if d.kind == "fn" && !untestable_skip && (m.fan_in + m.fan_out > 0u64) && !tested[i] {
-            mut_count += 1u64
-            if mut_sig.len() > 0u64 { mut_sig.push(" ") }
-            mut_sig.push("untested")
+            cov_hit = true
+            fam_count += 1u64
+            qp_push_sep(mut fams, ",", "coverage")
+            qp_push_sep(mut sigs, " ", "untested")
+            qp_push_sep(mut why, "; ", "coverage(untested)")
         }
-        if dead[i] { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("dead_candidate") }
-        if m.fan_in >= 5u64 { mut_count += 1u64; if mut_sig.len() > 0u64 { mut_sig.push(" ") }; mut_sig.push("many_callers") }
-        if mut_count == 0u64 { continue }
+
+        // Family 4: lexical (doc_drift, confusable_name)
+        let lex_hit: bool = false
+        let lex_why: str = ""
+        if drift[i] {
+            lex_hit = true
+            qp_push_sep(mut sigs, " ", "doc_drift")
+            qp_push_sep(mut lex_why, " ", "doc_drift")
+        }
+        if d.kind == "fn" && !is_test_kind(d.kind) && (d.final_name.len() == 1u64 || d.final_name.len() > 48u64) {
+            lex_hit = true
+            qp_push_sep(mut sigs, " ", "confusable_name")
+            qp_push_sep(mut lex_why, " ", "name_len=${d.final_name.len()}")
+        }
+        if lex_hit {
+            fam_count += 1u64
+            qp_push_sep(mut fams, ",", "lexical")
+            qp_push_sep(mut why, "; ", "lexical(${lex_why})")
+        }
+
+        // Family 5: duplication (Type-2 clone group member)
+        let dup_hit: bool = clone_peers[i] > 0u64
+        if dup_hit {
+            fam_count += 1u64
+            qp_push_sep(mut fams, ",", "duplication")
+            qp_push_sep(mut sigs, " ", "clone_dup")
+            qp_push_sep(mut why, "; ", "duplication(peers=${clone_peers[i]})")
+        }
+
+        // Family 6: historical (file commit churn, when git history is supplied & preset enables it)
+        if cfg.use_historical && has_historical {
+            let touches: u64 = churn.lookup_str(d.path) ?? 0u64
+            if touches >= cfg.bar_churn {
+                fam_count += 1u64
+                qp_push_sep(mut fams, ",", "historical")
+                qp_push_sep(mut sigs, " ", "high_churn")
+                qp_push_sep(mut why, "; ", "historical(churn=${touches})")
+            }
+        }
+
+        if fam_count == 0u64 {
+            no_family += 1u64
+            continue
+        }
+        if fam_count < cut {
+            below_cut += 1u64
+            continue
+        }
+
+        let is_deep_untested: bool = struct_hit && cov_hit && (nest >= 3u64 || m.cc >= cfg.bar_cc)
+        let join: str = ""
+        if is_deep_untested {
+            deep_untested_n += 1u64
+            qp_push_sep(mut join, ",", "deep+untested")
+        }
+        if dup_hit && cov_hit {
+            qp_push_sep(mut join, ",", "clone+untested")
+        }
+
         let rank_val: f64 = if i < idx.rank.len() { idx.rank[i] } else { 0.0f64 }
         let rank_key: u64 = if rank_val > 0.0f64 { u64.MAX - score_key(rank_val) } else { u64.MAX }
         rows.push(QRiskRow {
             id: i,
-            count: mut_count,
+            agreement: fam_count,
+            deep_untested: is_deep_untested,
             rank_key,
             path: d.path.clone(),
             line: d.line,
-            signals: mut_sig,
+            families: fams,
+            signals: sigs,
+            join,
+            why,
             cc: m.cc,
             lines: m.lines,
+            nest,
+            params: m.params,
             fan_in: m.fan_in,
             fan_out: m.fan_out,
         })
     }
     rows.sort()
-    rows
+    QPanelReport {
+        preset,
+        cut,
+        cut_reachable,
+        total_families: 6u64,
+        enabled_families,
+        enabled_n,
+        available_families,
+        unavailable,
+        defs,
+        below_cut,
+        no_family,
+        deep_untested: deep_untested_n,
+        tested_scope,
+        cfg,
+        rows,
+    }
 }
 
-/// Risky defs ranked by count of agreeing quality signals, with definitions comment, as XML.
-pub fn quality_panel_xml(idx: Index) -> str {
-    let rows: Vec<QRiskRow> = q_quality_rows(idx)
-    let mut_defs: u64 = 0u64
-    for i in 0..idx.defs.len() {
-        if is_printable_kind(idx.defs[i].kind) { mut_defs += 1u64 }
-    }
+/// Risky defs ranked by distinct agreeing orthogonal evidence families, with preset/cut/churn, as XML.
+pub fn quality_panel_opts_xml(idx: Index, preset: str, cut: u64, churn: Map<str, u64>) -> str {
+    let rep: QPanelReport = q_quality_report(idx, preset, cut, churn)
+    let cut_reach_str: str = if rep.cut_reachable { "1" } else { "0" }
     let out: str = ""
-    out.push("<!-- bleedwire quality-panel signal definitions: high_complexity = approximate cc >= 8; long_body = lines >= 50; high_fan_out = fan_out >= 8; untested = non-test top-level/type fn with call edges and no reaching test (excludes entry main and container members); dead_candidate = in dead_defs; many_callers = fan_in >= 5. Ranked by count of agreeing signals (not blended), then rank desc, then path/line. Counts are call-graph floors: a zero means none found, never none exists. -->\n")
-    out.push("<quality-panel defs='${mut_defs}' risky='${rows.len()}' counts_floor='1'>\n")
-    for r in rows {
+    out.push("<!-- bleedwire quality-panel schema=${QP_SCHEMA}: 6 orthogonal evidence families (structural, coupling, coverage, lexical, duplication, historical), ranked by agreement count (distinct families fired, never weighted composite), then deep+untested join, then rank desc, then path/line. Presets: strict (5 static families, tighter bars, cut=2), default (6 families, cut=2), lenient (6 families, cut=1). structural: cc>=${rep.cfg.bar_cc} | lines>=${rep.cfg.bar_lines} | nest>=${rep.cfg.bar_nest} | params>=${rep.cfg.bar_params}; coupling: fan_out>=${rep.cfg.bar_fan_out} | fan_in>=${rep.cfg.bar_fan_in} | dead_candidate; coverage: non-test top-level/type fn with call edges and no reaching test (excludes entry main and container members); lexical: doc_drift | confusable_name; duplication: Type-2 clone group member; historical: file commits>=${rep.cfg.bar_churn} when git churn available. Counts are call-graph floors: a zero means none found, never none exists. -->\n")
+    out.push("<quality-panel defs='${rep.defs}' risky='${rep.rows.len()}' schema='${QP_SCHEMA}' preset='${rep.preset}' cut='${rep.cut}' cut_reachable='${cut_reach_str}' families='${rep.total_families}' enabled='${rep.enabled_families}' enabled_n='${rep.enabled_n}' available_families='${rep.available_families}'")
+    if rep.unavailable.len() > 0u64 {
+        out.push(" unavailable='${rep.unavailable}'")
+    }
+    out.push(" below_cut='${rep.below_cut}' no_family='${rep.no_family}' tested_scope='${rep.tested_scope}' deep_untested='${rep.deep_untested}' counts_floor='1'>\n")
+    for r in rep.rows {
         let d: Def = idx.defs[r.id]
         let rank_val: f64 = if r.id < idx.rank.len() { idx.rank[r.id] } else { 0.0f64 }
-        out.push("<r t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' count='${r.count}' signals='${xml_escape(r.signals)}' cc='${r.cc}' lines='${r.lines}' fan_in='${r.fan_in}' fan_out='${r.fan_out}' rank='${fmt4(rank_val)}'/>\n")
+        out.push("<r t='${xml_escape(d.kind)}' n='${xml_escape(d.name)}' sc='${xml_escape(d.ns)}' p='${xml_escape(d.path)}:${d.line}' line='${d.line}' agreement='${r.agreement}' of='${rep.available_families}' count='${r.agreement}' families='${xml_escape(r.families)}' signals='${xml_escape(r.signals)}'")
+        if r.join.len() > 0u64 {
+            out.push(" join='${xml_escape(r.join)}'")
+        }
+        out.push(" why='${xml_escape(r.why)}' cc='${r.cc}' lines='${r.lines}' nest='${r.nest}' params='${r.params}' fan_in='${r.fan_in}' fan_out='${r.fan_out}' rank='${fmt4(rank_val)}'/>\n")
     }
     out.push("</quality-panel>\n")
     out
 }
 
-/// Risky defs ranked by count of agreeing quality signals, as JSON.
-pub fn quality_panel_json(idx: Index) -> str {
-    let rows: Vec<QRiskRow> = q_quality_rows(idx)
-    let mut_defs: u64 = 0u64
-    for i in 0..idx.defs.len() {
-        if is_printable_kind(idx.defs[i].kind) { mut_defs += 1u64 }
+/// Risky defs ranked by distinct agreeing orthogonal evidence families, with preset/cut/churn, as JSON.
+pub fn quality_panel_opts_json(idx: Index, preset: str, cut: u64, churn: Map<str, u64>) -> str {
+    let rep: QPanelReport = q_quality_report(idx, preset, cut, churn)
+    let cut_reach_num: u64 = if rep.cut_reachable { 1u64 } else { 0u64 }
+    let out: str = "{\"schema\":\"${QP_SCHEMA}\",\"preset\":${json_escape(rep.preset)},\"cut\":${rep.cut},\"cut_reachable\":${cut_reach_num},\"families\":${rep.total_families},\"enabled\":["
+    let en_parts: Vec<str> = rep.enabled_families.split(",")
+    for ei in 0..en_parts.len() {
+        if ei > 0u64 { out.push(",") }
+        out.push(json_escape(en_parts[ei]))
     }
-    let out: str = "{\"defs\":${mut_defs},\"risky\":${rows.len()},\"counts_floor\":1,\"signal_defs\":{\"high_complexity\":\"approx cc >= 8\",\"long_body\":\"lines >= 50\",\"high_fan_out\":\"fan_out >= 8\",\"untested\":\"non-test top-level/type fn with in/out edges and no reaching test (excludes entry main and container members)\",\"dead_candidate\":\"in dead_defs\",\"many_callers\":\"fan_in >= 5\"},\"rows\":["
-    for i in 0..rows.len() {
+    out.push("],\"enabled_n\":${rep.enabled_n},\"available_families\":${rep.available_families},\"unavailable\":[")
+    if rep.unavailable.len() > 0u64 {
+        let un_parts: Vec<str> = rep.unavailable.split(",")
+        for ui in 0..un_parts.len() {
+            if ui > 0u64 { out.push(",") }
+            out.push(json_escape(un_parts[ui]))
+        }
+    }
+    out.push("],\"defs\":${rep.defs},\"risky\":${rep.rows.len()},\"below_cut\":${rep.below_cut},\"no_family\":${rep.no_family},\"tested_scope\":${rep.tested_scope},\"deep_untested\":${rep.deep_untested},\"counts_floor\":1,\"family_defs\":{\"structural\":\"cc>=${rep.cfg.bar_cc} | lines>=${rep.cfg.bar_lines} | nest>=${rep.cfg.bar_nest} | params>=${rep.cfg.bar_params}\",\"coupling\":\"fan_out>=${rep.cfg.bar_fan_out} | fan_in>=${rep.cfg.bar_fan_in} | dead_candidate\",\"coverage\":\"non-test top-level/type fn with call edges and no reaching test (excludes entry main and container members)\",\"lexical\":\"doc_drift | confusable_name\",\"duplication\":\"Type-2 clone group member\",\"historical\":\"file commits>=${rep.cfg.bar_churn} when git churn available\"},\"rows\":[")
+    for i in 0..rep.rows.len() {
         if i > 0u64 { out.push(",") }
-        let r: QRiskRow = rows[i]
+        let r: QRiskRow = rep.rows[i]
         let d: Def = idx.defs[r.id]
         let rank_val: f64 = if r.id < idx.rank.len() { idx.rank[r.id] } else { 0.0f64 }
-        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"count\":${r.count},\"signals\":[")
-        let parts: Vec<str> = r.signals.split(" ")
-        for si in 0..parts.len() {
-            if si > 0u64 { out.push(",") }
-            out.push(json_escape(parts[si]))
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"sc\":${json_escape(d.ns)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"agreement\":${r.agreement},\"of\":${rep.available_families},\"count\":${r.agreement},\"families\":[")
+        let fparts: Vec<str> = r.families.split(",")
+        for fi in 0..fparts.len() {
+            if fi > 0u64 { out.push(",") }
+            out.push(json_escape(fparts[fi]))
         }
-        out.push("],\"cc\":${r.cc},\"lines\":${r.lines},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"rank\":${fmt4(rank_val)}}")
+        out.push("],\"signals\":[")
+        let sparts: Vec<str> = r.signals.split(" ")
+        for si in 0..sparts.len() {
+            if si > 0u64 { out.push(",") }
+            out.push(json_escape(sparts[si]))
+        }
+        out.push("],\"join\":${json_escape(r.join)},\"why\":${json_escape(r.why)},\"cc\":${r.cc},\"lines\":${r.lines},\"nest\":${r.nest},\"params\":${r.params},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"rank\":${fmt4(rank_val)}}")
     }
     out.push("]}\n")
     out
+}
+
+/// Risky defs ranked by count of agreeing orthogonal quality families (default preset, cut=2), as XML.
+pub fn quality_panel_xml(idx: Index) -> str {
+    quality_panel_opts_xml(idx, "default", 0u64, Map.new<str, u64>())
+}
+
+/// Risky defs ranked by count of agreeing orthogonal quality families (default preset, cut=2), as JSON.
+pub fn quality_panel_json(idx: Index) -> str {
+    quality_panel_opts_json(idx, "default", 0u64, Map.new<str, u64>())
 }
 
 // ---------------------------------------------------------------------------------------------

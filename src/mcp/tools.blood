@@ -305,7 +305,23 @@ priv fn mcp_tool_quality_panel(idx: Index, args: Option<std.json.Value>) -> str 
     let js_opt: Option<bool> = mcp_require_json(args)
     if js_opt is .None { return mcp_tool_error("argument 'json' must be a boolean") }
     let js: bool = js_opt ?? false
-    let out: str = if js { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+    let preset_opt: Option<str> = mcp_arg_str_default(args, "preset", "default")
+    if preset_opt is .None { return mcp_tool_error("argument 'preset' must be a string") }
+    let preset: str = preset_opt ?? "default"
+    if preset != "strict" && preset != "default" && preset != "lenient" {
+        return mcp_tool_error("argument 'preset' must be 'strict', 'default', or 'lenient'")
+    }
+    let cut_opt: Option<u64> = mcp_arg_u64(args, "cut", 0u64)
+    if cut_opt is .None { return mcp_tool_error("argument 'cut' must be a positive integer") }
+    let cut: u64 = cut_opt ?? 0u64
+    if mcp_args_field(args, "cut") is .Some(_) && cut == 0u64 {
+        return mcp_tool_error("argument 'cut' must be a positive integer")
+    }
+    let out: str = if js {
+        quality_panel_opts_json(idx, preset, cut, Map.new<str, u64>())
+    } else {
+        quality_panel_opts_xml(idx, preset, cut, Map.new<str, u64>())
+    }
     mcp_tool_ok(out)
 }
 
@@ -323,10 +339,13 @@ priv fn mcp_tool_quality_delta(idx: Index, args: Option<std.json.Value>) -> str 
     let baseline_opt: Option<str> = mcp_arg_str(args, "baseline")
     if baseline_opt is .None { return mcp_tool_error("missing or invalid argument 'baseline' (expected string)") }
     let baseline: str = baseline_opt ?? ""
+    let acks_opt: Option<str> = mcp_arg_str_default(args, "acks", "")
+    if acks_opt is .None { return mcp_tool_error("argument 'acks' must be a string") }
+    let acks: str = acks_opt ?? ""
     let out: str = if js {
-        quality_delta_json(idx, baseline)
+        quality_delta_with_acks_json(idx, baseline, acks)
     } else {
-        quality_delta_xml(idx, baseline)
+        quality_delta_with_acks_xml(idx, baseline, acks)
     }
     let bad: bool = if js {
         out.contains("\"error\":\"bad-baseline\"")

@@ -253,6 +253,15 @@ test "mcp tools/call exposes quality snapshot and delta" {
     assert bad_jtext.contains("\"error\":\"bad-baseline\"")
     let bad_jval: std.json.Value = std.json.decode<std.json.Value>(bad_jtext)?
     assert bad_jval.get("count")? == std.json.decode<std.json.Value>("0")?
+
+    // Inline acks ledger suppresses acknowledged regressions over MCP (still read-only).
+    let acks_ledger: str = "ack metrics src/a.blood:fn:target 12 accepted in test\nack dead_code src/a.blood:fn:stale_sym 1 stale\n"
+    let acked_json: str = mcp_test_call(cur_idx, "bleedwire_quality_delta", "{\"baseline\":${json_escape(baseline)},\"acks\":${json_escape(acks_ledger)},\"json\":true}")
+    assert !mcp_test_is_error(acked_json)?
+    let acked_val: std.json.Value = std.json.decode<std.json.Value>(mcp_test_content_text(acked_json)?)?
+    assert acked_val.get("count")? == std.json.decode<std.json.Value>("0")?
+    assert acked_val.get("acked")? == std.json.decode<std.json.Value>("1")?
+    assert acked_val.get("stale_acks")? == std.json.decode<std.json.Value>("1")?
 }
 
 test "mcp tools/call exposes pure query verbs in XML and JSON" {
@@ -358,10 +367,16 @@ test "mcp tools/call exposes pure query verbs in XML and JSON" {
     let qp_xml: str = mcp_test_call(idx, "bleedwire_quality_panel", "{}")
     assert !mcp_test_is_error(qp_xml)?
     assert mcp_test_content_text(qp_xml)?.contains("<quality-panel defs='7'")
-    let qp_json: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"json\":true}")
+    let qp_json: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"json\":true,\"preset\":\"strict\",\"cut\":2}")
     assert !mcp_test_is_error(qp_json)?
     let qp_val: std.json.Value = std.json.decode<std.json.Value>(mcp_test_content_text(qp_json)?)?
     assert qp_val.get("defs")? == std.json.decode<std.json.Value>("7")?
+    assert qp_val.get("preset")? == std.json.Value.Str { value: "strict" }
+    assert qp_val.get("cut")? == std.json.decode<std.json.Value>("2")?
+    let qp_bad_preset: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"preset\":\"bogus\"}")
+    assert mcp_test_is_error(qp_bad_preset)?
+    let qp_bad_cut: str = mcp_test_call(idx, "bleedwire_quality_panel", "{\"cut\":0}")
+    assert mcp_test_is_error(qp_bad_cut)?
 
     let aff_xml: str = mcp_test_call(idx, "bleedwire_affected", "{\"path\":\"a.blood\"}")
     assert !mcp_test_is_error(aff_xml)?
