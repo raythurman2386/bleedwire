@@ -33,40 +33,23 @@ priv fn report_missing(mode: str, query: str, json: bool) -> u8 needs { std.sys.
 }
 
 priv fn found_zero(out: str) -> bool {
-    out.contains("found='0'") || out.contains("\"found\":0")
+    output_field_zero(out, "found")
 }
 
 priv fn emit_out(out: str, o: Opts, base_code: u8) -> u8 needs { std.sys.Stdio } {
-    let _limit: u64 = o.max_tokens
-    let w: u8 = write_stdout(out)
+    let final_out: str = out.clone()
+    let shaped_withheld: u64 = 0u64
+    let shaped_oc: u64 = 0u64
+    if o.max_tokens > 0u64 || o.offset > 0u64 || o.limit > 0u64 {
+        let sh: ShapedOutput = shape_output(out, o.mode.clone(), o.max_tokens, o.offset, o.limit)
+        final_out = sh.text.clone()
+        shaped_withheld = sh.withheld
+        shaped_oc = sh.over_ceiling
+    }
+    let w: u8 = write_stdout(final_out)
     if w != 0u8 { return w }
+    if o.max_tokens > 0u64 && (shaped_withheld > 0u64 || shaped_oc > 0u64) { return 3u8 }
     base_code
-}
-
-priv fn bw_num_after(s: str, needle: str) -> u64 {
-    let pos: u64 = try {
-        std.text.find(s, needle)?
-    } catch {
-        std.NotFound { .. } => return 0u64
-    }
-    let i0: u64 = pos + needle.len()
-    let i: u64 = i0
-    let val: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b < '0' || b > '9' { break }
-        val = val * 10u64 + (b - '0').to_u64()
-        i += 1u64
-    }
-    val
-}
-
-priv fn bw_budget_base(out: str) -> u8 {
-    let w1: u64 = bw_num_after(out, "withheld='")
-    let o1: u64 = bw_num_after(out, "over_ceiling='")
-    let w2: u64 = bw_num_after(out, "\"withheld\":")
-    let o2: u64 = bw_num_after(out, "\"over_ceiling\":")
-    if w1 > 0u64 || o1 > 0u64 || w2 > 0u64 || o2 > 0u64 { 3u8 } else { 0u8 }
 }
 
 priv fn emit_found(out: str, o: Opts) -> u8 needs { std.sys.Stdio } {
@@ -101,7 +84,7 @@ priv fn bw_read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
 }
 
 priv fn bw_hist_error(out: str) -> bool {
-    found_zero(out) || out.contains("error='") || out.contains("\"error\":")
+    found_zero(out) || output_field_present(out, "error")
 }
 
 priv fn bw_edit_hash_callers(idx: Index, id: u64) -> bool {

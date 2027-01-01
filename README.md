@@ -6,7 +6,7 @@ A ripwire-style code map and change-safety toolkit for **Blood source trees**, w
 Documentation:
 
 - [docs/COMMANDS.md](docs/COMMANDS.md) — complete flag/mode reference, defaults, exit codes
-- [docs/MCP.md](docs/MCP.md) — stdio MCP server (38 tools)
+- [docs/MCP.md](docs/MCP.md) — stdio MCP server (42 tools)
 - [docs/CONFIG.md](docs/CONFIG.md) — cache, environment, knobs, git paths, planned config
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, guarantees, edit/cache safety
 - [docs/RELEASE.md](docs/RELEASE.md) — release checklist, benchmarks, parser pin updates
@@ -21,7 +21,7 @@ Documentation:
 ```sh
 export BLOOD_CC="$(command -v clang)"   # clang required by the Blood toolchain
 blood check .                            # workspace: all packages, Blood 0.0.28
-BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 151 tests, fresh
+BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 214 tests, fresh
 blood lint bleedwire                     # 0 lint findings (also lint bleedwire.host,
                                          # bleedwire.mcp, blood-syntax, or `blood lint .`)
 mkdir -p target
@@ -33,7 +33,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ```sh
 # orient / map / task bundles
 ./target/bleedwire [PATH]                            # ranked map (XML, top 200, external/amb/entry)
-./target/bleedwire [PATH] --top-k=25 [--max-tokens=N]# cap rows; shape map rows to a token budget
+./target/bleedwire [PATH] --top-k=25 [--max-tokens=N] [--offset=N --limit=N]  # bound/paginate any verb
 ./target/bleedwire [PATH] --for='TASK WORDS' [--max-tokens=N]  # lexical seeds + weighted PPR
 ./target/bleedwire [PATH] --exemplar='TASK'          # existing code worth imitating
 ./target/bleedwire [PATH] --pack-task='TASK' [--max-bytes=N]   # quota-governed bundle v2 (16000)
@@ -54,7 +54,8 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire [PATH] --grep=TEXT
 ./target/bleedwire [PATH] --expand=NAME
 ./target/bleedwire [PATH] --from-trace=FILE          # or inline `path:line` text
-./target/bleedwire [PATH] --affected=PATH
+./target/bleedwire [PATH] --run-trace='CMD ARGS'     # run argv command, map stdout+stderr frames
+./target/bleedwire [PATH] --affected=PATH            # file/path suffix or package.blood/workspace.blood
 ./target/bleedwire [PATH] --graph-query='callers(NAME)'
 
 # tests / quality / analysis
@@ -74,21 +75,24 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire [PATH] --owners=PATH
 ./target/bleedwire [PATH] --pr-context=BASE          # invalid/option-like BASE -> invalid-base
 ./target/bleedwire [PATH] --quality-snapshot=FILE
-./target/bleedwire [PATH] --quality-delta=FILE       # exit 2 when metrics worsened
-./target/bleedwire [PATH] --edit-check=NAME
+./target/bleedwire [PATH] --situ[=FILE]             # working-tree changed files/defs/callers/tests/risk
+./target/bleedwire [PATH] --quality-delta[=FILE|REV] # snapshot file or git baseline; exit 2 on debt
+./target/bleedwire [PATH] --edit-check=NAME                # arity + HEAD contract surface
 ./target/bleedwire [PATH] --edit-check-strong=NAME
 ./target/bleedwire [PATH] --edit-safety=NAME
-./target/bleedwire [PATH] --replace-symbol-body=NAME --edit-payload=FILE|- [--apply]
-./target/bleedwire [PATH] --insert-before-symbol=NAME --edit-payload=FILE|- [--apply]
-./target/bleedwire [PATH] --insert-after-symbol=NAME --edit-payload=FILE|- [--apply]
-./target/bleedwire [PATH] --safe-delete=NAME [--force] [--apply]
+./target/bleedwire [PATH] --replace-symbol-body=NAME --edit-payload=FILE|- [--apply [--verify[=parse|check|test|all]]]
+./target/bleedwire [PATH] --insert-before-symbol=NAME --edit-payload=FILE|- [--apply [--verify]]
+./target/bleedwire [PATH] --insert-after-symbol=NAME --edit-payload=FILE|- [--apply [--verify]]
+./target/bleedwire [PATH] --safe-delete=NAME [--force] [--apply [--verify]]
 
 # agent / batch / output / cache knobs
-./target/bleedwire [PATH] --mcp                      # stdio MCP JSON-RPC server (38 tools)
+./target/bleedwire [PATH] --mcp                      # stdio MCP JSON-RPC server (42 tools)
 ./target/bleedwire [PATH] --batch=FILE               # one query per line (38 verbs)
 ./target/bleedwire PATH --json [--top-k=10]          # JSON mirror
 ./target/bleedwire PATH --exclude=SUBSTR             # repeatable path/dir exclusion
-./target/bleedwire PATH --no-cache | --cache=DIR | --cache-stats
+./target/bleedwire PATH --no-cache | --cache=DIR | --cache-stats | --cache-prune
+./target/bleedwire PATH --cache-max-bytes=N | --cache-max-entries=N
+./target/bleedwire PATH --max-file-size=N --no-ignore
 ./target/bleedwire --help | --version
 ```
 
@@ -96,8 +100,8 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 
 `0` answer; `1` refusal / no match / input or git error / invalid `--pr-context` base /
 `parse-rejected` edit; `2` unknown flag, bad `--batch`/`--cache` usage, `--quality-delta` debt, or
-`--arch` violation; `3` `--max-tokens` shaped map/`--for` output withheld rows or exceeded its
-ceiling; `4` `--test-gate` found tests to run.
+`--arch` violation; `3` `--max-tokens` shaped output withheld rows or exceeded its ceiling for any verb;
+`4` `--test-gate` found tests to run.
 
 Batch mode uses `1` for any errored line (unknown verb, missing definition, or `arch` gate) else
 `4` if any `test-gate` line found tests, else `0`.
@@ -152,28 +156,31 @@ isolate pure/host/MCP tests and there is no build cycle.
 | `src/core/manifest.blood` | `package.blood` / `workspace.blood` pure-data manifest reader |
 | `src/core/index.blood` | Resolution tiers, external split, provenance/weights, weighted PPR, queries, Blood test planner |
 | `src/core/query.blood` + `src/core/query/{graph,context,task,quality,trace}.blood` | Outline/tree and query graph/context/task/quality/trace answers |
-| `src/core/budget.blood` + `src/core/budget/{packs,task_pack}.blood` | Row-shaped map/for (`--max-tokens`), signature pack/skeleton/detail/explain-rank, pack-task v2 |
+| `src/core/budget.blood` + `src/core/budget/{packs,task_pack}.blood` | Signature pack/skeleton/detail/explain-rank, pack-task v2 |
+| `src/core/shape.blood` | Universal row-level `--max-tokens` shaping + `--offset`/`--limit` pagination over rendered XML/JSON/plain output |
 | `src/core/insights.blood` | Pure `--deps`, `--external-surface`, `--skipped`, `--graph-query` |
+| `src/core/doctor.blood` | Pure doctor check rows and XML/JSON rendering with supplied git availability |
+| `src/core/ignore.blood` | Pure `.gitignore`/`.ignore` matcher (rule parsing, escapes, globs, negation) for the host crawler |
 | `src/core/clones.blood`, `src/core/slice.blood` | Token-skeleton clone groups; lexical variable slice |
 | `src/core/recall.blood`, `src/core/lego.blood`, `src/core/docdrift.blood`, `src/core/arch.blood` | Recall (index/docs), trait/service checklist, doc drift, layering rules |
 | `src/core/quality.blood` | Pure quality snapshot + delta over an index |
-| `src/core/edit.blood`, `src/core/edit_verify.blood` | Byte-span edit planning, validated edit planning, strong edit-check, edit-safety |
+| `src/core/edit.blood`, `src/core/edit_verify.blood` | Byte-span edit planning, call-site arity + contract probe, validated edit planning, strong edit-check, edit-safety |
 | `src/core/cache.blood` | Pure BLAKE3 cache key, entry paths, strict encode/decode codec (`v1` format) |
 | `src/core/batch/runner.blood`, `src/core/batch/answers.blood` | Batch line runner and per-verb handlers (38 verbs over one index) |
 | `src/core/render.blood` | Deterministic XML/JSON renderers and usage text |
-| `src/core/*_tests.blood` | 18 pure test files (no host services) |
+| `src/core/*_tests.blood` | 21 pure test files (no host services) |
 | `src/host/package.blood` | Host CLI package: entry `bleedwire.main`, `caps: [.Fs, .Stdio, .Env, .Process]`, deps core + MCP |
 | `src/host/main.blood`, `src/host/cli.blood`, `src/host/crawl.blood`, `src/host/output.blood`, `src/host/loader.blood`, `src/host/dispatch.blood` | Entry, argv/model, filesystem crawl, stdout/stderr + exit shaping, load pipeline, mode dispatch |
-| `src/host/cache_io.blood` | Environment-driven cache root, Fs cache load/store, `parse_source_cached`, `build_with_cache` |
-| `src/host/history.blood`, `src/host/doctor.blood` | Git process history answers (hotspots/co-change/owners/PR-context); doctor checks with git availability |
-| `src/host/*_tests.blood` | 7 host test files (`Stdio.Capture`, `MemFs`, `Env.Fixed`, `SystemFs`/`SystemProcess`) |
+| `src/host/cache_io.blood` | Environment-driven cache root, Fs cache load/store, `parse_source_cached`, `build_with_cache`, prune + size/entry LRU eviction |
+| `src/host/history.blood`, `src/host/doctor.blood` | Git process history answers (hotspots/co-change/owners/PR-context/situ/quality baseline); doctor wrappers over pure core rendering |
+| `src/host/*_tests.blood` | 7 host test files, 41 tests (`Stdio.Capture`, `MemFs`, `Env.Fixed`, `SystemFs`/`SystemProcess`) |
 | `src/mcp/package.blood` | `bleedwire.mcp`: `caps: [.Stdio]`, `test_caps: [.Stdio]`, dep core |
-| `src/mcp/server.blood`, `src/mcp/schema.blood`, `src/mcp/tools.blood` | JSON-RPC/stdio server loop, 38-tool schema catalog + arg helpers, read-only tool handlers |
-| `src/mcp/{server,schema,tools}_tests.blood` | 3 MCP test files (14 tests; pure dispatch + `Stdio.Capture` loop tests) |
+| `src/mcp/server.blood`, `src/mcp/schema.blood`, `src/mcp/tools.blood` | JSON-RPC/stdio server loop, 42-tool schema catalog + arg helpers, context-aware read-only handlers, tools/list pagination |
+| `src/mcp/{server,schema,tools}_tests.blood` | 3 MCP test files (20 tests; pure dispatch + `Stdio.Capture` loop tests) |
 | `vendor/blood-syntax/package.blood` | `blood-syntax`: vendored MIT parser subset, `caps: []`, no deps; shims + `LICENSE.blood.txt` + `README.md` |
 
-The application source tree under `src/` holds 44 modules, 28 test files, and 3 package
-manifests; `vendor/blood-syntax/` holds 28 copied parser files, 2 shims, its manifest, license,
+The application source tree under `src/` holds 47 modules, 31 test files (153 pure-core,
+41 host, 20 MCP tests), and 3 package manifests; `vendor/blood-syntax/` holds 28 copied parser files, 2 shims, its manifest, license,
 and patch notes. Self-dogfood indexes `src` (the vendor package lives outside `src`), so
 `bleedwire src --exclude=vendor/blood-syntax` is equivalent to `bleedwire src`; the exclude
 remains harmless and explicit if the vendor path is ever mounted under `src`.
@@ -184,30 +191,38 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   and no compiler K2 store / typed resolver. `external` vs `unresolved` is a qualifier/builtin/
   manifest-dependency heuristic; `--external-surface` is a call/dot-name floor.
 - **Cache is per-file parse only.** Keyed by format version + parser mode + path + source
-  content; manifests are never parse-cached; no graph/manifest cache, no prune/limit command, no
-  parallel parse/read, no `.gitignore` parsing or file-size cap. Old cache entries accumulate
-  under the cache root until removed manually.
-- **Git history caps:** last 500 commits for churn/hotspots, last 300 for co-change; paths are
-  expected repo-relative (run from the repo root or pass the repo root). `--pr-context` rejects
-  an empty or leading-`-` base (`invalid-base`).
+  content; manifests are never parse-cached; no graph/manifest cache or parallel parse/read.
+  `--cache-prune` removes `<root>/v1`; `--cache-max-bytes=N`/`--cache-max-entries=N` evict the
+  oldest-mtime entries first (path tie-break) after loading and report `evicted=`. `.gitignore`
+  and `.ignore` are honored (`--no-ignore` disables) and `--max-file-size` bounds source size.
+- **Git history caps:** last 500 commits for churn/hotspots, last 300 for co-change; `.`,
+  subdirectory, and absolute roots convert history paths to indexed/repo spellings. `--pr-context`
+  rejects an empty or leading-`-` base (`invalid-base`).
 - **Heuristic analysis verbs:** `--doc-drift` (backtick/bare-call token checks, no type info),
   `--clones` (token-skeleton Type-2), `--slice` (lexical line roles, no dataflow), `--arch`
   (resolved call edges, glob path/namespace matching, no type checks), `--recall` (lexical only,
   no embeddings), `--lego` (owner/parent + final-name matching), `--doctor` (10 index/git checks;
   no toolchain/cache diagnostics yet).
-- **Edit plans are syntax-validated only.** Byte-span edits preserve surrounding bytes/EOL when
-  exact spans exist, otherwise line-range fallback; resulting text is checked with the exact
-  parser (`parse-rejected` refuses with a diff preview) but not type-checked or compiled, and
-  `--apply` writes the whole file non-atomically with no backup. Missing/unreadable
-  `--edit-payload` file refuses with `missing-payload`; run `blood check`/`blood test` after
-  applying.
-- **`--max-tokens` shapes only map and `--for`.** Rows are omitted whole (never cut mid-document),
-  with `est_tokens`/`max_tokens`/`fit_bytes`/`shown`/`withheld`/`total`/`over_ceiling` disclosed;
-  other modes ignore `--max-tokens`. `--pack-task` uses its own v2 byte budget (`--max-bytes`,
-  default 16000) and reports `over_ceiling='1'` without changing exit code.
-- **MCP is read-only and stdio-only.** 38 tools cover query/analysis helpers; git history,
-  quality snapshot/delta, actual edit verbs, batch, `--doctor`, `--skipped`, and cache flags are
-  CLI-only. No HTTP transport, auth, pagination, or tool annotations.
+- **Edit plans are syntax-validated before write.** Byte-span edits preserve surrounding
+  bytes/EOL when exact spans exist, otherwise line-range fallback; resulting text is checked
+  with the exact parser (`parse-rejected` refuses with a diff preview). `--edit-check` adds
+  call-site arity facts (`arity_checked`, `checked`, `incompatible`, `unread`) and, when git
+  is available, HEAD contract comparison (`head_status`, `base_params`, `base_vis`,
+  `base_rev='HEAD'`). `--apply` re-reads the file (`stale-file` refuses) and writes atomically
+  without a backup; `--verify[=parse|check|test|all]` gates post-write content/parse and
+  optional `blood check`/`blood test` (`write-verify-failed`, no rollback).
+- **`--max-tokens` and `--offset`/`--limit` work across verbs.** Treating each verb's primary
+  XML/JSON row array (or top-level elements) as rows, they omit or select whole rows and add
+  `est_tokens`/`max_tokens`/`fit_bytes`/`shown`/`withheld`/`total`/`over_ceiling` plus
+  `offset`/`limit`; plain-text output pages lines with a `// bleedwire shaped ...` header.
+  `--pack-task` keeps its own v2 byte budget (`--max-bytes`, default 16000); `--batch` ignores
+  shaping. Exit `3` fires when `--max-tokens` withholds rows or overflows the envelope.
+- **MCP is read-only and stdio-only.** 42 tools cover query/analysis helpers, pure quality
+  snapshot/delta, Blood test-gate parity, and startup-context `bleedwire_doctor`/`bleedwire_skipped`;
+  git history, actual edit verbs, batch, `--situ`, `--run-trace`, and cache/ignore/size flags stay
+  CLI-only because `bleedwire.mcp` remains `caps: [.Stdio]`. `tools/list` supports cursor/limit
+  pagination and every tool accepts `offset`/`limit`/`max_tokens`; tools carry `readOnlyHint`
+  and integer schemas. No HTTP transport or resources/prompts/logging.
 - **quality-delta** compares only against this tool's deterministic snapshot format (v1).
-- **Tests/behavior:** 151 tests pass with Blood 0.0.28 across 28 test files (`blood lint .` or
+- **Tests/behavior:** 214 tests pass with Blood 0.0.28 across 31 test files (`blood lint .` or
   each package name reports 0 findings).

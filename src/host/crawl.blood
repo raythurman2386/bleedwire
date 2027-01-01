@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
 // SPDX-License-Identifier: MIT
 /// Filesystem crawl and text reading for `.blood` sources (host `std.sys.Fs`).
+///
+/// When the crawl root has a readable `workspace.blood` with non-empty `members`, only `.blood`
+/// files belonging to those members are indexed (plus the root manifest files for manifest data).
+/// Declared members under `vendor/` are included; non-member `vendor/` paths keep the `vendor`
+/// skip reason, and other non-member directories/files are skipped as `non-member`. Excludes always
+/// win. Rootless trees (no/empty/unreadable root workspace manifest, or a single-file root) keep
+/// the original crawl-all behavior. Subdirectory crawls never consult a parent workspace manifest.
 namespace bleedwire
 
 priv fn skip_dir(name: str) -> bool {
@@ -22,6 +29,22 @@ priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 priv fn is_excluded(full: str, name: str, excludes: Vec<str>) -> bool {
     for e in excludes {
         if e.len() > 0u64 && (full.contains(e) || name == e) { return true }
@@ -40,7 +63,145 @@ priv fn skip_reason(name: str) -> str {
     }
 }
 
+priv fn join_child(dir: str, name: str) -> str {
+    if dir == "." || dir == "" { return name.clone() }
+    std.path.join(dir, name)
+}
+
+priv fn trim_trailing_slashes(p: str) -> str {
+    let r: str = p.clone()
+    while r.len() > 1u64 && r.ends_with("/") {
+        r = r[0u64..r.len() - 1u64].clone()
+    }
+    r
+}
+
+/// Workspace-root-relative path for a crawl path under `root` (handles `.`, relative and absolute
+/// roots with or without trailing slashes).
+priv fn rel_to_root(root: str, full: str) -> str {
+    let r: str = trim_trailing_slashes(root)
+    let f: str = full.clone()
+    if r == "" || r == "." {
+        let out: str = f
+        while out.len() >= 2u64 && out[0u64..2u64] == "./" {
+            out = out[2u64..out.len()].clone()
+        }
+        return out
+    }
+    if r == "/" {
+        let out: str = f
+        while out.len() > 1u64 && out.starts_with("/") {
+            out = out[1u64..out.len()].clone()
+        }
+        return out
+    }
+    if f == r { return "" }
+    if f.starts_with(r) && f.len() > r.len() && f.byte(r.len()) == '/' {
+        let out: str = f[r.len() + 1u64..f.len()].clone()
+        let trimmed: str = out
+        while trimmed.len() > 0u64 && trimmed.starts_with("/") {
+            trimmed = trimmed[1u64..trimmed.len()].clone()
+        }
+        return trimmed
+    }
+    f
+}
+
+/// First conventional skip reason (`hidden`, `build`, `vendor`, `cache`) along a relative path.
+priv fn path_skip_reason(rel: str) -> str {
+    for part in rel.split("/") {
+        let p: str = part.trim().clone()
+        if p.len() == 0u64 || p == "." { continue }
+        let r: str = skip_reason(p)
+        if r.len() > 0u64 { return r }
+    }
+    ""
+}
+
+/// Read `members` from the workspace manifest at the crawl root only; missing/unreadable/empty
+/// manifests return an empty list (callers then keep the unscoped crawl behavior).
+priv fn root_workspace_members(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let wp: str = join_child(root, "workspace.blood")
+    let text_opt: Option<str> = read_text_opt(wp)
+    if text_opt is Option.None { return Vec.new<str>() }
+    let text: str = text_opt ?? ""
+    if text.trim().len() == 0u64 { return Vec.new<str>() }
+    let info: ManifestInfo = manifest_parse("workspace.blood", text)
+    info.members
+}
+
+/// Deterministically sort skip records by path then reason (insertion sort; lists are small).
+priv fn sort_skips(move items: Vec<SkipItem>) -> Vec<SkipItem> {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur_path: str = items[i].path.clone()
+        let cur_reason: str = items[i].reason.clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let before: bool = if items[j - 1u64].path != cur_path {
+                std.Ord.cmp(cur_path, items[j - 1u64].path) is Ordering.Less
+            } else {
+                std.Ord.cmp(cur_reason, items[j - 1u64].reason) is Ordering.Less
+            }
+            if !before { break }
+            items[j].path = items[j - 1u64].path.clone()
+            items[j].reason = items[j - 1u64].reason.clone()
+            j -= 1u64
+        }
+        items[j].path = cur_path
+        items[j].reason = cur_reason
+        i += 1u64
+    }
+    items
+}
+
+priv struct CrawlFrame {
+    dir: str,
+    rules: Vec<IgnoreRule>,
+}
+
+priv fn clone_ignore_rules(rules: Vec<IgnoreRule>) -> Vec<IgnoreRule> {
+    let out: Vec<IgnoreRule> = Vec.with_capacity<IgnoreRule>(rules.len())
+    for r in rules {
+        out.push(IgnoreRule {
+            base: r.base.clone(),
+            pattern: r.pattern.clone(),
+            negated: r.negated,
+            dir_only: r.dir_only,
+            anchored: r.anchored,
+        })
+    }
+    out
+}
+
+/// Inherit parent ignore rules and append this directory's `.ignore` then `.gitignore` (both
+/// best effort: missing or unreadable files contribute no rules; later `.gitignore` rules override
+/// `.ignore` rules at the same directory).
+priv fn load_dir_ignore(root: str, dir: str, parent_rules: Vec<IgnoreRule>) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let out: Vec<IgnoreRule> = clone_ignore_rules(parent_rules)
+    let base: str = rel_to_root(root, dir)
+    let ign_opt: Option<str> = read_text_opt(join_child(dir, ".ignore"))
+    if ign_opt is Option.Some(text) {
+        let parsed: Vec<IgnoreRule> = ignore_parse(base.clone(), text)
+        for r in parsed { out.push(r.clone()) }
+    }
+    let ig_opt: Option<str> = read_text_opt(join_child(dir, ".gitignore"))
+    if ig_opt is Option.Some(text2) {
+        let parsed2: Vec<IgnoreRule> = ignore_parse(base, text2)
+        for r in parsed2 { out.push(r.clone()) }
+    }
+    out
+}
+
 priv fn collect_files_report(root: str, excludes: Vec<str>) -> (Vec<str>, Vec<SkipItem>) needs { std.sys.Fs } {
+    collect_files_report_with(root, excludes, false)
+}
+
+/// Crawl `.blood` files under `root`. `no_ignore` disables `.gitignore`/`.ignore` handling. Built-in
+/// hidden/build/vendor skips, workspace membership, and `--exclude` take precedence over
+/// `.gitignore`/`.ignore`; root `workspace.blood`/`package.blood` manifests are never ignored.
+priv fn collect_files_report_with(root: str, excludes: Vec<str>, no_ignore: bool) -> (Vec<str>, Vec<SkipItem>) needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new()
     let skipped: Vec<SkipItem> = Vec.new()
     let entries: Vec<std.sys.DirEntry> = list_or_empty(root)
@@ -48,37 +209,90 @@ priv fn collect_files_report(root: str, excludes: Vec<str>) -> (Vec<str>, Vec<Sk
         if root.ends_with(".blood") { out.push(root.clone()) }
         return (out, skipped)
     }
-    let stack: Vec<str> = Vec.new()
-    stack.push(root.clone())
+    let members: Vec<str> = root_workspace_members(root)
+    let scoped: bool = members.len() > 0u64
+    let stack: Vec<CrawlFrame> = Vec.new()
+    stack.push(CrawlFrame { dir: root.clone(), rules: Vec.new<IgnoreRule>() })
     while stack.len() > 0u64 {
-        let dir: str = stack.pop() ?? "."
-        let es: Vec<std.sys.DirEntry> = list_or_empty(dir)
+        let frame: CrawlFrame = stack.pop() ?? CrawlFrame { dir: ".", rules: Vec.new<IgnoreRule>() }
+        let dir: str = frame.dir.clone()
+        let rules: Vec<IgnoreRule> = if no_ignore {
+            Vec.new<IgnoreRule>()
+        } else {
+            load_dir_ignore(root, dir.clone(), frame.rules)
+        }
+        let es: Vec<std.sys.DirEntry> = list_or_empty(dir.clone())
         for e in es {
-            let full: str = if dir == "." { e.name.clone() } else { std.path.join(dir, e.name) }
+            let full: str = join_child(dir, e.name)
             if is_excluded(full, e.name, excludes) {
                 skipped.push(SkipItem { path: full, reason: "excluded" })
                 continue
             }
             if e.kind is std.sys.FileKind.Dir {
-                let reason: str = skip_reason(e.name)
-                if reason.len() > 0u64 {
-                    skipped.push(SkipItem { path: full, reason })
-                } else {
-                    stack.push(full)
+                let rel: str = rel_to_root(root, full.clone())
+                if !scoped {
+                    let reason: str = skip_reason(e.name)
+                    if reason.len() > 0u64 {
+                        skipped.push(SkipItem { path: full, reason })
+                    } else if !no_ignore && ignore_is_ignored(rules, rel, true) {
+                        skipped.push(SkipItem { path: full, reason: "ignored" })
+                    } else {
+                        stack.push(CrawlFrame { dir: full, rules: clone_ignore_rules(rules) })
+                    }
+                    continue
                 }
+                let sr: str = skip_reason(e.name)
+                if sr == "hidden" {
+                    skipped.push(SkipItem { path: full, reason: sr })
+                    continue
+                }
+                if sr.len() > 0u64 {
+                    if sr == "vendor" && workspace_dir_targets_explicit_member(rel, members.view_of()) {
+                        // Explicit workspace member directory: still subject to .gitignore below.
+                    } else {
+                        skipped.push(SkipItem { path: full, reason: sr })
+                        continue
+                    }
+                } else {
+                    if !workspace_dir_relevant(rel, members.view_of()) {
+                        let prec: str = path_skip_reason(rel)
+                        let reason: str = if prec.len() > 0u64 { prec } else { "non-member" }
+                        skipped.push(SkipItem { path: full, reason })
+                        continue
+                    }
+                    if !workspace_dir_targets_explicit_member(rel, members.view_of())
+                        && file_exists(join_child(full.clone(), "workspace.blood")) {
+                        skipped.push(SkipItem { path: full, reason: "non-member" })
+                        continue
+                    }
+                }
+                if !no_ignore && ignore_is_ignored(rules, rel, true) {
+                    skipped.push(SkipItem { path: full, reason: "ignored" })
+                    continue
+                }
+                stack.push(CrawlFrame { dir: full, rules: clone_ignore_rules(rules) })
             } else if e.kind is std.sys.FileKind.File {
-                if e.name.ends_with(".blood") { out.push(full) }
+                if !e.name.ends_with(".blood") { continue }
+                let rel: str = rel_to_root(root, full.clone())
+                let root_manifest: bool = !rel.contains("/") && is_manifest_path(rel)
+                if scoped {
+                    let keep: bool = workspace_path_in_members(rel, members.view_of())
+                    if !keep && !root_manifest {
+                        let prec: str = path_skip_reason(rel)
+                        let reason: str = if prec.len() > 0u64 { prec } else { "non-member" }
+                        skipped.push(SkipItem { path: full, reason })
+                        continue
+                    }
+                }
+                if !no_ignore && !root_manifest && ignore_is_ignored(rules, rel, false) {
+                    skipped.push(SkipItem { path: full, reason: "ignored" })
+                    continue
+                }
+                out.push(full)
             }
         }
     }
     out.sort()
-    (out, skipped)
-}
-
-priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        Option<str>.Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
-    }
+    let sorted_skips: Vec<SkipItem> = sort_skips(move skipped)
+    (out, sorted_skips)
 }

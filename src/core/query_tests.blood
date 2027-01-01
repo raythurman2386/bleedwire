@@ -190,7 +190,8 @@ test "query uses merges call sites and textual mentions and skips comments" {
     assert !x.contains("helper note")
     let types: str = uses_xml(idx, "Widget")
     assert types.contains("found='1'")
-    assert types.contains("kind='text'")
+    assert types.contains("kind='call'")
+    assert types.contains("in='run'")
     let miss: str = uses_xml(idx, "no_such_symbol")
     assert miss.contains("found='0'")
     assert miss.contains("counts_floor='1'")
@@ -211,8 +212,8 @@ test "query exemplar ranks non-test definitions and excludes fields and variants
     assert x.contains("count='3'")
     assert x.contains("n='Widget.render'") || x.contains("n='render works'")
     assert !x.contains("n='render works'")
-    assert !x.contains("Widget.count")
-    assert !x.contains("Mode.Fast")
+    assert !x.contains("n='Widget.count'")
+    assert !x.contains("n='Mode.Fast'")
     assert x.contains("callees='")
     assert x.contains("callers='")
     let d: str = exemplar_xml(idx, "helper", 0u64)
@@ -268,7 +269,8 @@ test "query metrics computes lines complexity params fan and kind totals" {
     assert x.contains("params='1'")
     assert x.contains("fan_in='2' fan_out='0'")
     assert x.contains("<m t='fn' n='run'")
-    assert x.contains("fan_in='1' fan_out='2'")
+    // run calls Widget.render + compute and has a resolved type ref to Widget.
+    assert x.contains("fan_in='1' fan_out='3'")
     assert !x.contains("Widget.count")
     let j: str = metrics_json(idx)
     assert qt_json_balanced(j)
@@ -387,6 +389,21 @@ test "query renderers handle an empty index gracefully" {
     assert qt_json_balanced(pack_task_json(idx, "anything", 0u64))
 }
 
+test "query props are test-like for quality-panel and excluded from exemplar and pack-task" {
+    let a: str = "pub fn target() -> u64 { 1u64 }\npub fn lone() -> u64 { target() }\nprop \"target prop\" { target() }\n"
+    let idx: Index = build([SourceFile { path: "p.blood", text: a }])
+    let q: str = quality_panel_xml(idx)
+    assert q.contains("n='lone'")
+    assert q.contains("signals='untested'")
+    assert !q.contains("n='target'")
+    let ex: str = exemplar_xml(idx, "prop target", 10u64)
+    assert !ex.contains("n='target prop'")
+    let pk: str = pack_task_xml(idx, "prop target", 12000u64)
+    assert !pk.contains("<s t='prop'")
+    assert pk.contains("n='target'")
+    assert pk.contains("<test t='test' n='target prop'")
+}
+
 test "query quality-panel excludes entry main and container members from untested" {
     let a: str = "pub fn main() -> u64 { helper() }\npub fn helper() -> u64 { 1u64 }\ntrait T { fn op(x: Self) -> u64 }\nimpl T for u64 { fn op(x: u64) -> u64 { helper() } }\n"
     let idx: Index = build([SourceFile { path: "a.blood", text: a }])
@@ -398,4 +415,31 @@ test "query quality-panel excludes entry main and container members from unteste
     let j: str = quality_panel_json(idx)
     assert qt_json_balanced(j)
     assert j.contains("excludes entry main and container members")
+}
+
+test "query affected maps manifests package directories and workspaces" {
+    let ws: SourceFile = SourceFile { path: "workspace.blood", text: "Workspace { members: [\"pkg/a\", \"pkg/b\"] }\n" }
+    let pa: SourceFile = SourceFile { path: "pkg/a/package.blood", text: "Package { name: \"a\" src: \".\" }\n" }
+    let pb: SourceFile = SourceFile { path: "pkg/b/package.blood", text: "Package { name: \"b\" src: \".\" }\n" }
+    let a_src: SourceFile = SourceFile { path: "pkg/a/a.blood", text: "namespace a.core\npub fn alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\n" }
+    let a_tests: SourceFile = SourceFile { path: "pkg/a/a_tests.blood", text: "namespace a.core\ntest \"alpha works\" { alpha() }\n" }
+    let b_src: SourceFile = SourceFile { path: "pkg/b/b.blood", text: "namespace b.core\npub fn gamma() -> u64 { 1u64 }\n" }
+    let idx: Index = build([ws, pa, pb, a_src, a_tests, b_src])
+    let mp: str = affected_xml(idx, "pkg/a/package.blood")
+    assert mp.contains("found='1'")
+    assert mp.contains("defs='3' tests='1'")
+    assert mp.contains("n='alpha'") && mp.contains("n='beta'")
+    assert mp.contains("n='alpha works'")
+    assert !mp.contains("n='gamma'")
+    let suffix: str = affected_xml(idx, "a/package.blood")
+    assert suffix.contains("found='1'") && suffix.contains("n='beta'") && !suffix.contains("n='gamma'")
+    let dir: str = affected_xml(idx, "pkg/a")
+    assert dir.contains("found='1'") && dir.contains("n='beta'") && !dir.contains("n='gamma'")
+    let wsp: str = affected_xml(idx, "workspace.blood")
+    assert wsp.contains("found='1'") && wsp.contains("n='gamma'") && wsp.contains("n='beta'")
+    let j: str = affected_json(idx, "pkg/a/package.blood")
+    assert qt_json_balanced(j)
+    assert j.contains("\"found\":1")
+    assert j.contains("\"n\":\"beta\"") && !j.contains("\"n\":\"gamma\"")
+    assert affected_xml(idx, "pkg/a/package.blood") == mp
 }

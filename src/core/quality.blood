@@ -140,7 +140,7 @@ priv fn hist_tested_flags(idx: Index) -> Vec<bool> {
     let seen: Vec<bool> = Vec.filled(n, false)
     let stack: Vec<u64> = Vec.new()
     for i in 0..n {
-        if idx.defs[i].kind == "test" {
+        if is_test_kind(idx.defs[i].kind) {
             seen[i] = true
             stack.push(i)
         }

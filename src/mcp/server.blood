@@ -18,6 +18,17 @@ priv struct McpServeOutcome {
     io_ok: bool,
 }
 
+/// Startup context passed from the host (pure rendering lives in core; MCP itself stays Stdio-only).
+pub struct McpContext {
+    pub root: str,
+    pub skipped: Vec<SkipItem>,
+    pub git_ok: bool,
+}
+
+pub fn mcp_context_empty() -> McpContext {
+    McpContext { root: ".", skipped: Vec.new<SkipItem>(), git_ok: false }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Small JSON helpers over std.json.Value
 
@@ -99,6 +110,10 @@ priv fn mcp_tool_error(message: str) -> str {
 // ---------------------------------------------------------------------------------------------
 // Request dispatch
 
+priv fn mcp_protocol_version_supported(version: str) -> bool {
+    version == "2025-03-26" || version == "2025-06-18"
+}
+
 priv fn mcp_protocol_version(root: std.json.Value) -> str {
     let params_opt: Option<std.json.Value> = mcp_field(root, "params")
     if params_opt is .Some(p) {
@@ -106,14 +121,16 @@ priv fn mcp_protocol_version(root: std.json.Value) -> str {
             let pv_opt: Option<std.json.Value> = mcp_field(p, "protocolVersion")
             if pv_opt is .Some(pv) {
                 let s_opt: Option<str> = mcp_as_str(pv)
-                if s_opt is .Some(s) { return s }
+                if s_opt is .Some(s) {
+                    if mcp_protocol_version_supported(s) { return s }
+                }
             }
         }
     }
     "2025-03-26"
 }
 
-priv fn mcp_dispatch_call(idx: Index, root: std.json.Value) -> str {
+priv fn mcp_dispatch_call(ctx: view McpContext, idx: Index, root: std.json.Value) -> str {
     let params_opt: Option<std.json.Value> = mcp_field(root, "params")
     if params_opt is .None { return mcp_tool_error("tools/call requires a params object") }
     let params: std.json.Value = params_opt ?? std.json.Value.Null
@@ -135,10 +152,81 @@ priv fn mcp_dispatch_call(idx: Index, root: std.json.Value) -> str {
             return mcp_tool_error("tools/call 'arguments' must be a JSON object")
         }
     }
-    mcp_run_tool(idx, name, args_opt)
+    mcp_run_tool_ctx(ctx, idx, name, args_opt)
 }
 
-priv fn mcp_handle(idx: Index, line: str) -> McpReply {
+/// `tools/list` with optional cursor/limit pagination. Invalid cursor/limit returns `(false, "")`.
+/// With no pagination params the full 42-tool list is returned for backward compatibility.
+priv fn mcp_tools_list_page(root: std.json.Value) -> (bool, str) {
+    let full: str = mcp_tools_list()
+    let params_opt: Option<std.json.Value> = mcp_field(root, "params")
+    if params_opt is Option.None { return (true, full) }
+    let params: std.json.Value = params_opt ?? std.json.Value.Null
+    if !params.is_object() { return (true, full) }
+    let cursor_v: Option<std.json.Value> = mcp_field(params, "cursor")
+    let limit_v: Option<std.json.Value> = mcp_field(params, "limit")
+    if cursor_v is Option.None && limit_v is Option.None { return (true, full) }
+    let offset: u64 = 0u64
+    if cursor_v is Option.Some(cv) {
+        let cs_opt: Option<str> = mcp_as_str(cv)
+        if cs_opt is Option.None { return (false, "") }
+        let cs: str = cs_opt ?? ""
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(cs)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        }
+        if parsed is Option.None { return (false, "") }
+        offset = parsed ?? 0u64
+    }
+    let limit: u64 = if limit_v is Option.Some(lv) {
+        let lu: Option<u64> = mcp_as_u64(lv)
+        if lu is Option.None { return (false, "") }
+        let v: u64 = lu ?? 0u64
+        if v == 0u64 { return (false, "") }
+        v
+    } else if cursor_v is Option.Some(_) {
+        20u64
+    } else {
+        0u64
+    }
+    let parsed_full: std.json.Value = try {
+        std.json.decode<std.json.Value>(full)?
+    } catch {
+        std.json.Bad { .. } => return (true, full)
+    }
+    let tools_val: std.json.Value = parsed_full.get("tools") ?? std.json.Value.Null
+    let all_items: Vec<std.json.Value> = Vec.new()
+    match tools_val {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { all_items.push(items[i].clone()) }
+        },
+        _ => return (true, full)
+    }
+    let total: u64 = all_items.len()
+    let start: u64 = if offset > total { total } else { offset }
+    let end_cap: u64 = if limit == 0u64 {
+        total
+    } else if start + limit > total {
+        total
+    } else {
+        start + limit
+    }
+    let page_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = start
+    while i < end_cap {
+        std.buf.push(mut page_items, all_items[i].clone())
+        i += 1u64
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("tools", std.json.Value.List { items: page_items })
+    if end_cap < total {
+        ob.push("nextCursor", std.json.Value.Str { value: "${end_cap}" })
+    }
+    (true, std.json.encode(ob.finish()))
+}
+
+priv fn mcp_handle_ctx(ctx: view McpContext, idx: Index, line: str) -> McpReply {
     if line.trim().len() == 0u64 {
         return McpReply { line: Option<str>.None, stop: false }
     }
@@ -198,10 +286,15 @@ priv fn mcp_handle(idx: Index, line: str) -> McpReply {
         return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, "{}")), stop: false }
     }
     if method == "tools/list" {
-        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, mcp_tools_list())), stop: false }
+        let (ok, result) = mcp_tools_list_page(root)
+        if !ok {
+            let resp: str = mcp_error_response(id_lit, -32602, "invalid tools/list cursor or limit")
+            return McpReply { line: Option<str>.Some(resp), stop: false }
+        }
+        return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
     }
     if method == "tools/call" {
-        let result: str = mcp_dispatch_call(idx, root)
+        let result: str = mcp_dispatch_call(ctx, idx, root)
         return McpReply { line: Option<str>.Some(mcp_result_response(id_lit, result)), stop: false }
     }
     if method == "shutdown" {
@@ -220,7 +313,12 @@ priv fn mcp_handle(idx: Index, line: str) -> McpReply {
 /// `-32601`. Tool failures (unknown tool, bad arguments, missing definition) are returned as
 /// `tools/call` results with `isError: true` rather than protocol errors.
 pub fn handle_request(idx: Index, line: str) -> Option<str> {
-    let reply: McpReply = mcp_handle(idx, line)
+    handle_request_ctx(idx, mcp_context_empty(), line)
+}
+
+/// Like [[handle_request]], with startup context for skipped/doctor tools.
+pub fn handle_request_ctx(idx: Index, ctx: view McpContext, line: str) -> Option<str> {
+    let reply: McpReply = mcp_handle_ctx(ctx, idx, line)
     reply.line
 }
 
@@ -264,14 +362,14 @@ priv fn mcp_line_is_exit(text: str) -> bool {
     }
 }
 
-priv fn mcp_serve_line(idx: Index, mut line_buf: std.bytes.Bytes) -> McpServeOutcome needs { std.sys.Stdio } {
+priv fn mcp_serve_line(ctx: view McpContext, idx: Index, mut line_buf: std.bytes.Bytes) -> McpServeOutcome needs { std.sys.Stdio } {
     let len: u64 = line_buf.len()
     if len > 0u64 && line_buf.byte(len - 1u64) == '\r' {
         line_buf.truncate(len - 1u64)
     }
     let text_opt: Option<str> = mcp_line_text(line_buf)
     let reply: McpReply = if text_opt is .Some(text) {
-        McpReply { line: handle_request(idx, text), stop: mcp_line_is_exit(text) }
+        McpReply { line: handle_request_ctx(idx, ctx.clone(), text), stop: mcp_line_is_exit(text) }
     } else {
         McpReply {
             line: Option<str>.Some(mcp_error_response("null", -32700, "parse error: invalid UTF-8")),
@@ -291,11 +389,21 @@ priv fn mcp_serve_line(idx: Index, mut line_buf: std.bytes.Bytes) -> McpServeOut
 /// the next newline and answered with a `-32600` error (id `null`). Returns `0` on clean EOF or
 /// `exit`, `1` on an I/O error.
 pub fn serve(idx: Index) -> u8 needs { std.sys.Stdio } {
-    serve_with_max_line(idx, MCP_MAX_LINE)
+    serve_ctx(idx, mcp_context_empty())
+}
+
+/// Serve stdio JSON-RPC with host-provided startup context (`skipped`, `root`, `git_ok`).
+pub fn serve_ctx(idx: Index, ctx: McpContext) -> u8 needs { std.sys.Stdio } {
+    serve_with_max_line_ctx(idx, ctx, MCP_MAX_LINE)
 }
 
 /// Like [[serve]], with an explicit inbound line size bound (used by tests).
 pub fn serve_with_max_line(idx: Index, max_line: u64) -> u8 needs { std.sys.Stdio } {
+    serve_with_max_line_ctx(idx, mcp_context_empty(), max_line)
+}
+
+/// Like [[serve_ctx]], with an explicit inbound line size bound.
+pub fn serve_with_max_line_ctx(idx: Index, ctx: McpContext, max_line: u64) -> u8 needs { std.sys.Stdio } {
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
     let line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let oversize: bool = false
@@ -312,7 +420,7 @@ pub fn serve_with_max_line(idx: Index, max_line: u64) -> u8 needs { std.sys.Stdi
                 if !mcp_write_line(mcp_error_response("null", -32600, emsg)) { return 1u8 }
                 oversize = false
             } else if line_buf.len() > 0u64 {
-                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                let outcome: McpServeOutcome = mcp_serve_line(ctx, idx, mut line_buf)
                 line_buf.clear()
                 if !outcome.io_ok { return 1u8 }
                 if outcome.stop { return 0u8 }
@@ -357,7 +465,7 @@ pub fn serve_with_max_line(idx: Index, max_line: u64) -> u8 needs { std.sys.Stdi
                 line_buf.push_bytes(data[pos..nl])
             }
             if has_nl {
-                let outcome: McpServeOutcome = mcp_serve_line(idx, mut line_buf)
+                let outcome: McpServeOutcome = mcp_serve_line(ctx, idx, mut line_buf)
                 line_buf.clear()
                 if !outcome.io_ok { return 1u8 }
                 if outcome.stop { return 0u8 }

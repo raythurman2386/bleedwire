@@ -150,7 +150,109 @@ test "mcp tools/call callers, callees, impact, for, grep, dead_code and test_gat
     assert !mcp_test_is_error(gate_miss)?
     let gate_mtext: str = mcp_test_content_text(gate_miss)?
     let gate_mval: std.json.Value = std.json.decode<std.json.Value>(gate_mtext)?
-    assert gate_mval.get("count")? == std.json.decode<std.json.Value>("0")?
+    // Blood-aligned planner includes sibling-file tests even without a direct call edge.
+    assert gate_mval.get("count")? == std.json.decode<std.json.Value>("1")?
+}
+
+test "mcp tools/call test_gate follows Blood planner and all_reaching witness paths" {
+    let lib: SourceFile = SourceFile {
+        path: "src/lib.blood",
+        text: "pub fn leaf() -> u64 { 1u64 }\npub fn mid() -> u64 { leaf() }\n",
+    }
+    let sib: SourceFile = SourceFile {
+        path: "src/lib_tests.blood",
+        text: "test \"direct leaf\" { leaf() }\ntest \"sibling no call\" { 1u64 }\n",
+    }
+    let cross: SourceFile = SourceFile {
+        path: "src/other_tests.blood",
+        text: "test \"cross indirect\" { mid() }\n",
+    }
+    let idx: Index = build([lib, sib, cross])
+
+    let local_xml: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"leaf\"}")
+    assert !mcp_test_is_error(local_xml)?
+    let local_text: str = mcp_test_content_text(local_xml)?
+    assert local_text.contains("<test-gate of='leaf' count='2'")
+    assert local_text.contains("n='direct leaf'")
+    assert local_text.contains("n='sibling no call'")
+    assert !local_text.contains("n='cross indirect'")
+    assert !local_text.contains("hops=")
+
+    let local_json: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"leaf\",\"all_reaching\":false,\"json\":true}")
+    assert !mcp_test_is_error(local_json)?
+    let local_jtext: str = mcp_test_content_text(local_json)?
+    let local_val: std.json.Value = std.json.decode<std.json.Value>(local_jtext)?
+    assert local_val.get("count")? == std.json.decode<std.json.Value>("2")?
+    assert !local_jtext.contains("hops")
+
+    let all_xml: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"leaf\",\"all_reaching\":true}")
+    assert !mcp_test_is_error(all_xml)?
+    let all_text: str = mcp_test_content_text(all_xml)?
+    assert all_text.contains("<test-gate of='leaf' count='3'")
+    assert all_text.contains("n='cross indirect'")
+    assert all_text.contains("hops='2' path='cross indirect -&gt; mid -&gt; leaf'")
+    assert !all_text.contains("hops='1'")
+
+    let all_json: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"leaf\",\"all_reaching\":true,\"json\":true}")
+    assert !mcp_test_is_error(all_json)?
+    let all_jtext: str = mcp_test_content_text(all_json)?
+    let all_val: std.json.Value = std.json.decode<std.json.Value>(all_jtext)?
+    assert all_val.get("count")? == std.json.decode<std.json.Value>("3")?
+    assert all_jtext.contains("\"n\":\"cross indirect\"")
+    assert all_jtext.contains("\"hops\":2,\"path\":\"cross indirect -> mid -> leaf\"")
+
+    let missing: str = mcp_test_call(idx, "bleedwire_test_gate", "{\"name\":\"nope_xyz\",\"all_reaching\":true}")
+    assert mcp_test_is_error(missing)?
+    assert mcp_test_content_text(missing)? == "no definition matches 'nope_xyz'"
+}
+
+test "mcp tools/call exposes quality snapshot and delta" {
+    let base_src: str = "pub fn target() -> u64 { 1u64 }\ntest \"t\" { target() }\n"
+    let base_idx: Index = build([SourceFile { path: "src/a.blood", text: base_src }])
+    let baseline: str = quality_snapshot_json(base_idx)
+
+    let snap_resp: str = mcp_test_call(base_idx, "bleedwire_quality_snapshot", "{}")
+    assert !mcp_test_is_error(snap_resp)?
+    let snap_text: str = mcp_test_content_text(snap_resp)?
+    assert snap_text == baseline
+    let snap_val: std.json.Value = std.json.decode<std.json.Value>(snap_text)?
+    assert snap_val.get("schema")? == std.json.Value.Str { value: "bleedwire.quality/v1" }
+    let snap_json_arg: str = mcp_test_call(base_idx, "bleedwire_quality_snapshot", "{\"json\":true}")
+    assert !mcp_test_is_error(snap_json_arg)?
+    assert mcp_test_content_text(snap_json_arg)? == baseline
+
+    let same_xml: str = mcp_test_call(base_idx, "bleedwire_quality_delta", "{\"baseline\":${json_escape(baseline)}}")
+    assert !mcp_test_is_error(same_xml)?
+    let same_text: str = mcp_test_content_text(same_xml)?
+    assert same_text.contains("<quality-delta schema='bleedwire.quality-delta/v1'")
+    assert same_text.contains("count='0'")
+    assert same_text.contains("new_count='0'")
+    assert same_text.contains("removed_count='0'")
+
+    let cur_src: str = "pub fn target(x: u64) -> u64 {\n    if x > 0u64 {\n        let y: u64 = x\n        if y > 0u64 && y < 10u64 {\n            return y\n        }\n    }\n    0u64\n}\npub fn newfn() -> u64 { 1u64 }\n"
+    let cur_idx: Index = build([SourceFile { path: "src/a.blood", text: cur_src }])
+    let delta_json: str = mcp_test_call(cur_idx, "bleedwire_quality_delta", "{\"baseline\":${json_escape(baseline)},\"json\":true}")
+    assert !mcp_test_is_error(delta_json)?
+    let delta_text: str = mcp_test_content_text(delta_json)?
+    let delta_val: std.json.Value = std.json.decode<std.json.Value>(delta_text)?
+    assert delta_val.get("schema")? == std.json.Value.Str { value: "bleedwire.quality-delta/v1" }
+    assert delta_val.get("new_count")? == std.json.decode<std.json.Value>("1")?
+    assert delta_val.get("removed_count")? == std.json.decode<std.json.Value>("1")?
+    assert delta_val.get("count")? == std.json.decode<std.json.Value>("1")?
+    assert delta_text.contains("\"n\":\"target\"")
+    assert delta_text.contains("\"d_lines\":8")
+
+    // Invalid baseline text is rendered by the core renderer and surfaced as isError: true.
+    let bad_xml: str = mcp_test_call(base_idx, "bleedwire_quality_delta", "{\"baseline\":\"not json\"}")
+    assert mcp_test_is_error(bad_xml)?
+    let bad_text: str = mcp_test_content_text(bad_xml)?
+    assert bad_text == "<quality-delta error='bad-baseline' count='0'/>\n"
+    let bad_json: str = mcp_test_call(base_idx, "bleedwire_quality_delta", "{\"baseline\":\"not json\",\"json\":true}")
+    assert mcp_test_is_error(bad_json)?
+    let bad_jtext: str = mcp_test_content_text(bad_json)?
+    assert bad_jtext.contains("\"error\":\"bad-baseline\"")
+    let bad_jval: std.json.Value = std.json.decode<std.json.Value>(bad_jtext)?
+    assert bad_jval.get("count")? == std.json.decode<std.json.Value>("0")?
 }
 
 test "mcp tools/call exposes pure query verbs in XML and JSON" {
@@ -483,6 +585,9 @@ test "mcp tools/call exposes budget, knowledge, and edit-safety verbs in XML and
     let dt_val: std.json.Value = std.json.decode<std.json.Value>(mcp_test_content_text(dt_json)?)?
     assert dt_val.get("n")? == std.json.Value.Str { value: "compute" }
     assert dt_val.get("level")? == std.json.decode<std.json.Value>("1")?
+    let dt_missing: str = mcp_test_call(idx, "bleedwire_detail", "{\"name\":\"nope_xyz\"}")
+    assert mcp_test_is_error(dt_missing)?
+    assert mcp_test_content_text(dt_missing)? == "no definition matches 'nope_xyz'"
 
     let er_xml: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\",\"top_k\":3}")
     assert !mcp_test_is_error(er_xml)?
@@ -495,6 +600,15 @@ test "mcp tools/call exposes budget, knowledge, and edit-safety verbs in XML and
     assert er_val.get("task")? == std.json.Value.Str { value: "helper compute" }
     assert er_val.get("top_k")? == std.json.decode<std.json.Value>("2")?
     assert er_val.get("rows")?.len() == 2u64
+
+    let er_default: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\"}")
+    assert !mcp_test_is_error(er_default)?
+    let er_default_text: str = mcp_test_content_text(er_default)?
+    assert er_default_text.contains("<explain-rank task='helper compute' top_k='10'")
+    assert er_default_text.contains("n='compute'")
+    let er_zero: str = mcp_test_call(idx, "bleedwire_explain_rank", "{\"task\":\"helper compute\",\"top_k\":0}")
+    assert !mcp_test_is_error(er_zero)?
+    assert mcp_test_content_text(er_zero)?.contains("top_k='10'")
 
     let ec_xml: str = mcp_test_call(idx, "bleedwire_edit_check_strong", "{\"name\":\"helper\"}")
     assert !mcp_test_is_error(ec_xml)?
@@ -519,3 +633,57 @@ test "mcp tools/call exposes budget, knowledge, and edit-safety verbs in XML and
     assert es_val.get("counts_floor")? == std.json.decode<std.json.Value>("1")?
 }
 
+
+test "mcp tools/call universal offset/limit/max_tokens shaping works on any tool" {
+    let idx: Index = mcp_test_rich_index()
+    let resp: str = mcp_test_call(idx, "bleedwire_metrics", "{\"json\":true,\"offset\":1,\"limit\":2}")
+    assert !mcp_test_is_error(resp)?
+    let text: str = mcp_test_content_text(resp)?
+    let v: std.json.Value = std.json.decode<std.json.Value>(text)?
+    assert v.get("rows")?.len() == 2u64
+    assert v.get("offset")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("limit")? == std.json.decode<std.json.Value>("2")?
+    assert v.get("shown")? == std.json.decode<std.json.Value>("2")?
+    let xml_resp: str = mcp_test_call(idx, "bleedwire_grep", "{\"text\":\"helper\",\"limit\":1}")
+    assert !mcp_test_is_error(xml_resp)?
+    let xtext: str = mcp_test_content_text(xml_resp)?
+    assert xtext.contains("<grep ") && xtext.contains("shown='1'") && xtext.contains("limit='1'")
+    assert xtext.ends_with("</grep>\n")
+    let shaped: str = mcp_test_call(idx, "bleedwire_metrics", "{\"json\":true,\"max_tokens\":120}")
+    assert !mcp_test_is_error(shaped)?
+    let stext: str = mcp_test_content_text(shaped)?
+    let sv: std.json.Value = std.json.decode<std.json.Value>(stext)?
+    assert sv.get("withheld")? is std.json.Value.Number { .. }
+    assert sv.get("max_tokens")? == std.json.decode<std.json.Value>("120")?
+    let bad: str = mcp_test_call(idx, "bleedwire_metrics", "{\"offset\":\"x\"}")
+    assert mcp_test_is_error(bad)?
+    let bad2: str = mcp_test_call(idx, "bleedwire_metrics", "{\"limit\":-1}")
+    assert mcp_test_is_error(bad2)?
+}
+
+test "mcp skipped and doctor tools use startup context without extra capabilities" {
+    let idx: Index = mcp_test_rich_index()
+    let skipped: Vec<SkipItem> = Vec.new()
+    skipped.push(SkipItem { path: "vendor/x.blood", reason: "vendor" })
+    let ctx: McpContext = McpContext { root: "demo", skipped, git_ok: true }
+    let sk_req: str = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"bleedwire_skipped\",\"arguments\":{\"json\":true}}}"
+    let sk_resp: str = handle_request_ctx(idx, ctx.clone(), sk_req) ?? ""
+    assert !mcp_test_is_error(sk_resp)?
+    let sk_text: str = mcp_test_content_text(sk_resp)?
+    let skv: std.json.Value = std.json.decode<std.json.Value>(sk_text)?
+    assert skv.get("schema")? == std.json.Value.Str { value: "bleedwire.skipped/v1" }
+    assert skv.get("count")? == std.json.decode<std.json.Value>("1")?
+    let dr_req: str = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"bleedwire_doctor\",\"arguments\":{\"json\":true}}}"
+    let dr_resp: str = handle_request_ctx(idx, ctx, dr_req) ?? ""
+    assert !mcp_test_is_error(dr_resp)?
+    let dr_text: str = mcp_test_content_text(dr_resp)?
+    let drv: std.json.Value = std.json.decode<std.json.Value>(dr_text)?
+    assert drv.get("schema")? == std.json.Value.Str { value: "bleedwire.doctor/v1" }
+    assert dr_text.contains("\"root\":\"demo\"")
+    assert dr_text.contains("\"name\":\"git_available\",\"status\":\"ok\"")
+    // Empty default context reports skipped empty and git unavailable without needing host caps.
+    let dr_empty: str = mcp_test_call(idx, "bleedwire_doctor", "{\"json\":true}")
+    assert !mcp_test_is_error(dr_empty)?
+    let de_text: str = mcp_test_content_text(dr_empty)?
+    assert de_text.contains("\"name\":\"git_available\",\"status\":\"warn\"")
+}

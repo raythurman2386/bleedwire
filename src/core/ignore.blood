@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure, deterministic `.gitignore` rule parsing and matching for the host crawl.
+///
+/// Supported syntax (intentionally small and predictable): blank lines and `#` comments are
+/// ignored; `!` negates; a trailing `/` restricts the rule to directories; a leading `/` anchors
+/// it to the `.gitignore` directory; patterns containing `/` match the path relative to that
+/// directory; bare patterns match a basename at any depth; `*` matches within one path segment,
+/// `?` matches one non-slash byte, and `**` matches across segments (`**/` may match zero
+/// directories). Later rules override earlier rules. Backslash escapes the next byte so `\#`,
+/// `\!`, `\*`, `\?` and `\\` match literally.
+namespace bleedwire
+
+/// One parsed `.gitignore` rule anchored at `base` (a crawl-root-relative directory, empty or
+/// `.` for the root).
+pub struct IgnoreRule {
+    pub base: str,
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+}
+
+priv fn ig_norm_base(raw: str) -> str {
+    let b: str = raw.clone()
+    while b.len() > 1u64 && b.ends_with("/") {
+        b = b[0u64..b.len() - 1u64].clone()
+    }
+    if b == "." { return "".clone() }
+    b
+}
+
+priv fn ig_norm_rel(raw: str) -> str {
+    let r: str = raw.clone()
+    while r.len() >= 2u64 && r[0u64..2u64] == "./" {
+        r = r[2u64..r.len()].clone()
+    }
+    r
+}
+
+/// Parse `.gitignore` text into ordered rules anchored at `base`. Later rules take precedence.
+pub fn ignore_parse(base: str, text: str) -> Vec<IgnoreRule> {
+    let rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    let lines: Vec<str> = text.split("\n")
+    for li in 0..lines.len() {
+        let raw: str = lines[li].trim().clone()
+        if raw.len() == 0u64 { continue }
+        if raw.byte(0u64) == '#' { continue }
+        let negated: bool = raw.byte(0u64) == '!'
+        let body0: str = if negated { raw[1u64..raw.len()].clone() } else { raw.clone() }
+        if body0.len() == 0u64 { continue }
+        let dir_only: bool = body0.ends_with("/")
+        let body1: str = if dir_only { body0[0u64..body0.len() - 1u64].clone() } else { body0.clone() }
+        if body1.len() == 0u64 { continue }
+        let leading_slash: bool = body1.byte(0u64) == '/'
+        let body2: str = if leading_slash { body1[1u64..body1.len()].clone() } else { body1.clone() }
+        if body2.len() == 0u64 { continue }
+        let anchored: bool = leading_slash || body2.contains("/")
+        rules.push(IgnoreRule {
+            base: ig_norm_base(base),
+            pattern: body2,
+            negated,
+            dir_only,
+            anchored,
+        })
+    }
+    rules
+}
+
+priv fn ig_basename(path: str) -> str {
+    let n: u64 = path.len()
+    if n == 0u64 { return "".clone() }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' { return path[i + 1u64..n].clone() }
+    }
+    path.clone()
+}
+
+priv fn ig_rel_under_base(base: str, raw_rel: str) -> Option<str> {
+    let rel: str = ig_norm_rel(raw_rel)
+    let b: str = ig_norm_base(base)
+    if b.len() == 0u64 { return Option<str>.Some(rel) }
+    if rel == b { return Option<str>.Some("".clone()) }
+    if rel.starts_with(b) && rel.len() > b.len() && rel.byte(b.len()) == '/' {
+        return Option<str>.Some(rel[b.len() + 1u64..rel.len()].clone())
+    }
+    Option<str>.None
+}
+
+/// Glob matcher for gitignore patterns: `*` stays within one path segment, `?` matches one
+/// non-slash byte, and `**` matches across segments. Iterative DP keeps it deterministic and
+/// avoids recursive stack growth on adversarial patterns.
+pub fn ignore_glob_match(pat: str, s: str) -> bool {
+    let plen: u64 = pat.len()
+    let slen: u64 = s.len()
+    let cols: u64 = slen + 1u64
+    let dp: Vec<bool> = Vec.filled<bool>((plen + 1u64) * cols, false)
+    dp[plen * cols + slen] = true
+    let i: u64 = plen
+    while i > 0u64 {
+        i -= 1u64
+        let pc: u8 = pat.byte(i)
+        let double_star: bool = pc == '*' && i + 1u64 < plen && pat.byte(i + 1u64) == '*'
+        let j: u64 = slen + 1u64
+        while j > 0u64 {
+            j -= 1u64
+            let here: u64 = i * cols + j
+            if double_star {
+                let k: u64 = i + 2u64
+                if k < plen && pat.byte(k) == '/' {
+                    let skip_dirs: bool = dp[(k + 1u64) * cols + j]
+                    let consume: bool = j < slen && dp[here + 1u64]
+                    dp[here] = skip_dirs || consume
+                } else {
+                    let zero: bool = dp[k * cols + j]
+                    let consume: bool = j < slen && dp[here + 1u64]
+                    dp[here] = zero || consume
+                }
+            } else if pc == '\\' && i + 1u64 < plen {
+                let lit: u8 = pat.byte(i + 1u64)
+                dp[here] = j < slen && s.byte(j) == lit && dp[(i + 2u64) * cols + j + 1u64]
+            } else if pc == '*' {
+                let zero: bool = dp[(i + 1u64) * cols + j]
+                let consume: bool = j < slen && s.byte(j) != '/' && dp[here + 1u64]
+                dp[here] = zero || consume
+            } else if pc == '?' {
+                dp[here] = j < slen && s.byte(j) != '/' && dp[(i + 1u64) * cols + j + 1u64]
+            } else {
+                dp[here] = j < slen && pc == s.byte(j) && dp[(i + 1u64) * cols + j + 1u64]
+            }
+        }
+    }
+    dp[0u64]
+}
+
+/// Whether one rule matches a crawl-root-relative path (`is_dir` says whether that path is a
+/// directory). Directory-only rules never match files.
+pub fn ignore_rule_matches(r: IgnoreRule, rel: str, is_dir: bool) -> bool {
+    if r.dir_only && !is_dir { return false }
+    let sub_opt: Option<str> = ig_rel_under_base(r.base, rel)
+    if sub_opt is Option.None { return false }
+    let sub: str = sub_opt ?? ""
+    if sub.len() == 0u64 { return false }
+    if r.anchored { return ignore_glob_match(r.pattern, sub) }
+    let name: str = ig_basename(sub)
+    ignore_glob_match(r.pattern, name)
+}
+
+/// Apply ordered rules to one path: the last matching rule wins; returns true when ignored.
+pub fn ignore_is_ignored(rules: Vec<IgnoreRule>, rel: str, is_dir: bool) -> bool {
+    let ignored: bool = false
+    for r in rules {
+        if ignore_rule_matches(r, rel, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}

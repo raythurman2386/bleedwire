@@ -23,18 +23,39 @@ priv fn ins_empty_index() -> Index {
     build(Vec.new<SourceFile>())
 }
 
+test "insights: deps groups same-namespace files by declared package and shows cross-package edges" {
+    let pa: SourceFile = SourceFile { path: "a/package.blood", text: "Package {\n    name: \"pkg_a\"\n    src: \".\"\n}\n" }
+    let pb: SourceFile = SourceFile { path: "b/package.blood", text: "Package {\n    name: \"pkg_b\"\n    src: \".\"\n    deps: [Dep { name: \"pkg_a\" }]\n}\n" }
+    let a_one: SourceFile = SourceFile { path: "a/one.blood", text: "namespace shared.ns\npub fn alpha() -> u64 { 1u64 }\n" }
+    let a_two: SourceFile = SourceFile { path: "a/two.blood", text: "namespace shared.ns\npub fn beta() -> u64 { alpha() }\n" }
+    let b_one: SourceFile = SourceFile { path: "b/one.blood", text: "namespace shared.ns\npub fn gamma() -> u64 { alpha() + beta() }\n" }
+    let idx: Index = build([pa, pb, a_one, a_two, b_one])
+    let x: str = deps_xml(idx)
+    assert x.contains("groups='2'")
+    assert x.contains("<group key='pkg:pkg_a' defs='2'")
+    assert x.contains("<group key='pkg:pkg_b' defs='1'")
+    assert x.contains("<edge from='pkg:pkg_b' to='pkg:pkg_a' calls='2' unique='2'/>")
+    assert !x.contains("<edge from='pkg:pkg_a' to='pkg:pkg_a'")
+    assert x.contains("edges='1'")
+    let j: str = deps_json(idx)
+    assert j.contains("\"key\":\"pkg:pkg_a\",\"defs\":2")
+    assert deps_xml(idx) == x
+    assert deps_json(idx) == j
+}
+
 test "insights: deps groups defs by namespace/dir with weighted edges and SCC cycles" {
     let idx: Index = ins_test_corpus()
     let x: str = deps_xml(idx)
     assert x.contains("<deps schema='bleedwire.deps/v1'")
     assert x.contains("counts_floor='1'")
-    assert x.contains("module_key='ns-if-nonempty-else-dir'")
+    assert x.contains("module_key='package-else-ns-else-dir'")
     assert x.contains("<group key='demo.core'")
     assert x.contains("<group key='demo.ui'")
     assert x.contains("<group key='demo.tests'")
     assert x.contains("<group key='.'")
     assert x.contains("<group key='util'")
-    assert x.contains("<edge from='demo.ui' to='demo.core' calls='3' unique='3'/>")
+    // 3 calls plus 2 resolved type refs to Widget (run signature, only_ui construct) from demo.ui.
+    assert x.contains("<edge from='demo.ui' to='demo.core' calls='5' unique='5'/>")
     assert x.contains("<edge from='demo.core' to='demo.ui' calls='1' unique='1'/>")
     assert x.contains("<edge from='.' to='demo.ui' calls='1' unique='1'/>")
     assert x.contains("<edge from='util' to='.' calls='1' unique='1'/>")
@@ -45,7 +66,7 @@ test "insights: deps groups defs by namespace/dir with weighted edges and SCC cy
     assert v.get("schema")? == std.json.Value.Str { value: "bleedwire.deps/v1" }
     assert v.get("cycle_count")? == std.json.decode<std.json.Value>("1")?
     assert v.get("edge_count")? is std.json.Value.Number { .. }
-    assert j.contains("\"from\":\"demo.ui\",\"to\":\"demo.core\",\"calls\":3,\"unique\":3")
+    assert j.contains("\"from\":\"demo.ui\",\"to\":\"demo.core\",\"calls\":5,\"unique\":5")
     assert j.contains("\"cycles\":[{\"groups\":[\"demo.core\",\"demo.ui\"],\"len\":2}]")
     assert deps_xml(idx) == x
     assert deps_json(idx) == j

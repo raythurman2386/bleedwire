@@ -298,3 +298,148 @@ pub fn mf_info_from_recs(recs: [FileRec]) -> ManifestInfo {
 pub fn entry_names(idx: Index) -> Vec<str> {
     manifest_info(idx).entries
 }
+
+/// Split a relative path/pattern on `/`, trimming whitespace and dropping empty and `.` segments.
+/// Trailing slashes therefore normalize away without touching real trailing segment names.
+priv fn wm_segments(raw: str) -> Vec<str> {
+    let s: str = raw.trim().clone()
+    let out: Vec<str> = Vec.new()
+    for part in s.split("/") {
+        let p: str = part.trim().clone()
+        if p.len() == 0u64 || p == "." { continue }
+        out.push(p)
+    }
+    out
+}
+
+/// Normalize one workspace member pattern: trim, collapse `./`/duplicate slashes, drop trailing
+/// slash. `"."` stays `"."` (the workspace root); an empty pattern stays empty.
+pub fn workspace_member_normalize(pattern: str) -> str {
+    if pattern.trim().len() == 0u64 { return "" }
+    let segs: Vec<str> = wm_segments(pattern)
+    if segs.len() == 0u64 { return "." }
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(segs[i].clone())
+    }
+    out
+}
+
+/// Match one path segment against a glob pattern segment where `*` matches any byte run.
+priv fn wm_glob_seg(pat: str, s: str) -> bool {
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star_pi: u64 = 0u64
+    let star_si: u64 = 0u64
+    let has_star: bool = false
+    while si < s.len() {
+        if pi < pat.len() && pat.byte(pi) == '*' {
+            star_pi = pi
+            star_si = si
+            has_star = true
+            pi += 1u64
+        } else if pi < pat.len() && pat.byte(pi) == s.byte(si) {
+            pi += 1u64
+            si += 1u64
+        } else if has_star {
+            star_si += 1u64
+            si = star_si
+            pi = star_pi + 1u64
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' { pi += 1u64 }
+    pi == pat.len()
+}
+
+/// True when `pat` segments match a prefix of `path` segments (so files under a member dir
+/// match the member pattern). `**` matches zero or more segments.
+priv fn wm_match_prefix(pat: [str], pi: u64, path: [str], si: u64) -> bool {
+    if pi >= pat.len() { return true }
+    let seg: str = pat[pi].clone()
+    if seg == "**" {
+        if wm_match_prefix(pat, pi + 1u64, path, si) { return true }
+        if si < path.len() { return wm_match_prefix(pat, pi, path, si + 1u64) }
+        return false
+    }
+    if si >= path.len() { return false }
+    if wm_glob_seg(seg, path[si]) {
+        return wm_match_prefix(pat, pi + 1u64, path, si + 1u64)
+    }
+    false
+}
+
+/// True when a directory could be covered by `pat` or contain something covered by `pat`.
+priv fn wm_dir_relevant_segs(pat: [str], dir: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < pat.len() && i < dir.len() {
+        let ps: str = pat[i].clone()
+        if ps == "**" { return true }
+        if !wm_glob_seg(ps, dir[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wm_has_doublestar(pat: [str]) -> bool {
+    for i in 0..pat.len() {
+        if pat[i] == "**" { return true }
+    }
+    false
+}
+
+/// True when the root-relative file path `rel_path` belongs to a declared workspace member
+/// pattern (matched against its parent directory chain; members are directories). Exact member
+/// paths and `pkg/*` cover their whole member subtree; `pkg/**` is recursive; `"."` covers the
+/// workspace root tree.
+pub fn workspace_path_in_members(rel_path: str, members: [str]) -> bool {
+    let psegs: Vec<str> = wm_segments(rel_path)
+    let parents: Vec<str> = Vec.new()
+    if psegs.len() > 0u64 {
+        for i in 0..psegs.len() - 1u64 { parents.push(psegs[i].clone()) }
+    }
+    for i in 0..members.len() {
+        let raw: str = members[i].clone()
+        if raw.trim().len() == 0u64 { continue }
+        let norm: str = workspace_member_normalize(raw)
+        if norm.len() == 0u64 { continue }
+        if norm == "." { return true }
+        let pat: Vec<str> = wm_segments(norm)
+        if wm_match_prefix(pat.view_of(), 0u64, parents.view_of(), 0u64) { return true }
+    }
+    false
+}
+
+/// True when root-relative directory `rel_dir` is covered by a declared member or could
+/// contain a declared member (used to decide whether to descend during crawl).
+pub fn workspace_dir_relevant(rel_dir: str, members: [str]) -> bool {
+    let dsegs: Vec<str> = wm_segments(rel_dir)
+    for i in 0..members.len() {
+        let raw: str = members[i].clone()
+        if raw.trim().len() == 0u64 { continue }
+        let norm: str = workspace_member_normalize(raw)
+        if norm.len() == 0u64 { continue }
+        if norm == "." { return true }
+        let pat: Vec<str> = wm_segments(norm)
+        if wm_dir_relevant_segs(pat.view_of(), dsegs.view_of()) { return true }
+    }
+    false
+}
+
+/// Like `workspace_dir_relevant` but ignores the bare `"."` root wildcard, so callers can ask
+/// whether an explicit non-root member targets this directory or a descendant.
+pub fn workspace_dir_targets_explicit_member(rel_dir: str, members: [str]) -> bool {
+    let dsegs: Vec<str> = wm_segments(rel_dir)
+    for i in 0..members.len() {
+        let raw: str = members[i].clone()
+        if raw.trim().len() == 0u64 { continue }
+        let norm: str = workspace_member_normalize(raw)
+        if norm.len() == 0u64 || norm == "." { continue }
+        let pat: Vec<str> = wm_segments(norm)
+        if !wm_dir_relevant_segs(pat.view_of(), dsegs.view_of()) { continue }
+        if pat.len() >= dsegs.len() || wm_has_doublestar(pat.view_of()) { return true }
+    }
+    false
+}

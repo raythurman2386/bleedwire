@@ -78,7 +78,9 @@ test "main: target modes dispatch defs/callers/impact/test-gate/expand and edit 
 
 test "main: edit apply writes through MemFs and ambiguous targets are refused" {
     let idx: Index = mt_index()
-    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let original: str = bw_file_text_for(idx, "a.blood")
+        std.sys.write_text("a.blood", original)?
         std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
         let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply"])
         let rc: u8 = run_target_mode(idx, o)
@@ -93,6 +95,41 @@ test "main: edit apply writes through MemFs and ambiguous targets are refused" {
     let dup_idx: Index = build([SourceFile { path: "x.blood", text: dup_a }, SourceFile { path: "y.blood", text: dup_b }])
     let (rc, out) = mt_capture_target(dup_idx, ["--safe-delete=same"], "")
     assert rc == 1u8 && out.contains("error='ambiguous-target'")
+}
+
+test "main: edit apply refuses stale or missing files without writing" {
+    let idx: Index = mt_index()
+    let base: str = bw_file_text_for(idx, "a.blood")
+    let stale_src: str = "${base}// edited on disk\n"
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("a.blood", stale_src)?
+        std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("error='stale-file'")
+        let disk: str = std.sys.Fs.read_text("a.blood") ?? ""
+        assert disk == stale_src
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("a.blood", stale_src)?
+        std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply", "--json"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"error\":\"stale-file\"")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("error='stale-file'")
+        assert !(std.sys.Fs.exists("a.blood")?)
+    }
 }
 
 test "main: history snapshot/delta dispatch and git-unavailable handling" {
@@ -121,3 +158,334 @@ test "main: history snapshot/delta dispatch and git-unavailable handling" {
     }
 }
 
+test "main: quality-delta git HEAD and revision baselines on a temporary repository" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-disp-ql")
+        let root: str = "/tmp/bleedwire-disp-ql-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root) ?? ()
+        }
+        let a_path: str = "$root/src/a.blood"
+        let base_a: str = "pub fn alpha() -> u64 { 1u64 }\ntest \"alpha\" { alpha() }\n"
+        let debt_a: str = "pub fn alpha(x: u64) -> u64 {\n    if x > 0u64 {\n        return x\n    }\n    0u64\n}\ntest \"alpha\" { alpha(1u64) }\n"
+        std.sys.write_text(a_path.clone(), base_a)?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+        let h1_raw: str = git_output(root, ["rev-parse", "HEAD"]) ?? ""
+        let h1: str = h1_raw.trim().clone()
+        std.sys.write_text(a_path.clone(), debt_a)?
+        let cur_idx: Index = build([SourceFile { path: a_path.clone(), text: debt_a.clone() }])
+
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--quality-delta"])
+            let rc: u8 = run_history_modes(cur_idx, o) ?? 99u8
+            assert rc == 2u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("schema='bleedwire.quality-delta/v1'")
+            assert out.contains("<row p='${a_path}' t='fn' n='alpha'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let oj: Opts = parse_opts([root.clone(), "--quality-delta=HEAD", "--json"])
+            let rcj: u8 = run_history_modes(cur_idx, oj) ?? 99u8
+            assert rcj == 2u8
+            let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outj.contains("\"n\":\"alpha\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            let ob: Opts = parse_opts([root.clone(), "--quality-delta=no-such-rev"])
+            let rcb: u8 = run_history_modes(cur_idx, ob) ?? 99u8
+            assert rcb == 1u8
+            let outb: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outb.contains("error='diff-failed'") && outb.contains("count='0'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let om: Opts = parse_opts([root.clone(), "--quality-delta=missing.json"])
+            let rcm: u8 = run_history_modes(cur_idx, om) ?? 99u8
+            assert rcm == 1u8
+            let outm: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outm.contains("error='bad-baseline'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let orrev: Opts = parse_opts([root.clone(), "--quality-delta=${h1}..HEAD"])
+            let rcr: u8 = run_history_modes(cur_idx, orrev) ?? 99u8
+            assert rcr == 2u8
+        }
+
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-q", "-m", "two"]) is Option.Some(_)
+        let clean_idx: Index = build([SourceFile { path: a_path.clone(), text: debt_a.clone() }])
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--quality-delta"])
+            let rc: u8 = run_history_modes(clean_idx, o) ?? 99u8
+            assert rc == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("count='0'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let oj: Opts = parse_opts([root.clone(), "--quality-delta", "--json"])
+            let rcj: u8 = run_history_modes(clean_idx, oj) ?? 99u8
+            assert rcj == 0u8
+            let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outj.contains("\"count\":0")
+        }
+    }
+}
+
+test "main: bare test-gate and situ working-tree dispatch on a temporary repository" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-disp-wt")
+        let root: str = "/tmp/bleedwire-disp-wt-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root) ?? ()
+        }
+        let a_path: str = "$root/src/a.blood"
+        let a_tests_path: str = "$root/src/a_tests.blood"
+        let extra_path: str = "$root/src/extra.blood"
+        let base_a: str = "pub fn alpha() -> u64 { 1u64 }\n"
+        let test_text: str = "test \"alpha basic\" { alpha() }\n"
+        std.sys.write_text(a_path.clone(), base_a)?
+        std.sys.write_text(a_tests_path.clone(), test_text)?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+
+        let clean_idx: Index = build([SourceFile { path: a_path.clone(), text: base_a.clone() }, SourceFile { path: a_tests_path.clone(), text: test_text.clone() }])
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--test-gate"])
+            let rc: u8 = run_target_mode(clean_idx, o)
+            assert rc == 1u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("error='no-changed-files'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let os: Opts = parse_opts([root.clone(), "--situ"])
+            let rcs: u8 = run_history_modes(clean_idx, os) ?? 99u8
+            assert rcs == 0u8
+            let outs: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outs.contains("schema='bleedwire.situ/v1'") && outs.contains("changed_file_count='0'")
+        }
+
+        let mod_a: str = "pub fn alpha() -> u64 { 2u64 }\n"
+        let extra: str = "pub fn extra() -> u64 { 3u64 }\n"
+        std.sys.write_text(a_path.clone(), mod_a)?
+        std.sys.write_text(extra_path.clone(), extra)?
+        let cur_idx: Index = build([
+            SourceFile { path: a_path.clone(), text: mod_a.clone() },
+            SourceFile { path: a_tests_path.clone(), text: test_text.clone() },
+            SourceFile { path: extra_path.clone(), text: extra.clone() },
+        ])
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--test-gate"])
+            let rc: u8 = run_target_mode(cur_idx, o)
+            assert rc == 4u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("<test-gate of='@changed'") && out.contains("n='alpha basic'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let oj: Opts = parse_opts([root.clone(), "--test-gate", "--all-reaching", "--json"])
+            let rcj: u8 = run_target_mode(cur_idx, oj)
+            assert rcj == 4u8
+            let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outj.contains("\"of\":\"@changed\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            let oa: Opts = parse_opts([root.clone(), "--test-gate=@changed"])
+            let rca: u8 = run_target_mode(cur_idx, oa)
+            assert rca == 4u8
+            std.sys.Stdio.Capture.clear_stdout()
+            let os: Opts = parse_opts([root.clone(), "--situ"])
+            let rcs: u8 = run_history_modes(cur_idx, os) ?? 99u8
+            assert rcs == 0u8
+            let outs: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outs.contains("schema='bleedwire.situ/v1'")
+            assert outs.contains("changed_file_count='2'")
+            assert outs.contains("<file p='${a_path}'") && outs.contains("<file p='${extra_path}'")
+            assert outs.contains("<def t='fn' n='alpha'") && outs.contains("<test t='test' n='alpha basic'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let of: Opts = parse_opts([root.clone(), "--situ=${a_path}", "--json"])
+            let rcf: u8 = run_history_modes(cur_idx, of) ?? 99u8
+            assert rcf == 0u8
+            let outf: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outf.contains("\"schema\":\"bleedwire.situ/v1\"")
+            assert outf.contains("\"changed_file_count\":1")
+            assert outf.contains("\"p\":\"${a_path}\"")
+            assert !outf.contains("\"p\":\"${extra_path}\"")
+        }
+    }
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let o: Opts = parse_opts(["--test-gate"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("error='git-unavailable'")
+        std.sys.Stdio.Capture.clear_stdout()
+        let os: Opts = parse_opts(["--situ"])
+        let rcs: u8 = run_history_modes(idx, os) ?? 99u8
+        assert rcs == 1u8
+        let outs: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert outs.contains("error='git-unavailable'")
+    }
+}
+
+
+test "main: run-trace argv parsing and stdout/stderr combining are deterministic" {
+    let a: Vec<str> = run_trace_parse_argv("printf 'a.blood:2\\n'") ?? Vec.new<str>()
+    assert a.len() == 2u64 && a[0] == "printf" && a[1] == "a.blood:2\\n"
+    let b: Vec<str> = run_trace_parse_argv("sh -c \"echo 'x y'; exit 1\"") ?? Vec.new<str>()
+    assert b.len() == 3u64 && b[0] == "sh" && b[1] == "-c" && b[2] == "echo 'x y'; exit 1"
+    let c: Vec<str> = run_trace_parse_argv("  a\\ b  \"\"  '' ") ?? Vec.new<str>()
+    assert c.len() == 3u64 && c[0] == "a b" && c[1] == "" && c[2] == ""
+    assert run_trace_parse_argv("a 'unterminated") is Option.None
+    assert run_trace_parse_argv("   ") is Option.Some(_)
+    assert run_trace_combine("a", "b") == "a\nb"
+    assert run_trace_combine("a\n", "b") == "a\nb"
+    assert run_trace_combine("", "b") == "b"
+    assert run_trace_combine("a", "") == "a"
+}
+
+test "main: run-trace mode maps frames through from-trace and reports failures" {
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let o: Opts = parse_opts(["--run-trace=printf 'a.blood:2'"])
+        let rc: u8 = run_mode(idx, o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("<from-trace frames='0' resolved='0' found='0'")
+    }
+}
+
+test "main: run-trace executes argv commands, combines stdout then stderr, and maps frames" {
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let o: Opts = parse_opts(["--run-trace=sh -c \"printf 'a.blood:2\\n'; printf 'a.blood:3\\n' >&2; exit 3\""])
+        let rc: u8 = run_trace_mode(idx, o)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("<from-trace frames='2' resolved='2' found='1'")
+        assert out.contains("p='a.blood' line='2'")
+        assert out.contains("line='3'")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let oj: Opts = parse_opts(["--run-trace=printf 'a.blood:2\\n'", "--json"])
+        let rcj: u8 = run_trace_mode(idx, oj)
+        assert rcj == 0u8
+        let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert outj.contains("\"frames\":1,\"resolved\":1,\"found\":1")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let oe: Opts = parse_opts(["--run-trace=/definitely/not/a/binary-bleedwire"])
+        let rce: u8 = run_trace_mode(idx, oe)
+        assert rce == 1u8
+        let oute: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert oute.contains("<run-trace error='run-failed'/>")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let oje: Opts = parse_opts(["--run-trace=printf 'unterminated", "--json"])
+        let rcje: u8 = run_trace_mode(idx, oje)
+        assert rcje == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"error\":\"run-failed\"")
+    }
+}
+
+test "main: edit apply --verify re-reads the written file and verifies exact content and parse" {
+    let idx: Index = mt_index()
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let original: str = bw_file_text_for(idx, "a.blood")
+        std.sys.write_text("a.blood", original)?
+        std.sys.Stdio.Capture.feed_text("pub fn orphan() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts(["--replace-symbol-body=orphan", "--edit-payload=-", "--apply", "--verify"])
+        let rc: u8 = run_target_mode(idx, o)
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("<edit path='a.blood'")
+        let written: str = std.sys.Fs.read_text("a.blood") ?? ""
+        assert written.contains("pub fn orphan() -> u64 { 9u64 }")
+    }
+    provide { std.sys.MemFs } {
+        let good_text: str = "pub fn verified() -> u64 { 1u64 }\n"
+        let bad_text: str = "pub fn broken( -> u64 {\n"
+        let good: EditResult = EditResult { path: "v.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: good_text.clone() }
+        std.sys.write_text("v.blood", good_text.clone())?
+        assert verify_written_edit(good)
+        let bad: EditResult = EditResult { path: "v.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: bad_text.clone() }
+        std.sys.write_text("v.blood", bad_text.clone())?
+        assert !verify_written_edit(bad)
+        let mismatch: EditResult = EditResult { path: "v.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: good_text.clone() }
+        assert !verify_written_edit(mismatch)
+        let missing: EditResult = EditResult { path: "missing.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: good_text.clone() }
+        assert !verify_written_edit(missing)
+    }
+    provide { std.sys.Stdio.Capture } {
+        let o: Opts = parse_opts(["--replace-symbol-body=x", "--edit-payload=-", "--apply", "--verify", "--json"])
+        let rc: u8 = emit_edit_error(o, "write-verify-failed")
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"error\":\"write-verify-failed\"")
+    }
+}
+
+test "main: verify modes gate parse and compiler check/test commands" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-verify")
+        let root: str = "/tmp/bleedwire-verify-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        std.sys.write_text("$root/package.blood", "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n    caps: []\n}\n")?
+        let good_text: str = "pub fn a() -> u64 { 1u64 }\ntest \"checks a\" { assert a() == 1u64 }\n"
+        let bad_text: str = "pub fn a( -> u64 { 1u64 }\n"
+        std.sys.write_text("$root/v.blood", good_text.clone())?
+        let good: EditResult = EditResult { path: "${root}/v.blood", start_line: 1u64, end_line: 2u64, old_lines: 2u64, new_lines: 2u64, new_text: good_text.clone() }
+        assert verify_written_edit_mode(good.clone(), "parse", root.clone())
+        assert verify_written_edit_mode(good.clone(), "check", root.clone())
+        assert verify_written_edit_mode(good.clone(), "test", root.clone())
+        assert verify_written_edit_mode(good.clone(), "all", root.clone())
+        let bad: EditResult = EditResult { path: "${root}/v.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: bad_text.clone() }
+        assert !verify_written_edit_mode(bad, "parse", root.clone())
+        let wrong: EditResult = EditResult { path: "${root}/missing.blood", start_line: 1u64, end_line: 1u64, old_lines: 1u64, new_lines: 1u64, new_text: good_text.clone() }
+        assert !verify_written_edit_mode(wrong, "check", root)
+    }
+}
+
+test "main: edit-check compares contract against git HEAD and enriches XML/JSON" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-head")
+        let root: str = "/tmp/bleedwire-head-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        let path: str = "$root/src/a.blood"
+        let old_text: str = "pub fn alpha(x: u64) -> u64 { x }\npub fn keep() -> u64 { 1u64 }\n"
+        std.sys.write_text(path.clone(), old_text)?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+        let new_text: str = "pub fn alpha(x: u64, y: u64) -> u64 { x + y }\npub fn keep() -> u64 { 1u64 }\npub fn fresh() -> u64 { 3u64 }\n"
+        std.sys.write_text(path.clone(), new_text)?
+        let idx: Index = build([SourceFile { path: path.clone(), text: new_text.clone() }])
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--edit-check=alpha"])
+            let rc: u8 = run_target_mode(idx, o)
+            assert rc == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("head_status='contract-change'")
+            assert out.contains("base_params='1'") && out.contains("base_vis='pub'")
+            std.sys.Stdio.Capture.clear_stdout()
+            let oj: Opts = parse_opts([root.clone(), "--edit-check=fresh", "--json"])
+            let rj: u8 = run_target_mode(idx, oj)
+            assert rj == 0u8
+            let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert outj.contains("\"head_status\":\"new-symbol\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            let ok: Opts = parse_opts([root.clone(), "--edit-check=keep"])
+            let rk: u8 = run_target_mode(idx, ok)
+            assert rk == 0u8
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("head_status='unchanged'")
+        }
+    }
+}

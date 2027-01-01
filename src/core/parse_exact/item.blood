@@ -74,6 +74,31 @@ priv fn ex_item_body_open(src: str, item: blood.SurfaceItem, ctx: ExItemCtx) -> 
     ex_body_brace(src, ctx.kw_start, item.span.hi.to_u64())
 }
 
+/// Exact opening `{` of a fn/test/prop body from the parsed expression span, unwrapping the
+/// `provide { .. } { .. }` wrapper a test body may carry. Falls back to the header scanner only
+/// when the span is unavailable.
+priv fn ex_body_open_from_expr(tree: blood.Surface, src: str, id: blood.SurfaceExprId, fallback: u64) -> u64 {
+    let ix: u64 = id.index()
+    if ix >= tree.exprs.len() { return fallback }
+    let e = tree.exprs[ix]
+    let lo: u64 = e.span.lo.to_u64()
+    if lo < src.len() && src.byte(lo) == '{' { return lo }
+    match e.kind {
+        .Provide { body, .. } => ex_body_open_from_expr(tree, src, body, fallback),
+        .Block { stmts, tail } => {
+            if stmts.len() == 0u64 {
+                match tail {
+                    Option.Some(t) => ex_body_open_from_expr(tree, src, t, fallback),
+                    Option.None => fallback,
+                }
+            } else {
+                fallback
+            }
+        }
+        _ => fallback,
+    }
+}
+
 priv fn ex_build_item_ctx(tree: blood.Surface, src: str, item: blood.SurfaceItem, st: ExactState) -> ExItemCtx {
     let kw_start: u64 = ex_keyword_start(src, item.head.to_u64(), item.span.hi.to_u64())
     let line: u64 = ex_line_of(st.starts.view_of(), kw_start)
@@ -145,9 +170,9 @@ priv fn ex_emit_fnlike(
 
 priv fn ex_emit_fn_header(
     tree: blood.Surface, src: str, path: str, ns: str, item: blood.SurfaceItem,
-    parent: str, container_type: str, ctx: ExItemCtx, mut st: ExactState,
+    parent: str, container_type: str, ctx: ExItemCtx, body: blood.SurfaceExprId, mut st: ExactState,
 ) -> str {
-    let body_open: u64 = ex_item_body_open(src, item, ctx)
+    let body_open: u64 = ex_body_open_from_expr(tree, src, body, ex_item_body_open(src, item, ctx))
     let sig: str = ex_sig_for(src, ctx.kw_start, body_open, item.span.hi)
     let own: str = if contains_dot(item.name) { prefix_before_last_dot(item.name) } else { container_type.clone() }
     let is_method: bool = parent.len() > 0u64 || contains_dot(item.name)
@@ -187,7 +212,7 @@ priv fn ex_emit_fn(
     params: Vec<blood.SurfaceParam>, ret: Option<blood.SurfaceTyId>, needs_row: Option<Vec<blood.SurfaceTyId>>,
     fails_row: blood.FailsRow, body: blood.SurfaceExprId, mut st: ExactState,
 ) {
-    let own: str = ex_emit_fn_header(tree, src, path, ns, item, parent, container_type, ctx, mut st)
+    let own: str = ex_emit_fn_header(tree, src, path, ns, item, parent, container_type, ctx, body, mut st)
     ex_walk_fn_sig(tree, item, generics, params, ret, needs_row, fails_row, own.clone(), mut st)
     let seen_hints: Set<u32> = Set.new<u32>()
     ex_scan_hints(tree, body, own, mut st.cur_env, mut seen_hints)
@@ -354,15 +379,16 @@ priv fn ex_emit_test(
     parent: str, container_type: str, ctx: ExItemCtx, params: Vec<blood.SurfaceParam>,
     body: blood.SurfaceExprId, is_prop: bool, guard: Option<blood.SurfaceExprId>, mut st: ExactState,
 ) {
-    let own: str = ex_emit_test_header(tree, src, path, ns, item, parent, container_type, ctx, is_prop, mut st)
+    let own: str = ex_emit_test_header(tree, src, path, ns, item, parent, container_type, ctx, body, is_prop, mut st)
     ex_emit_test_body(tree, item, params, body, guard, own, mut st)
 }
 
 priv fn ex_emit_test_header(
     tree: blood.Surface, src: str, path: str, ns: str, item: blood.SurfaceItem,
-    parent: str, container_type: str, ctx: ExItemCtx, is_prop: bool, mut st: ExactState,
+    parent: str, container_type: str, ctx: ExItemCtx, body: blood.SurfaceExprId,
+    is_prop: bool, mut st: ExactState,
 ) -> str {
-    let body_open: u64 = ex_item_body_open(src, item, ctx)
+    let body_open: u64 = ex_body_open_from_expr(tree, src, body, ex_item_body_open(src, item, ctx))
     let sig: str = ex_sig_for(src, ctx.kw_start, body_open, item.span.hi)
     let kind: str = if is_prop { "prop" } else { "test" }
     let own: str = container_type.clone()
@@ -674,20 +700,56 @@ priv fn ex_emit_members(
 // ---------------------------------------------------------------------------------------------
 // Field type pre-scan (for receiver hints, matching M0's per-file field map)
 
+/// Store a field's type under its owner-qualified keys and, for compatibility with the M0 map,
+/// under its bare name when no earlier field claimed it (keeping collision resolution stable).
+priv fn ex_insert_field_type(mut st: ExactState, owner: str, field: str, hint: str) {
+    if field.len() == 0u64 || hint.len() == 0u64 { return }
+    if owner.len() > 0u64 {
+        st.field_types.insert("${owner}.${field}", hint.clone())
+        let short: str = final_segment(owner)
+        if short != owner { st.field_types.insert("${short}.${field}", hint.clone()) }
+    }
+    if st.field_types.lookup_str(field.clone()) is Option.None {
+        st.field_types.insert(field.clone(), hint.clone())
+    }
+}
+
 priv fn ex_collect_field_types(tree: blood.Surface, mut st: ExactState) {
-    for it in tree.items {
-        match it.kind {
-            .Struct { fields } => {
-                for f in fields {
+    for it in tree.items { ex_collect_item_field_types(tree, it, mut st) }
+    for it in tree.members { ex_collect_item_field_types(tree, it, mut st) }
+}
+
+priv fn ex_collect_item_field_types(tree: blood.Surface, it: blood.SurfaceItem, mut st: ExactState) {
+    match it.kind {
+        .Struct { fields } => {
+            st.struct_names.insert(it.name.clone(), it.name.clone())
+            let short_struct: str = final_segment(it.name.clone())
+            if short_struct != it.name && st.struct_names.lookup_str(short_struct.clone()) is Option.None {
+                st.struct_names.insert(short_struct, it.name.clone())
+            }
+            for f in fields {
+                let h: str = ex_type_hint(tree, f.ty, it.name)
+                ex_insert_field_type(mut st, it.name, f.name, h)
+            }
+        },
+        .Enum { variants } => {
+            let short_enum: str = final_segment(it.name.clone())
+            for v in variants {
+                let vfull: str = "${it.name}.${v.name}"
+                let vshort: str = "${short_enum}.${v.name}"
+                st.enum_variants.insert(vfull.clone(), it.name.clone())
+                if vshort != vfull { st.enum_variants.insert(vshort.clone(), it.name.clone()) }
+                if st.enum_variants.lookup_str(v.name.clone()) is Option.None {
+                    st.enum_variants.insert(v.name.clone(), it.name.clone())
+                }
+                for f in v.fields {
                     let h: str = ex_type_hint(tree, f.ty, it.name)
-                    if h.len() > 0u64 {
-                        let key: str = "${it.name}.${f.name}"
-                        st.field_types.insert(key, h.clone())
-                        st.field_types.insert(f.name.clone(), h)
-                    }
+                    ex_insert_field_type(mut st, vfull, f.name, h)
+                    if vshort != vfull { ex_insert_field_type(mut st, vshort, f.name, h) }
+                    ex_insert_field_type(mut st, v.name, f.name, h)
                 }
             }
-            _ => ()
-        }
+        },
+        _ => ()
     }
 }

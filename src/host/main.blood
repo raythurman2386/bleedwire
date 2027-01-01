@@ -18,7 +18,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 
 priv fn emit_cache_stats(stats: CacheStats, enabled: bool) needs { std.sys.Stdio } {
     let en: u64 = if enabled { 1u64 } else { 0u64 }
-    eprint("bleedwire: cache enabled=${en} hits=${stats.hits} misses=${stats.misses} stores=${stats.stores} load_errors=${stats.load_errors}")
+    eprint("bleedwire: cache enabled=${en} hits=${stats.hits} misses=${stats.misses} stores=${stats.stores} load_errors=${stats.load_errors} evicted=${stats.evicted}")
 }
 
 priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
@@ -27,8 +27,9 @@ priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 nee
     let cache_opt: Option<str> = if o.no_cache { Option<str>.None }
         else if o.cache_dir.len() > 0u64 { Option<str>.Some(o.cache_dir.clone()) }
         else { default_cache }
+    if o.cache_prune { return run_cache_prune(o, cache_opt) }
     let cache_enabled: bool = cache_opt is Option.Some(_)
-    let (loaded_opt, stats) = load_index_report_cached(o.root, o.excludes.clone(), cache_opt, cache_stats_empty())
+    let (loaded_opt, stats) = load_index_report_cached_opts(o.root, o.excludes.clone(), o.max_file_size, o.no_ignore, cache_opt, cache_stats_empty(), o.cache_max_bytes, o.cache_max_entries)
     if o.cache_stats { emit_cache_stats(stats, cache_enabled) }
     let .Some(loaded) = loaded_opt else { return 1u8 }
     let LoadReport { idx, skipped } = loaded
@@ -36,7 +37,14 @@ priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 nee
         let out: str = if o.json { skipped_json(skipped) } else { skipped_xml(skipped) }
         return emit_out(out, o, 0u8)
     }
-    if o.mcp { return serve(idx) }
+    if o.mcp {
+        let ctx: McpContext = McpContext {
+            root: o.root.clone(),
+            skipped: skipped.clone(),
+            git_ok: git_available(o.root),
+        }
+        return serve_ctx(idx, ctx)
+    }
     prepare_from_trace(mut o)
     if o.batch_path.len() > 0u64 { return run_batch_file(idx, o) }
     run_mode(idx, o)

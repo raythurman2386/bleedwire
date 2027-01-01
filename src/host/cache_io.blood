@@ -60,9 +60,18 @@ pub fn cache_store(root: str, key: str, p: Parsed) -> bool needs { std.sys.Fs } 
     }
 }
 
+/// Cached parse data is keyed by path; reject entries whose definitions claim a different
+/// source path so a forged/tampered cache file cannot poison path-based rendering or edits.
+priv fn cached_paths_match(p: Parsed, path: str) -> bool {
+    for d in p.defs {
+        if d.path != path { return false }
+    }
+    true
+}
+
 /// Parse one file through the cache when `cache_dir` is `Some(root)` and non-empty:
-/// hit -> decoded `Parsed`; miss/corrupt -> `parse_source` plus best-effort store. `None` or
-/// empty disables the cache and leaves stats untouched.
+/// hit -> decoded `Parsed` (with paths verified); miss/corrupt/mismatched -> `parse_source`
+/// plus best-effort store. `None` or empty disables the cache and leaves stats untouched.
 pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: CacheStats) -> (Parsed, CacheStats) needs { std.sys.Fs } {
     let st: CacheStats = stats
     if cache_dir is Option.Some(root) {
@@ -70,8 +79,10 @@ pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: C
             let key: str = cache_key(path, src)
             let hit: Option<Parsed> = cache_load(root, key)
             if hit is Option.Some(found) {
-                st.hits += 1u64
-                return (found, st)
+                if cached_paths_match(found, path) {
+                    st.hits += 1u64
+                    return (found, st)
+                }
             }
             if cache_entry_present(root, key) { st.load_errors += 1u64 }
             st.misses += 1u64
@@ -99,4 +110,202 @@ pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: 
         }
     }
     (build_from_parsed(files, parsed), st)
+}
+
+/// Outcome of pruning the bleedwire parse-cache version tree; `error` is empty on success.
+pub struct CachePruneResult {
+    pub root: str,
+    pub removed: u64,
+    pub ok: bool,
+    pub error: str,
+}
+
+/// Recursively count regular files under `dir`; `None` on any listing failure.
+priv fn cache_count_files_tree(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(dir.clone())
+    let total: u64 = 0u64
+    while stack.len() > 0u64 {
+        let cur: str = stack.pop() ?? ""
+        if cur.len() == 0u64 { continue }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => return Option<u64>.None
+        }
+        for e in entries {
+            let full: str = std.path.join(cur, e.name)
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(full)
+            } else if e.kind is std.sys.FileKind.File {
+                total += 1u64
+            }
+        }
+    }
+    Option<u64>.Some(total)
+}
+
+/// Remove only `<root>/v1` (the bleedwire parse-cache version tree) and report how many regular
+/// files it held. The cache root itself and sibling version trees are left untouched. Missing
+/// `<root>/v1` is an idempotent success with `removed = 0`; empty root, listing/stat failures,
+/// and removal failures return `ok = false` with a deterministic error tag.
+pub fn cache_prune_root(root: str) -> CachePruneResult needs { std.sys.Fs } {
+    if root.len() == 0u64 {
+        return CachePruneResult { root: root.clone(), removed: 0u64, ok: false, error: "no-cache-root" }
+    }
+    let tree: str = std.path.join(root.clone(), "v1")
+    let present: bool = try {
+        std.sys.Fs.exists(tree.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            return CachePruneResult { root: root.clone(), removed: 0u64, ok: false, error: "stat-failed" }
+        }
+    }
+    if !present {
+        return CachePruneResult { root: root.clone(), removed: 0u64, ok: true, error: "" }
+    }
+    let counted_opt: Option<u64> = cache_count_files_tree(tree.clone())
+    if counted_opt is Option.None {
+        return CachePruneResult { root: root.clone(), removed: 0u64, ok: false, error: "list-failed" }
+    }
+    let counted: u64 = counted_opt ?? 0u64
+    let removed_ok: bool = try {
+        std.sys.Fs.remove_tree(tree.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !removed_ok {
+        return CachePruneResult { root: root.clone(), removed: 0u64, ok: false, error: "remove-failed" }
+    }
+    CachePruneResult { root: root.clone(), removed: counted, ok: true, error: "" }
+}
+
+/// One parse-cache entry file with the metadata needed for size/recency limits.
+pub struct CacheEntryMeta {
+    pub path: str,
+    pub size: u64,
+    pub modified_ns: i64,
+}
+
+pub struct CacheTrimResult {
+    pub root: str,
+    pub inspected: u64,
+    pub removed: u64,
+    pub removed_bytes: u64,
+    pub remaining_entries: u64,
+    pub remaining_bytes: u64,
+    pub ok: bool,
+    pub error: str,
+}
+
+priv fn cache_sort_meta(move xs: Vec<CacheEntryMeta>) -> Vec<CacheEntryMeta> {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: CacheEntryMeta = CacheEntryMeta { path: xs[i].path.clone(), size: xs[i].size, modified_ns: xs[i].modified_ns }
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: CacheEntryMeta = xs[j - 1u64]
+            let before: bool = if cur.modified_ns != prev.modified_ns {
+                cur.modified_ns < prev.modified_ns
+            } else {
+                std.Ord.cmp(cur.path, prev.path) is Ordering.Less
+            }
+            if !before { break }
+            xs[j].path = xs[j - 1u64].path.clone()
+            xs[j].size = xs[j - 1u64].size
+            xs[j].modified_ns = xs[j - 1u64].modified_ns
+            j -= 1u64
+        }
+        xs[j].path = cur.path
+        xs[j].size = cur.size
+        xs[j].modified_ns = cur.modified_ns
+        i += 1u64
+    }
+    xs
+}
+
+priv fn cache_collect_meta(dir: str) -> (Vec<CacheEntryMeta>, bool) needs { std.sys.Fs } {
+    let out: Vec<CacheEntryMeta> = Vec.new()
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(dir.clone())
+    while stack.len() > 0u64 {
+        let cur: str = stack.pop() ?? ""
+        if cur.len() == 0u64 { continue }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => return (out, false)
+        }
+        for e in entries {
+            let full: str = if cur.ends_with("/") { "${cur}${e.name}" } else { "${cur}/${e.name}" }
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(full)
+            } else if e.kind is std.sys.FileKind.File {
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.lstat(full.clone())?
+                } catch {
+                    std.sys.IoError { .. } => return (out, false)
+                }
+                out.push(CacheEntryMeta { path: full, size: st.len, modified_ns: st.modified.ns })
+            }
+        }
+    }
+    (out, true)
+}
+
+/// Enforce a cache size/entry cap under `<root>/v1` by evicting the oldest-modified entries
+/// first (mtime-ordered LRU approximation; ties broken by path). `max_bytes == 0` and
+/// `max_entries == 0` disable the respective limit; both zero is a no-op. The cache root and
+/// sibling version trees are untouched.
+pub fn cache_enforce_limits(root: str, max_bytes: u64, max_entries: u64) -> CacheTrimResult needs { std.sys.Fs } {
+    if root.len() == 0u64 {
+        return CacheTrimResult { root: root.clone(), inspected: 0u64, removed: 0u64, removed_bytes: 0u64, remaining_entries: 0u64, remaining_bytes: 0u64, ok: false, error: "no-cache-root" }
+    }
+    if max_bytes == 0u64 && max_entries == 0u64 {
+        return CacheTrimResult { root: root.clone(), inspected: 0u64, removed: 0u64, removed_bytes: 0u64, remaining_entries: 0u64, remaining_bytes: 0u64, ok: true, error: "" }
+    }
+    let tree: str = std.path.join(root.clone(), "v1")
+    let present: bool = try {
+        std.sys.Fs.exists(tree.clone())?
+    } catch {
+        std.sys.IoError { .. } => return CacheTrimResult { root: root.clone(), inspected: 0u64, removed: 0u64, removed_bytes: 0u64, remaining_entries: 0u64, remaining_bytes: 0u64, ok: false, error: "stat-failed" }
+    }
+    if !present {
+        return CacheTrimResult { root: root.clone(), inspected: 0u64, removed: 0u64, removed_bytes: 0u64, remaining_entries: 0u64, remaining_bytes: 0u64, ok: true, error: "" }
+    }
+    let (raw_entries, listed) = cache_collect_meta(tree)
+    if !listed {
+        return CacheTrimResult { root: root.clone(), inspected: raw_entries.len(), removed: 0u64, removed_bytes: 0u64, remaining_entries: 0u64, remaining_bytes: 0u64, ok: false, error: "list-failed" }
+    }
+    let entries: Vec<CacheEntryMeta> = cache_sort_meta(raw_entries.clone())
+    let total_bytes: u64 = 0u64
+    for e in entries { total_bytes += e.size }
+    let remaining_count: u64 = entries.len()
+    let remaining_bytes: u64 = total_bytes
+    let removed: u64 = 0u64
+    let removed_bytes: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < entries.len() {
+        let over_entries: bool = max_entries > 0u64 && remaining_count > max_entries
+        let over_bytes: bool = max_bytes > 0u64 && remaining_bytes > max_bytes
+        if !over_entries && !over_bytes { break }
+        let e: CacheEntryMeta = entries[idx]
+        let ok_del: bool = try {
+            std.sys.Fs.remove_tree(e.path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok_del {
+            return CacheTrimResult { root: root.clone(), inspected: raw_entries.len(), removed, removed_bytes, remaining_entries: remaining_count, remaining_bytes, ok: false, error: "remove-failed" }
+        }
+        removed += 1u64
+        removed_bytes += e.size
+        if remaining_count > 0u64 { remaining_count -= 1u64 }
+        if remaining_bytes >= e.size { remaining_bytes -= e.size } else { remaining_bytes = 0u64 }
+        idx += 1u64
+    }
+    CacheTrimResult { root: root.clone(), inspected: raw_entries.len(), removed, removed_bytes, remaining_entries: remaining_count, remaining_bytes, ok: true, error: "" }
 }

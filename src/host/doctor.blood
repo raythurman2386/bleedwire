@@ -1,96 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
 // SPDX-License-Identifier: MIT
-/// Host workspace/index doctor checks: pure checks over the index plus `git_available`.
+/// Host workspace/index doctor wrappers: compute git availability and delegate to pure core
+/// rendering in `src/core/doctor.blood`.
 namespace bleedwire
-
-// ---------------------------------------------------------------------------------------------
-// 3. Doctor
-
-priv struct InsCheck {
-    name: str,
-    status: str,
-    detail: str,
-}
-
-priv fn ins_check(name: str, status: str, detail: str) -> InsCheck {
-    InsCheck { name: name.clone(), status: status.clone(), detail: detail.clone() }
-}
-
-priv fn ins_doctor_rows(idx: Index, git_ok: bool) -> Vec<InsCheck> {
-    let files: u64 = idx.files.len()
-    let defs: u64 = idx.defs.len()
-    let edges: u64 = edge_count(idx)
-    let dead: u64 = dead_defs(idx).len()
-    let printable: u64 = printable_symbols(idx)
-    let def_paths: Map<str, u64> = Map.new<str, u64>()
-    for i in 0..idx.defs.len() {
-        let p: str = idx.defs[i].path
-        if def_paths.lookup_str(p) is Option.None {
-            def_paths.insert(p.clone(), 1u64)
-        }
-    }
-    let zero_def_files: u64 = 0u64
-    let empty_files: u64 = 0u64
-    for i in 0..idx.files.len() {
-        let f: FileRec = idx.files[i]
-        if def_paths.lookup_str(f.path) is Option.None { zero_def_files += 1u64 }
-        if f.text.len() == 0u64 { empty_files += 1u64 }
-    }
-    let rows: Vec<InsCheck> = Vec.new()
-    rows.push(ins_check("files_indexed", if files > 0u64 { "ok" } else { "warn" }, if files > 0u64 { "${files} source files indexed" } else { "0 source files indexed (empty tree or all skipped)" }))
-    rows.push(ins_check("symbols_indexed", if defs > 0u64 { "ok" } else { "warn" }, "${defs} definitions indexed (${printable} printable symbols)"))
-    rows.push(ins_check("edges", if edges > 0u64 { "ok" } else { "warn" }, "${edges} resolved call edges (call-graph floor)"))
-    rows.push(ins_check("unresolved", if idx.unresolved == 0u64 { "ok" } else { "info" }, "${idx.unresolved} unresolved call references (in-tree evidence, no resolved edge)"))
-    rows.push(ins_check("ambiguous", if idx.ambiguous == 0u64 { "ok" } else { "info" }, "${idx.ambiguous} ambiguous call references resolved to multiple candidates"))
-    rows.push(ins_check("capped", if idx.capped == 0u64 { "ok" } else { "warn" }, "${idx.capped} references truncated at fan-out cap ${MAX_FANOUT}"))
-    rows.push(ins_check("dead_defs", if dead == 0u64 { "ok" } else { "info" }, "${dead} unreferenced private functions (heuristic)"))
-    rows.push(ins_check("zero_def_files", if zero_def_files == 0u64 { "ok" } else { "info" }, "${zero_def_files} source files with no indexed definitions"))
-    rows.push(ins_check("empty_files", if empty_files == 0u64 { "ok" } else { "info" }, "${empty_files} source files with empty text"))
-    rows.push(ins_check("git_available", if git_ok { "ok" } else { "warn" }, if git_ok { "git available for history answers in root" } else { "git unavailable; history answers will report errors" }))
-    rows
-}
 
 /// Workspace/index health checks, including git availability, as XML.
 pub fn doctor_xml(idx: Index, root: str) -> str needs { std.sys.Process } {
     let git_ok: bool = git_available(root)
-    let rows: Vec<InsCheck> = ins_doctor_rows(idx, git_ok)
-    let ok: u64 = 0u64
-    let warn: u64 = 0u64
-    let info: u64 = 0u64
-    for r in rows {
-        if r.status == "ok" { ok += 1u64 }
-        else if r.status == "warn" { warn += 1u64 }
-        else { info += 1u64 }
-    }
-    let out: str = ""
-    out.push("<doctor schema='bleedwire.doctor/v1' root='${xml_escape(root)}' check_count='${rows.len()}' ok='${ok}' warn='${warn}' info='${info}' counts_floor='1'>\n")
-    for i in 0..rows.len() {
-        let r: InsCheck = rows[i]
-        out.push("<check name='${xml_escape(r.name)}' status='${xml_escape(r.status)}' detail='${xml_escape(r.detail)}'/>\n")
-    }
-    out.push("</doctor>\n")
-    out
+    doctor_report_xml(idx, root, git_ok)
 }
 
 /// Workspace/index health checks, including git availability, as JSON.
 pub fn doctor_json(idx: Index, root: str) -> str needs { std.sys.Process } {
     let git_ok: bool = git_available(root)
-    let rows: Vec<InsCheck> = ins_doctor_rows(idx, git_ok)
-    let ok: u64 = 0u64
-    let warn: u64 = 0u64
-    let info: u64 = 0u64
-    for r in rows {
-        if r.status == "ok" { ok += 1u64 }
-        else if r.status == "warn" { warn += 1u64 }
-        else { info += 1u64 }
-    }
-    let out: str = "{\"schema\":\"bleedwire.doctor/v1\",\"root\":${json_escape(root)},\"check_count\":${rows.len()},\"ok\":${ok},\"warn\":${warn},\"info\":${info},\"counts_floor\":1,\"checks\":["
-    for i in 0..rows.len() {
-        if i > 0u64 { out.push(",") }
-        let r: InsCheck = rows[i]
-        out.push("{\"name\":${json_escape(r.name)},\"status\":${json_escape(r.status)},\"detail\":${json_escape(r.detail)}}")
-    }
-    out.push("]}\n")
-    out
+    doctor_report_json(idx, root, git_ok)
 }
-

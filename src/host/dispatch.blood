@@ -5,20 +5,12 @@ namespace bleedwire
 
 priv fn run_map_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "map" {
-        if o.max_tokens > 0u64 {
-            let out: str = if o.json { shape_map_json(idx, idx.rank, o.top_k, o.max_tokens) } else { shape_map_xml(idx, idx.rank, o.top_k, o.max_tokens) }
-            return Option<u8>.Some(emit_out(out, o, bw_budget_base(out)))
-        }
         let out: str = if o.json { render_map_json(idx, idx.rank, o.top_k) } else { render_map(idx, idx.rank, o.top_k, true) }
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     if o.mode == "for" {
         let scores: Vec<f64> = rank_for(idx, o.query)
         let k: u64 = if o.top_k == 200u64 { 25u64 } else { o.top_k }
-        if o.max_tokens > 0u64 {
-            let out: str = if o.json { shape_for_json(idx, o.query, k, o.max_tokens) } else { shape_for_xml(idx, o.query, k, o.max_tokens) }
-            return Option<u8>.Some(emit_out(out, o, bw_budget_base(out)))
-        }
         let out: str = if o.json { render_for_json(idx, o.query, scores, k) } else { render_for(idx, o.query, scores, k) }
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
@@ -96,6 +88,122 @@ priv fn run_pack_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.Stdio 
     Option<u8>.None
 }
 
+/// Split a user command string into argv without invoking a shell. Supports unquoted
+/// whitespace-separated tokens, single/double quotes, and backslash escapes; an unterminated
+/// quote or empty token list makes the command invalid (`Option.None`).
+priv fn run_trace_parse_argv(command: str) -> Option<Vec<str>> {
+    let argv: Vec<str> = Vec.new()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_token: bool = false
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = command.len()
+    while i < n {
+        let b: u8 = command.byte(i)
+        if quote == 0u8 {
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                if has_token {
+                    let tok: str = try {
+                        cur.to_str()?
+                    } catch {
+                        std.Malformed { .. } => return Option<Vec<str>>.None
+                    }
+                    argv.push(tok)
+                    cur = std.bytes.Bytes.new()
+                    has_token = false
+                }
+                i += 1u64
+                continue
+            }
+            if b == '\'' { quote = '\''; has_token = true; i += 1u64; continue }
+            if b == '"' { quote = '"'; has_token = true; i += 1u64; continue }
+            if b == '\\' {
+                has_token = true
+                if i + 1u64 < n {
+                    cur.push_byte(command.byte(i + 1u64))
+                    i += 2u64
+                } else {
+                    cur.push_byte(b)
+                    i += 1u64
+                }
+                continue
+            }
+            cur.push_byte(b)
+            has_token = true
+            i += 1u64
+            continue
+        }
+        if quote == '\'' {
+            if b == '\'' { quote = 0u8; i += 1u64; continue }
+            cur.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '"' { quote = 0u8; i += 1u64; continue }
+        if b == '\\' {
+            if i + 1u64 < n {
+                let nb: u8 = command.byte(i + 1u64)
+                if nb == '"' || nb == '\\' {
+                    cur.push_byte(nb)
+                    i += 2u64
+                    continue
+                }
+            }
+            cur.push_byte(b)
+            i += 1u64
+            continue
+        }
+        cur.push_byte(b)
+        i += 1u64
+    }
+    if quote != 0u8 { return Option<Vec<str>>.None }
+    if has_token {
+        let last: str = try {
+            cur.to_str()?
+        } catch {
+            std.Malformed { .. } => return Option<Vec<str>>.None
+        }
+        argv.push(last)
+    }
+    Option<Vec<str>>.Some(argv)
+}
+
+priv fn run_trace_combine(stdout: str, stderr: str) -> str {
+    if stdout.len() == 0u64 { return stderr.clone() }
+    if stderr.len() == 0u64 { return stdout.clone() }
+    if stdout.ends_with("\n") { return "${stdout}${stderr}" }
+    "${stdout}\n${stderr}"
+}
+
+priv fn emit_run_trace_error(o: Opts) -> u8 needs { std.sys.Stdio } {
+    let msg: str = if o.json { "{\"error\":\"run-failed\"}\n" } else { "<run-trace error='run-failed'/>\n" }
+    let _ = write_stdout(msg)
+    1u8
+}
+
+/// Execute `--run-trace=CMD` through `std.sys.Process` (argv only, no shell), combine captured
+/// stdout then stderr, and map `path:line` frames through the existing from-trace renderer.
+priv fn run_trace_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let argv_opt: Option<Vec<str>> = run_trace_parse_argv(o.query)
+    let .Some(argv) = argv_opt else { return emit_run_trace_error(o) }
+    if argv.len() == 0u64 { return emit_run_trace_error(o) }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    let args: Vec<str> = Vec.with_capacity(argv.len() - 1u64)
+    for i in 1u64..argv.len() {
+        args.push(argv[i].clone())
+    }
+    cmd.args = args
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(out) = out_opt else { return emit_run_trace_error(o) }
+    let trace: str = run_trace_combine(out.stdout.clone(), out.stderr.clone())
+    let rendered: str = if o.json { from_trace_json(idx, trace) } else { from_trace_xml(idx, trace) }
+    emit_found(rendered, o)
+}
+
 priv fn run_quality_snapshot(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let snap: str = quality_snapshot_json(idx)
     let wrote: bool = try {
@@ -113,8 +221,86 @@ priv fn run_quality_snapshot(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, s
     emit_out(out, o, 0u8)
 }
 
-priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let baseline: str = read_text_or_empty(o.query)
+priv fn emit_cache_prune(o: Opts, r: CachePruneResult, code: u8) -> u8 needs { std.sys.Stdio } {
+    let out: str = if o.json {
+        if r.ok {
+            "{\"schema\":\"bleedwire.cache-prune/v1\",\"root\":${json_escape(r.root)},\"removed\":${r.removed},\"counts_floor\":1}\n"
+        } else {
+            "{\"schema\":\"bleedwire.cache-prune/v1\",\"error\":${json_escape(r.error)},\"root\":${json_escape(r.root)},\"removed\":${r.removed},\"counts_floor\":1}\n"
+        }
+    } else {
+        if r.ok {
+            "<cache-prune schema='bleedwire.cache-prune/v1' root='${xml_escape(r.root)}' removed='${r.removed}' counts_floor='1'/>\n"
+        } else {
+            "<cache-prune schema='bleedwire.cache-prune/v1' error='${xml_escape(r.error)}' root='${xml_escape(r.root)}' removed='${r.removed}' counts_floor='1'/>\n"
+        }
+    }
+    emit_out(out, o, code)
+}
+
+/// Early `--cache-prune` dispatch before any index load. Cache root comes from the caller's
+/// resolved precedence (`--cache` -> default env root); `--no-cache`/unresolvable root and
+/// filesystem failures render a deterministic error answer and exit 1.
+priv fn run_cache_prune(o: Opts, cache_root_opt: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if cache_root_opt is Option.None {
+        let miss: CachePruneResult = CachePruneResult { root: "", removed: 0u64, ok: false, error: "no-cache-root" }
+        return emit_cache_prune(o, miss, 1u8)
+    }
+    let root: str = cache_root_opt ?? ""
+    if root.len() == 0u64 {
+        let miss2: CachePruneResult = CachePruneResult { root: root.clone(), removed: 0u64, ok: false, error: "no-cache-root" }
+        return emit_cache_prune(o, miss2, 1u8)
+    }
+    let res: CachePruneResult = cache_prune_root(root)
+    let code: u8 = if res.ok { 0u8 } else { 1u8 }
+    emit_cache_prune(o, res, code)
+}
+
+/// Heuristic for non-revision `--quality-delta` arguments: a missing file-like path keeps the
+/// historical `bad-baseline` answer, while rev-like specs use git error tags.
+priv fn hist_looks_like_snapshot_file(q: str) -> bool {
+    if q.ends_with(".json") || q.ends_with(".txt") || q.ends_with(".snap") { return true }
+    if q.starts_with("./") || q.starts_with("../") || q.starts_with("/") || q.contains("/") { return true }
+    false
+}
+
+priv fn emit_quality_delta_error(o: Opts, tag: str) -> u8 needs { std.sys.Stdio } {
+    let out: str = if o.json {
+        "{\"schema\":\"bleedwire.quality-delta/v1\",\"error\":\"${tag}\",\"count\":0,\"rows\":[]}\n"
+    } else {
+        "<quality-delta error='${tag}' count='0'/>\n"
+    }
+    let _ = write_stdout(out)
+    1u8
+}
+
+priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let baseline: str = ""
+    if o.query.len() == 0u64 {
+        let (snap_opt, tag) = quality_git_baseline(o.root, "HEAD")
+        if snap_opt is Option.None {
+            return emit_quality_delta_error(o, tag)
+        }
+        baseline = snap_opt ?? ""
+    } else {
+        let file_opt: Option<str> = read_text_opt(o.query)
+        if file_opt is Option.Some(t) {
+            baseline = t
+        } else if git_available(o.root) && hist_repo_ok(o.root) {
+            let (snap_opt2, tag2) = quality_git_baseline(o.root, o.query)
+            if snap_opt2 is Option.Some(t2) {
+                baseline = t2
+            } else if hist_looks_like_snapshot_file(o.query) {
+                baseline = ""
+            } else {
+                return emit_quality_delta_error(o, if tag2.len() > 0u64 { tag2 } else { "diff-failed" })
+            }
+        } else if hist_looks_like_snapshot_file(o.query) {
+            baseline = ""
+        } else {
+            return emit_quality_delta_error(o, "git-unavailable")
+        }
+    }
     let out: str = if o.json { quality_delta_json(idx, baseline) } else { quality_delta_xml(idx, baseline) }
     let base: u8 = if out.contains("error='bad-baseline'") || out.contains("\"error\":\"bad-baseline\"") { 1u8 } else if out.contains("d_lines=") || out.contains("\"d_lines\":") { 2u8 } else { 0u8 }
     emit_out(out, o, base)
@@ -148,6 +334,10 @@ priv fn run_history_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.Std
         let out: str = if o.json { pr_context_json(idx, o.root, o.query) } else { pr_context_xml(idx, o.root, o.query) }
         return Option<u8>.Some(emit_out(out, o, if bw_hist_error(out) { 1u8 } else { 0u8 }))
     }
+    if o.mode == "situ" {
+        let out: str = if o.json { situ_json(idx, o.root, o.query) } else { situ_xml(idx, o.root, o.query) }
+        return Option<u8>.Some(emit_out(out, o, if bw_hist_error(out) { 1u8 } else { 0u8 }))
+    }
     if o.mode == "quality-snapshot" { return Option<u8>.Some(run_quality_snapshot(idx, o)) }
     if o.mode == "quality-delta" { return Option<u8>.Some(run_quality_delta(idx, o)) }
     Option<u8>.None
@@ -168,12 +358,21 @@ priv fn resolve_edit_payload(o: Opts) -> Option<str> needs { std.sys.Stdio, std.
     Option<str>.None
 }
 
-priv fn apply_edit_result(r: EditResult) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.write_text(r.path, r.new_text)?
-        true
+priv fn apply_edit_result(r: EditResult, expected: str) -> Option<str> needs { std.sys.Fs } {
+    let current_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(r.path)?)
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+    if current_opt is Option.None { return Option<str>.Some("stale-file") }
+    let current: str = current_opt ?? ""
+    if current != expected { return Option<str>.Some("stale-file") }
+    try {
+        let bytes: [u8] = r.new_text
+        std.sys.Fs.write_atomic(r.path, bytes)?
+        Option<str>.None
+    } catch {
+        std.sys.IoError { .. } => Option<str>.Some("write-failed")
     }
 }
 
@@ -189,7 +388,71 @@ priv fn emit_edit_count_error(o: Opts, tag: str, attr: str, count: u64) -> u8 ne
     1u8
 }
 
-priv fn run_edit_mode(idx: Index, o: Opts, targets: Vec<u64>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+/// Re-read the written target and require exact `new_text` equality.
+priv fn verify_written_content(r: EditResult) -> Option<str> needs { std.sys.Fs } {
+    let current_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(r.path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+    if current_opt is Option.None { return Option<str>.None }
+    let current: str = current_opt ?? ""
+    if current != r.new_text { return Option<str>.None }
+    Option<str>.Some(current)
+}
+
+/// Post-apply syntax verification: exact content + exact Blood parser acceptance.
+priv fn verify_written_edit(r: EditResult) -> bool needs { std.sys.Fs } {
+    let content_opt: Option<str> = verify_written_content(r.clone())
+    if content_opt is Option.None { return false }
+    let current: str = content_opt ?? ""
+    parse_source_exact(r.path, current) is Option.Some(_)
+}
+
+/// Run the compiler `blood check`/`blood test` gate against the written path (argv, no shell).
+priv fn verify_tool_gate(r: EditResult, subcommand: str, root: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("blood")
+    let arg_path: str = r.path.clone()
+    if root.len() > 0u64 && root != "." {
+        let rprefix: str = root.clone()
+        if arg_path.starts_with("${rprefix}/") && arg_path.len() > rprefix.len() + 1u64 {
+            arg_path = arg_path[rprefix.len() + 1u64..arg_path.len()].clone()
+        }
+        cmd.cwd = root.clone()
+    }
+    let args: Vec<str> = Vec.new()
+    args.push(subcommand.clone())
+    args.push(arg_path)
+    cmd.args = args
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if out_opt is Option.None { return false }
+    let out: std.sys.Output = out_opt ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Mode-aware post-apply verification: `parse` (default) checks content + exact parser; `check`
+/// also runs `blood check`; `test` runs `blood test`; `all` runs parse + check + test.
+priv fn verify_written_edit_mode(r: EditResult, mode: str, root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let content_opt: Option<str> = verify_written_content(r.clone())
+    if content_opt is Option.None { return false }
+    let current: str = content_opt ?? ""
+    let need_parse: bool = mode == "" || mode == "parse" || mode == "all"
+    if need_parse && parse_source_exact(r.path.clone(), current) is Option.None { return false }
+    let need_check: bool = mode == "check" || mode == "all"
+    let need_test: bool = mode == "test" || mode == "all"
+    if need_check && !verify_tool_gate(r.clone(), "check", root.clone()) { return false }
+    if need_test && !verify_tool_gate(r.clone(), "test", root.clone()) { return false }
+    true
+}
+
+priv fn run_edit_mode(idx: Index, o: Opts, targets: Vec<u64>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if targets.len() != 1u64 { return emit_edit_count_error(o, "ambiguous-target", "matches", targets.len()) }
     let id: u64 = targets[0]
     if o.mode == "safe-delete" && bw_edit_hash_callers(idx, id) && !o.force {
@@ -215,7 +478,13 @@ priv fn run_edit_mode(idx: Index, o: Opts, targets: Vec<u64>) -> u8 needs { std.
         let _ = write_stdout(msg)
         return 1u8
     }
-    if o.apply && !apply_edit_result(r) { return emit_edit_error(o, "write-failed") }
+    if o.apply {
+        let apply_err: Option<str> = apply_edit_result(r, file_text)
+        if apply_err is Option.Some(tag) { return emit_edit_error(o, tag) }
+        if o.verify {
+            if !verify_written_edit_mode(r, o.verify_mode, o.root.clone()) { return emit_edit_error(o, "write-verify-failed") }
+        }
+    }
     let out: str = if o.json { edit_result_json(r) } else { edit_result_xml(r) }
     emit_out(out, o, 0u8)
 }
@@ -240,6 +509,58 @@ priv fn run_nav_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     Option<u8>.None
+}
+
+priv fn run_changed_test_gate(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let gate_name: str = "@changed"
+    let (changed_opt, tag) = worktree_changed_files(o.root)
+    if changed_opt is Option.None {
+        let msg: str = if o.json {
+            "{\"of\":\"@changed\",\"error\":${json_escape(tag)},\"found\":0,\"count\":0,\"tests\":[]}\n"
+        } else {
+            "<test-gate of='@changed' error='${xml_escape(tag)}' changed='0' found='0' count='0'/>\n"
+        }
+        let _ = write_stdout(msg)
+        return 1u8
+    }
+    let changed_all: Vec<str> = changed_opt ?? Vec.new<str>()
+    let changed: Vec<str> = Vec.new()
+    for p in changed_all {
+        if p.ends_with(".blood") { changed.push(p.clone()) }
+    }
+    let changed_set: Map<str, u64> = hist_index_changed(idx, changed.clone())
+    let targets: Vec<u64> = Vec.new()
+    for i in 0..idx.defs.len() {
+        if changed_set.lookup_str(idx.defs[i].path) is Option.Some(_) {
+            targets.push(i)
+        }
+    }
+    if targets.len() == 0u64 {
+        let tag2: str = if changed.len() == 0u64 { "no-changed-files" } else { "no-changed-defs" }
+        let msg2: str = if o.json {
+            "{\"of\":\"@changed\",\"error\":\"${tag2}\",\"changed\":${changed.len()},\"changed_defs\":0,\"found\":0,\"count\":0,\"tests\":[]}\n"
+        } else {
+            "<test-gate of='@changed' error='${tag2}' changed='${changed.len()}' changed_defs='0' found='0' count='0'/>\n"
+        }
+        let _ = write_stdout(msg2)
+        return 1u8
+    }
+    let tests: Vec<u64> = Vec.new()
+    let paths: Vec<TestPath> = Vec.new()
+    if o.all_reaching {
+        let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
+        tests = all_tests
+        paths = all_paths
+    } else {
+        tests = blood_test_plan(idx, targets, false)
+    }
+    let out: str = if o.json {
+        render_tests_json_with_paths(idx, gate_name, tests.clone(), paths)
+    } else {
+        render_tests_with_paths(idx, gate_name, tests.clone(), true, paths)
+    }
+    let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
+    emit_out(out, o, base)
 }
 
 priv fn run_check_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8> needs { std.sys.Stdio } {
@@ -281,20 +602,96 @@ priv fn run_check_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<
     Option<u8>.None
 }
 
-priv fn run_target_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv struct EditHeadFacts {
+    status: str,
+    base_params: u64,
+    base_known: bool,
+    base_vis: str,
+}
+
+priv fn edit_head_find_def(idx: Index, name: str, kind: str) -> Option<u64> {
+    for i in 0..idx.defs.len() {
+        if idx.defs[i].name == name && idx.defs[i].kind == kind {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Compare a definition's contract (parameter count + publicness) against its file's blob at
+/// git HEAD. Returns `None` when git cannot read HEAD or the path maps outside the repo; an
+/// untracked file or missing symbol reports `new-symbol`.
+priv fn edit_head_facts(idx: Index, id: u64, root: str) -> Option<EditHeadFacts> needs { std.sys.Process } {
+    if id >= idx.defs.len() { return Option<EditHeadFacts>.None }
+    let d: Def = idx.defs[id]
+    let rel_opt: Option<str> = hist_repo_relative(root, hist_prefix(root), d.path.clone())
+    if rel_opt is Option.None { return Option<EditHeadFacts>.None }
+    let rel: str = rel_opt ?? ""
+    let old_opt: Option<str> = git_output(root, ["show", "HEAD:${rel}"])
+    if old_opt is Option.None {
+        return Option<EditHeadFacts>.Some(EditHeadFacts { status: "new-symbol", base_params: 0u64, base_known: false, base_vis: "" })
+    }
+    let old_text: str = old_opt ?? ""
+    let old_idx: Index = build([SourceFile { path: d.path.clone(), text: old_text }])
+    let oid_opt: Option<u64> = edit_head_find_def(old_idx, d.name.clone(), d.kind.clone())
+    if oid_opt is Option.None {
+        return Option<EditHeadFacts>.Some(EditHeadFacts { status: "new-symbol", base_params: 0u64, base_known: false, base_vis: "" })
+    }
+    let oid: u64 = oid_opt ?? 0u64
+    let old_probe: EditContractProbe = edit_contract_probe(old_idx, oid)
+    let new_probe: EditContractProbe = edit_contract_probe(idx, id)
+    let params_changed: bool = old_probe.params_known && new_probe.params_known && old_probe.params != new_probe.params
+    let vis_changed: bool = old_probe.vis != new_probe.vis
+    let status: str = if params_changed || vis_changed { "contract-change" } else { "unchanged" }
+    Option<EditHeadFacts>.Some(EditHeadFacts { status, base_params: old_probe.params, base_known: old_probe.params_known, base_vis: old_probe.vis.clone() })
+}
+
+priv fn edit_inject_head_xml(doc: str, f: EditHeadFacts) -> str {
+    let gt: u64 = 0u64
+    while gt < doc.len() && doc.byte(gt) != '>' { gt += 1u64 }
+    if gt >= doc.len() { return doc.clone() }
+    let bk: str = if f.base_known { "1" } else { "0" }
+    let out: str = doc[0u64..gt].clone()
+    out.push(" head_status='${f.status}' base_rev='HEAD' base_params='${f.base_params}' base_params_known='${bk}' base_vis='${xml_escape(f.base_vis)}'")
+    out.push(doc[gt..doc.len()].clone())
+    out
+}
+
+priv fn edit_inject_head_json(doc: str, f: EditHeadFacts) -> str {
+    let n: u64 = doc.len()
+    let mut_end: u64 = n
+    while mut_end > 0u64 && (doc.byte(mut_end - 1u64) == '\n' || doc.byte(mut_end - 1u64) == '\r') { mut_end -= 1u64 }
+    if mut_end == 0u64 || doc.byte(mut_end - 1u64) != '}' { return doc.clone() }
+    let bk: u64 = if f.base_known { 1u64 } else { 0u64 }
+    let out: str = doc[0u64..mut_end - 1u64].clone()
+    out.push(",\"head_status\":${json_escape(f.status)},\"base_rev\":\"HEAD\",\"base_params\":${f.base_params},\"base_params_known\":${bk},\"base_vis\":${json_escape(f.base_vis)}}")
+    out.push(doc[mut_end..n].clone())
+    out
+}
+
+priv fn run_target_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if o.mode == "test-gate" && (o.query.len() == 0u64 || o.query == "@changed") {
+        return run_changed_test_gate(idx, o)
+    }
     let targets: Vec<u64> = find_defs(idx, o.query)
     if targets.len() == 0u64 { return report_missing(o.mode, o.query, o.json) }
-    if o.mode == "edit-check" {
+    if o.mode == "edit-check" || o.mode == "edit-check-strong" {
+        let head_ok: bool = git_available(o.root) && hist_repo_ok(o.root)
         let out: str = ""
         for id in targets {
-            if o.json { out.push(edit_check_json(idx, id)) } else { out.push(edit_check_xml(idx, id)) }
-        }
-        return emit_out(out, o, 0u8)
-    }
-    if o.mode == "edit-check-strong" {
-        let out: str = ""
-        for id in targets {
-            if o.json { out.push(edit_check_strong_json(idx, id)) } else { out.push(edit_check_strong_xml(idx, id)) }
+            let doc: str = if o.mode == "edit-check" {
+                if o.json { edit_check_json(idx, id) } else { edit_check_xml(idx, id) }
+            } else {
+                if o.json { edit_check_strong_json(idx, id) } else { edit_check_strong_xml(idx, id) }
+            }
+            let final_doc: str = doc.clone()
+            if head_ok {
+                if edit_head_facts(idx, id, o.root) is Option.Some(f) {
+                    let ff: EditHeadFacts = f
+                    final_doc = if o.json { edit_inject_head_json(doc.clone(), ff) } else { edit_inject_head_xml(doc.clone(), ff) }
+                }
+            }
+            out.push(final_doc)
         }
         return emit_out(out, o, 0u8)
     }
@@ -432,6 +829,7 @@ priv fn run_knowledge_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.S
 }
 
 priv fn run_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if o.mode == "run-trace" { return run_trace_mode(idx, o) }
     if run_map_modes(idx, o) is Option.Some(code) { return code }
     if run_report_modes(idx, o) is Option.Some(code) { return code }
     if run_neighbor_modes(idx, o) is Option.Some(code) { return code }

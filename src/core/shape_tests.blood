@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Tests for universal output shaping/pagination in `shape.blood`.
+namespace bleedwire
+
+priv fn sht_index() -> Index {
+    let a: str = "namespace demo\npub fn alpha(x: u64) -> u64 { x + 1u64 }\npub fn beta(x: u64) -> u64 { alpha(x) }\npub fn gamma(x: u64) -> u64 { beta(x) }\npub fn delta(x: u64) -> u64 { gamma(x) }\npub fn epsilon(x: u64) -> u64 { delta(x) }\n"
+    let b: str = "namespace demo\npub fn one() -> u64 { 1u64 }\npub fn two() -> u64 { one() }\npub fn three() -> u64 { two() }\n"
+    build([SourceFile { path: "a.blood", text: a }, SourceFile { path: "b.blood", text: b }])
+}
+
+priv fn sht_count_sub(s: str, needle: str) -> u64 {
+    let n: u64 = needle.len()
+    if n == 0u64 { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + n <= s.len() {
+        let mut_k: u64 = 0u64
+        let mut_ok: bool = true
+        while mut_k < n {
+            if s.byte(i + mut_k) != needle.byte(mut_k) { mut_ok = false; break }
+            mut_k += 1u64
+        }
+        if mut_ok { count += 1u64; i += n } else { i += 1u64 }
+    }
+    count
+}
+
+test "shape: no-op returns input byte-identically" {
+    let idx: Index = sht_index()
+    let x: str = render_map(idx, idx.rank, 10u64, true)
+    let j: str = render_map_json(idx, idx.rank, 10u64)
+    let sx: ShapedOutput = shape_output(x, "map", 0u64, 0u64, 0u64)
+    assert sx.text == x && sx.withheld == 0u64 && sx.over_ceiling == 0u64
+    let sj: ShapedOutput = shape_output(j, "map", 0u64, 0u64, 0u64)
+    assert sj.text == j
+}
+
+test "shape: JSON offset/limit paginates rows and adds metadata" {
+    let idx: Index = sht_index()
+    let full: str = render_map_json(idx, idx.rank, 10u64)
+    let fv: std.json.Value = std.json.decode<std.json.Value>(full)?
+    let total: u64 = fv.get("rows")?.len()
+    assert total >= 5u64
+    let s: ShapedOutput = shape_output(full, "map", 0u64, 1u64, 2u64)
+    assert s.withheld == total - 2u64 && s.over_ceiling == 0u64
+    let v: std.json.Value = std.json.decode<std.json.Value>(s.text)?
+    assert v.get("rows")?.len() == 2u64
+    assert v.get("offset")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("limit")? == std.json.decode<std.json.Value>("2")?
+    assert v.get("shown")? == std.json.decode<std.json.Value>("2")?
+    assert v.get("total")? == std.json.decode<std.json.Value>("${total}")?
+    assert v.get("withheld")? == std.json.decode<std.json.Value>("${total - 2u64}")?
+    assert s.text.ends_with("\n")
+    // Offset beyond total yields zero rows but valid metadata.
+    let beyond: ShapedOutput = shape_output(full, "map", 0u64, total + 5u64, 2u64)
+    let bv: std.json.Value = std.json.decode<std.json.Value>(beyond.text)?
+    assert bv.get("rows")?.len() == 0u64 && bv.get("shown")? == std.json.decode<std.json.Value>("0")?
+    assert beyond.withheld == total
+}
+
+test "shape: XML pagination preserves root, replaces metadata attrs, handles self-closing" {
+    let idx: Index = sht_index()
+    let full: str = render_map(idx, idx.rank, 10u64, true)
+    let s: ShapedOutput = shape_output(full, "map", 0u64, 1u64, 2u64)
+    assert s.text.contains("offset='1'") && s.text.contains("limit='2'")
+    assert s.text.contains("shown='2'")
+    assert s.text.contains("</r>")
+    assert s.text.contains("<!-- bleedwire map schema=bleedwire.map/v1")
+    // Existing attributes are replaced, not duplicated.
+    let sigs: str = pack_signatures_xml(idx, 5u64)
+    let ss: ShapedOutput = shape_output(sigs, "pack-signatures", 0u64, 0u64, 3u64)
+    assert sht_count_sub(ss.text, " shown='") == 1u64
+    assert sht_count_sub(ss.text, " total='") == 1u64
+    assert ss.text.contains("shown='3'")
+    assert ss.text.ends_with("</sigs>\n")
+    // Self-closing root keeps its shape and gains metadata.
+    let dead: str = render_dead(idx, Vec.new<u64>())
+    let ds: ShapedOutput = shape_output(dead, "dead", 0u64, 0u64, 5u64)
+    assert ds.text.contains("<dead ")
+    assert ds.text.contains("</dead>")
+    assert ds.text.contains("shown='0'") && ds.text.contains("offset='0'") && ds.text.contains("over_ceiling='0'")
+    let sc: str = "<empty count='0'/>\n"
+    let scs: ShapedOutput = shape_output(sc, "dead", 0u64, 2u64, 3u64)
+    assert scs.text.contains("shown='0'") && scs.text.contains("offset='2'")
+    assert scs.text.starts_with("<empty count='0'") && scs.text.contains("/>")
+}
+
+test "shape: token budget trims non-map rows whole and discloses withheld" {
+    let idx: Index = sht_index()
+    let hits: Vec<GrepHit> = grep(idx, "pub")
+    let full: str = render_grep_json(idx, "pub", hits.clone())
+    let s: ShapedOutput = shape_output(full, "grep", 120u64, 0u64, 0u64)
+    assert s.withheld > 0u64
+    assert estimate_tokens(s.text) <= 120u64
+    let v: std.json.Value = std.json.decode<std.json.Value>(s.text)?
+    assert v.get("over_ceiling")? == std.json.decode<std.json.Value>("0")?
+    assert v.get("shown")? == std.json.Value.from_u64(v.get("hits")?.len())
+    let fx: str = render_grep(idx, "pub", hits)
+    let sx: ShapedOutput = shape_output(fx, "grep", 120u64, 0u64, 0u64)
+    assert sx.withheld > 0u64
+    assert estimate_tokens(sx.text) <= 120u64
+    assert sx.text.ends_with("</grep>\n")
+    assert sx.text.contains("withheld='${sx.withheld}'")
+    let tiny: ShapedOutput = shape_output(fx, "grep", 5u64, 0u64, 0u64)
+    assert tiny.over_ceiling == 1u64
+    assert tiny.text.contains("over_ceiling='1'")
+}
+
+test "shape: plain-text fallback pages lines with disclosure header" {
+    let out: str = "line one\nline two\nline three\nline four\n"
+    let s: ShapedOutput = shape_output(out, "expand", 0u64, 1u64, 2u64)
+    assert s.withheld == 2u64
+    assert s.text.starts_with("// bleedwire shaped shown=2 withheld=2 total=4 offset=1 limit=2")
+    assert s.text.contains("line two\nline three\n")
+    assert !s.text.contains("line one")
+    assert !s.text.contains("line four")
+}

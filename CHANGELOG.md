@@ -4,9 +4,24 @@ All notable changes to bleedwire are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses semantic versioning intent (`MAJOR.MINOR.PATCH`; pre-1.0 minor releases may change
-behavior). The `0.1.0` line targets Blood `0.0.25`.
+behavior). The `0.1.0` line targets Blood `0.0.28`.
 
 ## [Unreleased]
+
+### Added
+
+- Production-hardening fixes across parser, index, cache, host, and MCP:
+  - Exact parser preserves complete `needs`/`fails`/`ensures`/`from`/`requires`/`where` clauses
+    and `linear` modifiers in signatures; handles nested clause braces and literals.
+  - `--deps` groups by declared package manifest (`pkg:<name>`) with namespace/directory
+    fallback, so shared-namespace workspaces no longer collapse to one module.
+  - Test planning includes `prop` definitions and sibling `*_spec.blood` / `tests.blood`
+    conventions; `--lego` matches generic `impl<T> Trait for Type` declarations.
+  - Qualified member lookups (`Service.fn`, `Type.method`, `Trait.member`) work across
+    `--defs`, `--callers`, `--uses`, `--impact` and graph queries.
+  - MCP tools carry `readOnlyHint: true`, unsigned integer arguments use JSON Schema
+    `integer`, `bleedwire_explain_rank` defaults `top_k=10`, and missing `bleedwire_detail`
+    targets return `isError: true`.
 
 ### Fixed
 
@@ -14,7 +29,58 @@ behavior). The `0.1.0` line targets Blood `0.0.25`.
   candidate names before package/workspace tiers, so same-named symbols in two packages are no
   longer misattributed to the caller's package. Dotted callees that match no candidate are
   classified external (manifest dependency/std root) or unresolved instead of binding to a
-  same-name local definition. Added regression tests (151 total).
+  same-name local definition.
+- Parse cache rejects semantically invalid entries (`Ref.from` out of range, inconsistent
+  spans/lines, forged `Def.path`), avoiding traps while self-healing; parser mode bumped to
+  `exact-first+m0-fallback/v2` (format `v1` unchanged).
+- JSON/XML escaping handles C0 control characters so source cannot produce invalid output or
+  MCP responses; `found=0`/gate/error status detection inspects real top-level fields rather
+  than source substrings.
+- Unknown single-dash flags and missing value arguments fail as usage errors (exit 2).
+- Git history paths work from subdirectory crawl roots; `--apply` verifies on-disk freshness
+  (`stale-file`) before atomic replacement.
+- Added regression tests (167 total).
+
+### Added — Wave 2
+
+- Workspace scoping: root `workspace.blood` members filter the crawl, nested unlisted
+  workspaces are skipped (`non-member`), and declared `vendor/...` members are included.
+- Non-call/type/field/variant references now resolve into graph edges with receiver hints
+  (paths, fields, enum variants, types), enabling callers/impact/uses/dead-code for them;
+  cross-package resolution respects declared manifest dependencies; `--affected` accepts
+  package/workspace manifests and package directories.
+- Git workflows: bare/`=REV` `--quality-delta` builds baselines from git; bare
+  `--test-gate`/`--test-gate=@changed` targets changed files; `--situ` summarizes working-tree
+  changes, callers, tests, and risk. History paths work for subdirectory/absolute roots.
+- Resource guards: `--max-file-size=N` (`too-large` skips), `.gitignore` support with
+  `--no-ignore` (`ignored` skips), and `--cache-prune` for `<cache_root>/v1`.
+- `--run-trace=CMD` executes argv-split commands and maps stdout+stderr frames; `--verify`
+  re-reads applied edits to check exact content/parse (`write-verify-failed`).
+- MCP: added pure `bleedwire_quality_snapshot` / `bleedwire_quality_delta`,
+  protocol-version negotiation (`2025-03-26`/`2025-06-18`), `all_reaching` + witness paths on
+  `bleedwire_test_gate`, and matching integer/annotation schemas.
+
+### Added — follow-up hardening
+
+- Universal output shaping and pagination: `--max-tokens` now trims whole rows for every
+  single-shot query verb (XML/JSON metadata `est_tokens`/`max_tokens`/`fit_bytes`/`shown`/
+  `withheld`/`total`/`over_ceiling`; plain-text whole-line fallback); new `--offset=N` and
+  `--limit=N` page every verb; MCP tools accept the same `offset`/`limit`/`max_tokens` args.
+- Contract-aware edit checks: `--edit-check` scans caller call sites for arity mismatches
+  (`arity_checked`/`checked`/`incompatible`/`unread`) and compares params/visibility against
+  git HEAD (`head_status`, `base_params`, `base_vis`); strong checks share HEAD enrichment.
+- Post-apply verification modes: `--verify=parse|check|test|all` (bare `--verify` remains
+  exact content + parse) runs `blood check`/`blood test` gates from the crawl root.
+- Cache caps: `--cache-max-bytes=N` and `--cache-max-entries=N` evict oldest-mtime entries
+  under `<cache_root>/v1` (path tie-break) and report `evicted=` in `--cache-stats`.
+- Ignore handling: root/per-directory `.ignore` files are honored alongside `.gitignore`
+  with backslash escapes and `--no-ignore` opt-out.
+- MCP: 42 tools (added startup-context `bleedwire_skipped` / `bleedwire_doctor` without
+  adding MCP capabilities), `tools/list` cursor/limit pagination with `nextCursor`, and
+  universal per-tool `offset`/`limit`/`max_tokens` shaping properties; git history remains
+  CLI-only under `caps: [.Stdio]`.
+- Quality: zero lint findings and zero warnings across all packages; 214 tests across 31
+  test files (153 core / 41 host / 20 MCP).
 
 ## [0.1.0] - 2026-12-28
 

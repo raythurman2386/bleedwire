@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure `.gitignore` parser/matcher tests for `ignore.blood`.
+namespace bleedwire
+
+test "ignore: bare patterns, comments, blanks, and basename matching at any depth" {
+    let text: str = "# comment\n\n*.tmp\nbuild\n!keep.tmp\n"
+    let rules: Vec<IgnoreRule> = ignore_parse("", text)
+    assert rules.len() == 3u64
+    assert rules[0].pattern == "*.tmp" && !rules[0].negated && !rules[0].dir_only && !rules[0].anchored
+    assert rules[1].pattern == "build"
+    assert rules[2].pattern == "keep.tmp" && rules[2].negated
+    assert ignore_is_ignored(rules, "a.tmp", false)
+    assert ignore_is_ignored(rules, "src/deep/b.tmp", false)
+    assert !ignore_is_ignored(rules, "keep.tmp", false)
+    assert !ignore_is_ignored(rules, "src/keep.tmp", false)
+    assert ignore_is_ignored(rules, "build", true)
+    assert ignore_is_ignored(rules, "pkg/sub/build", true)
+    assert !ignore_is_ignored(rules, "rebuild", false)
+    assert !ignore_is_ignored(rules, "src/build.blood", false)
+}
+
+test "ignore: dir-only, root-anchored, and slash patterns" {
+    let text: str = "logs/\n/top.txt\nfoo/bar\n!foo/bar/keep.txt\n"
+    let rules: Vec<IgnoreRule> = ignore_parse("", text)
+    assert rules.len() == 4u64
+    assert rules[0].pattern == "logs" && rules[0].dir_only && !rules[0].anchored
+    assert rules[1].pattern == "top.txt" && rules[1].anchored && !rules[1].dir_only
+    assert rules[2].pattern == "foo/bar" && rules[2].anchored
+    assert ignore_is_ignored(rules, "logs", true)
+    assert !ignore_is_ignored(rules, "logs", false)
+    assert ignore_is_ignored(rules, "sub/logs", true)
+    assert ignore_is_ignored(rules, "top.txt", false)
+    assert !ignore_is_ignored(rules, "sub/top.txt", false)
+    assert ignore_is_ignored(rules, "foo/bar", true)
+    assert ignore_is_ignored(rules, "foo/bar", false)
+    assert !ignore_is_ignored(rules, "x/foo/bar", true)
+    assert !ignore_is_ignored(rules, "foo/bar/keep.txt", false)
+}
+
+test "ignore: wildcards star, question, and double-star across segments" {
+    assert ignore_glob_match("*.blood", "a.blood")
+    assert ignore_glob_match("*.blood", ".hidden.blood")
+    assert !ignore_glob_match("*.blood", "src/a.blood")
+    assert ignore_glob_match("?.blood", "a.blood")
+    assert !ignore_glob_match("?.blood", "ab.blood")
+    assert !ignore_glob_match("?.blood", "/.blood")
+    assert ignore_glob_match("**/gen/*.blood", "gen/a.blood")
+    assert ignore_glob_match("**/gen/*.blood", "src/pkg/gen/a.blood")
+    assert !ignore_glob_match("**/gen/*.blood", "src/pkg/gen/sub/a.blood")
+    assert ignore_glob_match("a/**/b", "a/b")
+    assert ignore_glob_match("a/**/b", "a/x/y/b")
+    assert !ignore_glob_match("a/**/b", "a/x/y/c")
+    assert ignore_glob_match("**", "any/deep/path.blood")
+    let rules: Vec<IgnoreRule> = ignore_parse("", "generated/**\n**/scratch/*.blood\n?.tmp\n")
+    assert ignore_is_ignored(rules, "generated/a/b.blood", false)
+    assert ignore_is_ignored(rules, "pkg/scratch/x.blood", false)
+    assert !ignore_is_ignored(rules, "pkg/scratch/deep/x.blood", false)
+    assert ignore_is_ignored(rules, "a.tmp", false)
+}
+
+test "ignore: nested rule bases scope paths and later rules override earlier" {
+    let root_rules: Vec<IgnoreRule> = ignore_parse("", "*.blood\n!keep.blood\n")
+    assert ignore_is_ignored(root_rules, "src/a.blood", false)
+    assert !ignore_is_ignored(root_rules, "src/keep.blood", false)
+    let nested: Vec<IgnoreRule> = ignore_parse("src", "!a.blood\nlocal.blood\n")
+    assert nested[0].base == "src" && !nested[0].anchored && nested[0].negated
+    assert ignore_is_ignored(nested, "src/local.blood", false)
+    assert !ignore_is_ignored(nested, "other/local.blood", false)
+    let combined: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    for r in root_rules { combined.push(r.clone()) }
+    for r in nested { combined.push(r.clone()) }
+    assert !ignore_is_ignored(combined, "src/a.blood", false)
+    assert ignore_is_ignored(combined, "src/other.blood", false)
+    assert ignore_is_ignored(combined, "other.blood", false)
+    let negated_dir: Vec<IgnoreRule> = ignore_parse("", "dist/\n!dist/\n")
+    assert !ignore_is_ignored(negated_dir, "dist", true)
+    let ruled_out: Vec<IgnoreRule> = ignore_parse("", "!dist/\ndist/\n")
+    assert ignore_is_ignored(ruled_out, "dist", true)
+}
+
+test "ignore: backslash escapes match literals and escaped comment/negation markers" {
+    let rules: Vec<IgnoreRule> = ignore_parse("", "\\#hash.blood\n\\!bang.blood\n\\*.blood\nfoo\\?bar\n")
+    assert ignore_is_ignored(rules, "#hash.blood", false)
+    assert ignore_is_ignored(rules, "!bang.blood", false)
+    assert ignore_is_ignored(rules, "*.blood", false)
+    assert !ignore_is_ignored(rules, "x.blood", false)
+    assert ignore_is_ignored(rules, "foo?bar", false)
+    assert !ignore_is_ignored(rules, "fooXbar", false)
+}

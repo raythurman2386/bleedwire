@@ -122,3 +122,128 @@ test "exact parser preserves owner types and receiver hints" {
     assert saw_line_recv && saw_rect_recv && saw_field_recv
     assert parse_source("p.blood", src).exact
 }
+
+test "exact parser keeps complete fn, prop and alias header clauses" {
+    let src: str = "namespace demo\npub fn all(x: u64, y: u64) -> u64 from { x, y } needs { std.sys.Fs } fails { std.Malformed } requires x > 0u64 ensures { r => r > 0u64 } {\n    x + y\n}\nfn spaced(x: u64) -> u64 needs // row\n{ std.sys.Fs } {\n    x\n}\nfn complex(x: u64) -> u64 needs { std.sys.Fs } fails { std.Malformed } requires \"{\" != \"}\" && x > 0u64 ensures { r => if r > 0u64 { true } else { false } } {\n    x\n}\nfn match_cond(x: u64) -> u64 requires match x { 0u64 => false, _ => true } {\n    x\n}\nprop \"positive\" where { let ok = true; ok } {\n    assert true\n}\ntype Percent = u64 where self <= 100u64\n"
+    let Option.Some(p) = parse_source_exact("clauses.blood", src) else { assert false; return }
+    assert p.exact
+    let all_id: u64 = 999999u64
+    let spaced_id: u64 = 999999u64
+    let complex_id: u64 = 999999u64
+    let match_id: u64 = 999999u64
+    let prop_id: u64 = 999999u64
+    let pct_id: u64 = 999999u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "all" { all_id = i }
+        if d.name == "spaced" { spaced_id = i }
+        if d.name == "complex" { complex_id = i }
+        if d.name == "match_cond" { match_id = i }
+        if d.name == "positive" { prop_id = i }
+        if d.name == "Percent" { pct_id = i }
+    }
+    assert all_id != 999999u64 && spaced_id != 999999u64 && complex_id != 999999u64
+    assert match_id != 999999u64 && prop_id != 999999u64 && pct_id != 999999u64
+    assert p.defs[all_id].sig == "fn all(x: u64, y: u64) -> u64 from { x, y } needs { std.sys.Fs } fails { std.Malformed } requires x > 0u64 ensures { r => r > 0u64 }"
+    assert p.defs[spaced_id].sig == "fn spaced(x: u64) -> u64 needs // row\n{ std.sys.Fs }"
+    assert p.defs[complex_id].sig == "fn complex(x: u64) -> u64 needs { std.sys.Fs } fails { std.Malformed } requires \"{\" != \"}\" && x > 0u64 ensures { r => if r > 0u64 { true } else { false } }"
+    assert p.defs[match_id].sig == "fn match_cond(x: u64) -> u64 requires match x { 0u64 => false, _ => true }"
+    assert p.defs[prop_id].kind == "prop"
+    assert p.defs[prop_id].sig == "prop \"positive\" where { let ok = true; ok }"
+    assert p.defs[pct_id].kind == "type"
+    assert p.defs[pct_id].sig == "type Percent = u64 where self <= 100u64"
+}
+
+test "exact parser preserves linear modifier in type and fn signatures" {
+    let src: str = "namespace demo\npub linear struct Token { pub id: u64 }\nlinear enum State { Ready, Done }\nfn use_token(t: Token) -> u64 { t.id }\n"
+    let Option.Some(p) = parse_source_exact("linear.blood", src) else { assert false; return }
+    assert p.exact
+    let tok_id: u64 = 999999u64
+    let state_id: u64 = 999999u64
+    let fn_id: u64 = 999999u64
+    for i in 0..p.defs.len() {
+        let d: Def = p.defs[i]
+        if d.name == "Token" { tok_id = i }
+        if d.name == "State" { state_id = i }
+        if d.name == "use_token" { fn_id = i }
+    }
+    assert tok_id != 999999u64 && state_id != 999999u64 && fn_id != 999999u64
+    assert p.defs[tok_id].sig == "linear struct Token"
+    assert p.defs[tok_id].vis == "pub"
+    assert p.defs[state_id].sig == "linear enum State"
+    assert p.defs[fn_id].sig == "fn use_token(t: Token) -> u64"
+}
+
+test "exact parser emits path, field and variant refs with receiver hints" {
+    let src: str = "namespace demo.refs\nconst LIMIT: u64 = 10u64\nfn helper(x: u64) -> u64 { x }\nstruct Line { pub n: u64 }\nstruct Rect { pub w: u64 }\nstruct Holder { pub item: Line }\nstruct Collide { pub item: Rect }\nenum Kind { One, Two { line: Line, n: u64 } }\nfn Line.total(l: Line) -> u64 { l.n }\nfn Rect.total(r: Rect) -> u64 { r.w }\nfn run(rows: Vec<Line>, h: Holder, c: Collide, k: Kind) -> u64 {\n    let f = helper;\n    let called = helper(1u64);\n    let lim = LIMIT;\n    let one = Kind.One;\n    let made = Kind.Two { line: Line { n: 1u64 }, n: 2u64 };\n    let line = Line { n: 3u64 };\n    let read = line.n;\n    let via_field = h.item.total();\n    let via_other = c.item.total();\n    let acc: u64 = 0u64;\n    for row: Line in rows {\n        acc = acc + row.total();\n    }\n    let m = match k {\n        .One => 0u64,\n        .Two { line: l, n } => l.total() + n,\n    };\n    h.item = Line { n: 4u64 };\n    let ok = if k is .Two { line: l2, .. } {\n        l2.total()\n    } else {\n        0u64\n    };\n    let p = if k is .Two {\n        h.item.total()\n    } else {\n        0u64\n    };\n    m + ok + p + read + via_field + via_other + acc + called + lim + one + made + f\n}\n"
+    let Option.Some(p) = parse_source_exact("refs.blood", src) else { assert false; return }
+    assert p.exact
+    let run_id: u64 = 999999u64
+    for i in 0..p.defs.len() {
+        if p.defs[i].name == "run" { run_id = i }
+    }
+    assert run_id != 999999u64
+    let saw_helper_path: bool = false
+    let helper_paths: u64 = 0u64
+    let saw_helper_call: bool = false
+    let saw_const_path: bool = false
+    let saw_qualified_path: bool = false
+    let saw_field_read: bool = false
+    let saw_field_write: bool = false
+    let saw_field_recv_h: bool = false
+    let saw_field_recv_c: bool = false
+    let saw_variant_construct: bool = false
+    let saw_variant_pattern_one: bool = false
+    let saw_variant_pattern_two: bool = false
+    let saw_pattern_field: bool = false
+    let saw_total_line: u64 = 0u64
+    let saw_total_rect: bool = false
+    for r in p.refs {
+        if r.from != run_id { continue }
+        if r.kind == "path" && r.name == "helper" {
+            saw_helper_path = true
+            helper_paths += 1u64
+            assert r.qual == "helper"
+        }
+        if r.kind == "call" && r.name == "helper" { saw_helper_call = true }
+        if r.kind == "path" && r.name == "LIMIT" && r.qual == "LIMIT" { saw_const_path = true }
+        if r.kind == "path" && r.name == "Kind.One" && r.qual == "Kind.One" && r.recv == "Kind" { saw_qualified_path = true }
+        if r.kind == "field" && r.name == "line.n" && r.qual == "line.n" && r.recv == "Line" { saw_field_read = true }
+        if r.kind == "field" && r.name == "h.item" && r.recv == "Holder" { saw_field_write = true; saw_field_recv_h = true }
+        if r.kind == "field" && r.name == "c.item" && r.recv == "Collide" { saw_field_recv_c = true }
+        if r.kind == "variant" && r.name == "Kind.Two" && r.qual == "Kind.Two" && r.recv == "Kind" { saw_variant_construct = true }
+        if r.kind == "variant" && r.name == "Kind.One" && r.qual == ".One" && r.recv == "Kind" { saw_variant_pattern_one = true }
+        if r.kind == "variant" && r.name == "Kind.Two" && r.qual == ".Two" && r.recv == "Kind" { saw_variant_pattern_two = true }
+        if r.kind == "field" && r.name == "Kind.Two.line" && r.qual == ".Two.line" && r.recv == "Kind" { saw_pattern_field = true }
+        if r.kind == "dot" && r.name == "total" && r.recv == "Line" { saw_total_line += 1u64 }
+        if r.kind == "dot" && r.name == "total" && r.recv == "Rect" { saw_total_rect = true }
+    }
+    assert saw_helper_path && helper_paths == 1u64 && saw_helper_call
+    assert saw_const_path && saw_qualified_path
+    assert saw_field_read && saw_field_write && saw_field_recv_h && saw_field_recv_c
+    assert saw_variant_construct && saw_variant_pattern_one && saw_variant_pattern_two && saw_pattern_field
+    assert saw_total_line >= 4u64 && saw_total_rect
+}
+
+test "ex_body_brace skips every header clause and nested literals/comments" {
+    let a: str = "pub fn f(x: u64) -> u64 from { x } needs // note\n{ std.sys.Fs } fails { std.Malformed } requires \"{\" != \"}\" ensures { r => if r > 0u64 { true } else { false } } { body }"
+    let ab: u64 = ex_body_brace(a, 0u64, a.len())
+    assert a.byte(ab) == '{'
+    assert a[ab..a.len()].starts_with("{ body }")
+    let b: str = "fn g() -> u64 needs { std.sys.Fs } requires \"}\" != r#\"}\"# ensures { r => \"}\" != \"{\" } { body }"
+    let bb: u64 = ex_body_brace(b, 0u64, b.len())
+    assert b.byte(bb) == '{'
+    assert b[bb..b.len()].starts_with("{ body }")
+    let c: str = "prop \"p\" where { let ok = true; ok } { assert true }"
+    let cb: u64 = ex_body_brace(c, 0u64, c.len())
+    assert c.byte(cb) == '{'
+    assert c[cb..c.len()].starts_with("{ assert true }")
+    let d: str = "prop \"p\" where x > 0u64 { assert true }"
+    let db: u64 = ex_body_brace(d, 0u64, d.len())
+    assert d.byte(db) == '{'
+    assert d[db..d.len()].starts_with("{ assert true }")
+    let e: str = "linear struct S { n: u64 }"
+    let eb: u64 = ex_body_brace(e, 0u64, e.len())
+    assert e.byte(eb) == '{'
+    assert e[eb..e.len()].starts_with("{ n: u64 }")
+}

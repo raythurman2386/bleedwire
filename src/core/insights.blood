@@ -5,8 +5,10 @@
 /// `graph-query` language over the call graph. Every answer is deterministic and has an
 /// XML and a JSON renderer returning owned `str`.
 ///
-/// Module key choice for `--deps`: a definition's namespace when non-empty; otherwise the
-/// directory of its source path (`pkg/a.blood` -> `pkg`, `root.blood` -> `.`).
+/// Module key choice for `--deps`: when a source file belongs to a declared `Package` manifest
+/// (nearest manifest directory prefix), all definitions in that package share one `pkg:<name>`
+/// (or `pkgdir:<dir>` when unnamed) module; otherwise a definition's namespace when non-empty;
+/// otherwise the directory of its source path (`pkg/a.blood` -> `pkg`, `root.blood` -> `.`).
 /// Dependency edges are resolved call edges between different modules: `calls` counts resolved
 /// call sites (weighted, so ambiguous fan-out can contribute more than one), `unique` counts
 /// distinct caller/callee definition pairs. Only cycles of two or more modules are reported
@@ -95,7 +97,40 @@ priv struct InsDepsData {
     total_calls: u64,
 }
 
-priv fn ins_module_key(d: Def) -> str {
+priv fn ins_path_under(path: str, dir: str) -> bool {
+    if dir.len() == 0u64 { return true }
+    if path.len() < dir.len() { return false }
+    let k: u64 = 0u64
+    while k < dir.len() {
+        if path.byte(k) != dir.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Nearest declared package module key for `path`, or "" when no manifest owns the path.
+priv fn ins_pkg_key(path: str, pkgs: [ManifestPackage]) -> str {
+    let found: bool = false
+    let best_len: u64 = 0u64
+    let key: str = ""
+    for p in pkgs {
+        if ins_path_under(path, p.dir) {
+            if !found || p.dir.len() > best_len {
+                found = true
+                best_len = p.dir.len()
+                if p.name.len() > 0u64 {
+                    key = "pkg:${p.name}"
+                } else {
+                    key = "pkgdir:${p.dir}"
+                }
+            }
+        }
+    }
+    key
+}
+
+priv fn ins_module_key(d: Def, pkg_by_path: Map<str, str>) -> str {
+    if pkg_by_path.lookup_str(d.path) is Option.Some(k) { return k }
     if d.ns.len() > 0u64 { return d.ns.clone() }
     let p: str = d.path
     let last: u64 = 0u64
@@ -133,11 +168,17 @@ priv fn ins_cycle_groups(keys: [str], members: [u64]) -> str {
 
 priv fn ins_deps_compute(idx: Index) -> InsDepsData {
     let n: u64 = idx.defs.len()
+    let minfo: ManifestInfo = manifest_info(idx)
+    let pkg_by_path: Map<str, str> = Map.with_capacity<str, str>(idx.files.len())
+    for f in idx.files {
+        let pk: str = ins_pkg_key(f.path, minfo.packages.view_of())
+        if pk.len() > 0u64 { pkg_by_path.insert(f.path.clone(), pk) }
+    }
     let old_ids: Map<str, u64> = Map.new<str, u64>()
     let old_keys: Vec<str> = Vec.new()
     let old_group: Vec<u64> = Vec.with_capacity<u64>(n)
     for i in 0..n {
-        let key: str = ins_module_key(idx.defs[i])
+        let key: str = ins_module_key(idx.defs[i], pkg_by_path)
         if old_ids.lookup_str(key) is Option.Some(g) {
             old_group.push(g)
         } else {
@@ -285,7 +326,7 @@ priv fn ins_deps_compute(idx: Index) -> InsDepsData {
 pub fn deps_xml(idx: Index) -> str {
     let data: InsDepsData = ins_deps_compute(idx)
     let out: str = ""
-    out.push("<deps schema='bleedwire.deps/v1' groups='${data.keys.len()}' defs='${idx.defs.len()}' edges='${data.edges.len()}' calls='${data.total_calls}' cycles='${data.cycles.len()}' module_key='ns-if-nonempty-else-dir' counts_floor='1' unresolved='${idx.unresolved}' ambiguous='${idx.ambiguous}' capped='${idx.capped}'>\n")
+    out.push("<deps schema='bleedwire.deps/v1' groups='${data.keys.len()}' defs='${idx.defs.len()}' edges='${data.edges.len()}' calls='${data.total_calls}' cycles='${data.cycles.len()}' module_key='package-else-ns-else-dir' counts_floor='1' unresolved='${idx.unresolved}' ambiguous='${idx.ambiguous}' capped='${idx.capped}'>\n")
     for g in 0..data.keys.len() {
         out.push("<group key='${xml_escape(data.keys[g])}' defs='${data.defs[g]}' outgoing='${data.outgoing[g]}' incoming='${data.incoming[g]}' out_calls='${data.out_calls[g]}' in_calls='${data.in_calls[g]}'/>\n")
     }
@@ -303,7 +344,7 @@ pub fn deps_xml(idx: Index) -> str {
 /// Module/package dependency graph with cycles via Tarjan SCC, as JSON.
 pub fn deps_json(idx: Index) -> str {
     let data: InsDepsData = ins_deps_compute(idx)
-    let out: str = "{\"schema\":\"bleedwire.deps/v1\",\"group_count\":${data.keys.len()},\"defs\":${idx.defs.len()},\"edge_count\":${data.edges.len()},\"calls\":${data.total_calls},\"cycle_count\":${data.cycles.len()},\"module_key\":\"ns-if-nonempty-else-dir\",\"counts_floor\":1,\"unresolved\":${idx.unresolved},\"ambiguous\":${idx.ambiguous},\"capped\":${idx.capped},\"groups\":["
+    let out: str = "{\"schema\":\"bleedwire.deps/v1\",\"group_count\":${data.keys.len()},\"defs\":${idx.defs.len()},\"edge_count\":${data.edges.len()},\"calls\":${data.total_calls},\"cycle_count\":${data.cycles.len()},\"module_key\":\"package-else-ns-else-dir\",\"counts_floor\":1,\"unresolved\":${idx.unresolved},\"ambiguous\":${idx.ambiguous},\"capped\":${idx.capped},\"groups\":["
     for g in 0..data.keys.len() {
         if g > 0u64 { out.push(",") }
         out.push("{\"key\":${json_escape(data.keys[g])},\"defs\":${data.defs[g]},\"outgoing\":${data.outgoing[g]},\"incoming\":${data.incoming[g]},\"out_calls\":${data.out_calls[g]},\"in_calls\":${data.in_calls[g]}}")

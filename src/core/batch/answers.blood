@@ -20,7 +20,7 @@ priv fn batch_missing_json(mode: str, query: str) -> str {
 }
 
 priv fn batch_found_zero(out: str) -> bool {
-    out.contains("found='0'") || out.contains("\"found\":0")
+    output_field_zero(out, "found")
 }
 
 priv fn batch_answer_ok(text: str) -> BatchAnswer {
@@ -146,7 +146,7 @@ priv fn batch_parse_u64_or(s: str, fallback: u64) -> u64 {
 }
 
 priv fn batch_arch_gate(out: str) -> bool {
-    out.contains("gate='1'") || out.contains("\"gate\":1")
+    output_field_u64(out, "gate") == 1u64
 }
 
 priv fn batch_answer_insights(idx: Index, verb: str, arg: str, json: bool) -> Option<BatchAnswer> {

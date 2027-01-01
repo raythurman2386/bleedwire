@@ -177,7 +177,8 @@ test "edit: check reports parameter count and callers-to-recheck honestly" {
     let x: str = edit_check_xml(idx, add_id)
     assert x.contains("<edit-check of='add'")
     assert x.contains("params='1' params_known='1'")
-    assert x.contains("arity_checked='0'")
+    assert x.contains("arity_checked='1'")
+    assert x.contains("incompatible='0'")
     assert x.contains("<sinfo t='fn' n='add'")
     assert x.contains("in_test_file='0'")
     assert x.contains("in_test_file='1'")
@@ -186,7 +187,8 @@ test "edit: check reports parameter count and callers-to-recheck honestly" {
     let j: str = edit_check_json(idx, add_id)
     assert j.contains("\"of\":\"add\"")
     assert j.contains("\"params\":1")
-    assert j.contains("\"arity_checked\":0")
+    assert j.contains("\"arity_checked\":1")
+    assert j.contains("\"incompatible\":0")
     assert j.contains("\"in_test_file\":0")
     assert j.contains("\"in_test_file\":1")
     let bad: str = edit_check_xml(idx, 999999u64)
@@ -331,4 +333,27 @@ test "edit: exact span rule includes attributes and preserves leading docs" {
     } else {
         assert false
     }
+}
+
+test "edit: check reports call-site arity checks and mismatches" {
+    let src: str = "namespace demo\npub fn add(x: u64, y: u64) -> u64 { x + y }\npub fn ok() -> u64 { add(1u64, 2u64) }\npub fn bad() -> u64 { add(1u64) }\n"
+    let idx: Index = build([SourceFile { path: "src/a.blood", text: src }])
+    let add_id: u64 = edit_test_id(idx, "add", "src/a.blood")
+    let x: str = edit_check_xml(idx, add_id)
+    assert x.contains("params='2' params_known='1'")
+    assert x.contains("arity_checked='1'")
+    assert x.contains("incompatible='1' checked='2' unread='0'")
+    assert x.contains("n='ok'") && x.contains("n='bad'")
+    assert x.contains("checked='1' incompatible='0'")
+    assert x.contains("checked='1' incompatible='1'")
+    let j: str = edit_check_json(idx, add_id)
+    let v: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert v.get("arity_checked")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("incompatible")? == std.json.decode<std.json.Value>("1")?
+    assert v.get("call_sites_checked")? == std.json.decode<std.json.Value>("2")?
+    assert j.contains("\"n\":\"bad\"") && j.contains("\"incompatible\":1")
+    // Unknown signature still reports arity unchecked honestly.
+    let bad_idx: Index = build([SourceFile { path: "s.blood", text: "pub fn weird() -> u64 { 1u64 }\n" }])
+    let wid: u64 = edit_test_id(bad_idx, "weird", "s.blood")
+    assert edit_check_json(bad_idx, wid).contains("\"params_known\":1")
 }
