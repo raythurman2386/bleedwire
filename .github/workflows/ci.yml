@@ -228,7 +228,7 @@ jobs:
           dead = json.load(open("/tmp/dead.json"))
           assert dead["count"] == 0, dead
           panel = json.load(open("/tmp/panel.json"))
-          assert "rows" in panel and "signal_defs" in panel
+          assert "rows" in panel and "family_defs" in panel
           print("dogfood ok risky=" + str(panel["risky"]))
           PY
 
