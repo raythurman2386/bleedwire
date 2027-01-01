@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
 // SPDX-License-Identifier: MIT
-/// Host loading pipeline: crawl `.blood` files, read text, build the cached core index.
+/// Host loading pipeline: crawl `.blood` files, read text, enforce `--max-memory` guard,
+/// and build the cached/parallel core index.
 namespace bleedwire
 
 priv struct LoadReport {
@@ -8,17 +9,47 @@ priv struct LoadReport {
     skipped: Vec<SkipItem>,
 }
 
-/// Load with crawl/resource knobs (`max_file_size` 0 = unlimited, `no_ignore` disables
-/// `.gitignore`). The size guard applies to indexable source files only; `package.blood` /
-/// `workspace.blood` manifests stay readable metadata and are never skipped as `too-large`.
-priv fn load_index_report_cached_opts(root: str, excludes: Vec<str>, max_file_size: u64, no_ignore: bool, cache_root: Option<str>, stats: CacheStats, cache_max_bytes: u64, cache_max_entries: u64) -> (Option<LoadReport>, CacheStats) needs { std.sys.Fs, std.sys.Stdio } {
+priv enum LoadOutcome {
+    Ok { report: LoadReport },
+    Empty,
+    MemoryExceeded { used_bytes: u64, limit_bytes: u64, source: str },
+}
+
+priv fn read_proc_vmrss_bytes() -> Option<u64> needs { std.sys.Fs } {
+    let status: str = try {
+        std.sys.Fs.read_text("/proc/self/status")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option<u64>.None
+    }
+    parse_proc_vmrss_bytes(status)
+}
+
+priv fn check_memory_ceiling(estimated_bytes: u64, max_memory: u64, est_source: str) -> Option<(u64, str)> needs { std.sys.Fs } {
+    if max_memory == 0u64 { return Option<(u64, str)>.None }
+    if estimated_bytes > max_memory {
+        return Option<(u64, str)>.Some((estimated_bytes, est_source.clone()))
+    }
+    if read_proc_vmrss_bytes() is Option.Some(rss) {
+        if rss > max_memory {
+            return Option<(u64, str)>.Some((rss, "vm-rss"))
+        }
+    }
+    Option<(u64, str)>.None
+}
+
+/// Load with crawl/resource knobs (`max_file_size` 0 = unlimited, `max_memory` 0 = unlimited,
+/// `no_ignore` disables `.gitignore`). The file-size guard applies to indexable source files
+/// only; `package.blood` / `workspace.blood` manifests stay readable metadata and are never
+/// skipped as `too-large`.
+priv fn load_index_report_cached_opts(root: str, excludes: Vec<str>, max_file_size: u64, max_memory: u64, no_ignore: bool, cache_root: Option<str>, stats: CacheStats, cache_max_bytes: u64, cache_max_entries: u64) -> (LoadOutcome, CacheStats) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let (paths, skipped0) = collect_files_report_with(root, excludes, no_ignore)
     if paths.len() == 0u64 {
         eprint("bleedwire: no .blood files under ${root}")
-        return (Option<LoadReport>.None, stats)
+        return (LoadOutcome.Empty, stats)
     }
     let skipped: Vec<SkipItem> = skipped0
     let sources: Vec<SourceFile> = Vec.with_capacity<SourceFile>(paths.len())
+    let total_source_bytes: u64 = 0u64
     for p in move paths {
         let t_opt: Option<str> = read_text_opt(p)
         if t_opt is Option.None {
@@ -30,9 +61,17 @@ priv fn load_index_report_cached_opts(root: str, excludes: Vec<str>, max_file_si
             skipped.push(SkipItem { path: p, reason: "too-large" })
             continue
         }
+        total_source_bytes += t.len()
+        if check_memory_ceiling(total_source_bytes, max_memory, "source-bytes") is Option.Some((used, src_kind)) {
+            return (LoadOutcome.MemoryExceeded { used_bytes: used, limit_bytes: max_memory, source: src_kind }, stats)
+        }
         sources.push(SourceFile { path: move p, text: t })
     }
     let (idx, stats2) = build_with_cache(sources, cache_root, stats)
+    let est_index_bytes: u64 = estimate_index_bytes(idx)
+    if check_memory_ceiling(est_index_bytes, max_memory, "estimated-index-bytes") is Option.Some((used, src_kind)) {
+        return (LoadOutcome.MemoryExceeded { used_bytes: used, limit_bytes: max_memory, source: src_kind }, stats2)
+    }
     let stats3: CacheStats = CacheStats { hits: stats2.hits, misses: stats2.misses, stores: stats2.stores, load_errors: stats2.load_errors, evicted: stats2.evicted }
     if cache_root is Option.Some(cr) {
         if cache_max_bytes > 0u64 || cache_max_entries > 0u64 {
@@ -42,12 +81,17 @@ priv fn load_index_report_cached_opts(root: str, excludes: Vec<str>, max_file_si
             }
         }
     }
-    (Option<LoadReport>.Some(LoadReport { idx, skipped: sort_skips(move skipped) }), stats3)
+    (LoadOutcome.Ok { report: LoadReport { idx, skipped: sort_skips(move skipped) } }, stats3)
 }
 
 priv fn load_index_report_with(root: str, excludes: Vec<str>, max_file_size: u64, no_ignore: bool) -> Option<LoadReport> needs { std.sys.Fs, std.sys.Stdio } {
-    let (report, _stats) = load_index_report_cached_opts(root, excludes, max_file_size, no_ignore, Option<str>.None, cache_stats_empty(), 0u64, 0u64)
-    report
+    let (outcome, _stats) = provide { std.tasks.Tasks.Deterministic } {
+        load_index_report_cached_opts(root, excludes, max_file_size, 0u64, no_ignore, Option<str>.None, cache_stats_empty(), 0u64, 0u64)
+    }
+    match outcome {
+        LoadOutcome.Ok { report } => Option<LoadReport>.Some(report),
+        _ => Option<LoadReport>.None,
+    }
 }
 
 priv fn load_index_report(root: str, excludes: Vec<str>) -> Option<LoadReport> needs { std.sys.Fs, std.sys.Stdio } {

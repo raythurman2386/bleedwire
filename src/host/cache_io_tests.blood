@@ -238,12 +238,14 @@ test "cache: build_from_parsed and build_with_cache keep output identical; warm 
     assert ct_fingerprint(idx_bp) == fp0
     assert quality_snapshot_json(idx_bp) == quality_snapshot_json(idx0)
 
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let root: str = "/cache-build"
         let (idx_cold, st1) = build_with_cache(ct_sample_sources(), Option<str>.Some(root.clone()), cache_stats_empty())
         assert ct_fingerprint(idx_cold) == fp0
         assert quality_snapshot_json(idx_cold) == quality_snapshot_json(idx0)
         assert st1.hits == 0u64 && st1.misses == 4u64 && st1.stores == 4u64 && st1.load_errors == 0u64
+        let gkey: str = graph_cache_key(ct_sample_sources())
+        assert graph_cache_load(root.clone(), gkey.clone(), ct_sample_sources()) is Option.Some(_)
         let (idx_warm, st2) = build_with_cache(ct_sample_sources(), Option<str>.Some(root.clone()), st1)
         assert ct_fingerprint(idx_warm) == fp0
         assert st2.hits == 4u64 && st2.misses == 4u64 && st2.stores == 4u64 && st2.load_errors == 0u64
@@ -254,6 +256,9 @@ test "cache: build_from_parsed and build_with_cache keep output identical; warm 
         assert ct_fingerprint(idx_none) == fp0
         assert st4.hits == st3.hits && st4.misses == st3.misses && st4.stores == st3.stores
 
+        // Remove graph cache and corrupt one per-file parse cache entry: falls back to Tier 2 and heals both.
+        let gpath: str = graph_cache_entry_path(root.clone(), gkey.clone())
+        std.sys.Fs.remove_tree(gpath)?
         let key_a: str = cache_key("src/a.blood", ct_src_a())
         let cpath: str = cache_entry_path(root, key_a)
         std.sys.write_text(cpath, "garbage")?
@@ -262,6 +267,7 @@ test "cache: build_from_parsed and build_with_cache keep output identical; warm 
         assert st5.hits == 7u64 && st5.misses == 5u64 && st5.stores == 5u64 && st5.load_errors == 1u64
         let healed: Option<Parsed> = cache_load(root, key_a)
         assert healed is Option.Some(_)
+        assert graph_cache_load(root.clone(), gkey.clone(), ct_sample_sources()) is Option.Some(_)
 
         // Same content at a different path gets a different key and keeps the new path in defs.
         let renamed: Vec<SourceFile> = Vec.new<SourceFile>()
@@ -276,7 +282,7 @@ test "cache: build_from_parsed and build_with_cache keep output identical; warm 
 }
 
 test "main: cache flags, run_cli_with_cache default/dir/no-cache, and output byte identity" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("demo.blood", "namespace demo\npub fn alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\n")?
         std.sys.write_text("package.blood", "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n}\n")?
         let rc0: u8 = run_cli_with_cache(["--cache-stats"], Option<str>.Some("/mc-default"))
@@ -346,7 +352,7 @@ test "cache: cache_prune_root removes only v1, counts files, and is idempotent" 
 }
 
 test "main: cache-prune early dispatch honors root precedence, --no-cache, and before load" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
         assert cache_store("/mc-prune", cache_key("src/a.blood", ct_src_a()), ct_tricky_parsed())
         // No .blood files exist: prune must still dispatch early before index load.
         let rc0: u8 = run_cli_with_cache(["--cache-prune", "--cache=/mc-prune"], Option<str>.Some("/unused"))
@@ -417,21 +423,110 @@ test "cache: enforce limits evicts entries under v1 by mtime/path and honors bot
 }
 
 test "main: cache-max-entries trims after load and reports evicted in cache stats" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.blood", "pub fn alpha() -> u64 { 1u64 }\n")?
         std.sys.write_text("b.blood", "pub fn beta() -> u64 { 2u64 }\n")?
         let rc: u8 = run_cli_with_cache(["--cache=/cap-cli", "--cache-max-entries=1", "--cache-stats"], Option<str>.None)
         assert rc == 0u8
         let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
-        assert err.contains("stores=2 load_errors=0 evicted=1")
+        // 2 parse-cache files + 1 graph-cache file under v1 -> evicts 2 down to 1.
+        assert err.contains("stores=2 load_errors=0 evicted=2")
         let (left, ok) = cache_collect_meta("/cap-cli/v1")
         assert ok && left.len() == 1u64
-        // A run with no limits leaves both entries untouched.
+        // A run with no limits leaves entries untouched.
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let rc2: u8 = run_cli_with_cache(["--cache=/cap-cli", "--cache-stats"], Option<str>.None)
         assert rc2 == 0u8
         let err2: str = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert err2.contains("evicted=0")
+    }
+}
+
+test "cache: parallel par_map matches sequential parse across PoolTasks and Tasks.Deterministic" {
+    let files: Vec<SourceFile> = ct_sample_sources()
+    let seq_idx: Index = build(files.clone())
+    let seq_fp: str = ct_fingerprint(seq_idx)
+
+    let par_pool: Vec<Parsed> = provide { std.tasks.PoolTasks } {
+        parse_files_parallel(files)
+    }
+    let idx_pool: Index = build_from_parsed(files.clone(), par_pool)
+    assert ct_fingerprint(idx_pool) == seq_fp
+
+    let par_det: Vec<Parsed> = provide { std.tasks.Tasks.Deterministic } {
+        parse_files_parallel(files)
+    }
+    let idx_det: Index = build_from_parsed(files.clone(), par_det)
+    assert ct_fingerprint(idx_det) == seq_fp
+}
+
+test "cache: graph cache invalidates on manifest edit and self-heals corrupt entry" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root: str = "/gc-root"
+        let files: Vec<SourceFile> = ct_sample_sources()
+        let expected_fp: str = ct_fingerprint(build(files.clone()))
+        let (idx1, st1) = build_with_cache(files.clone(), Option<str>.Some(root.clone()), cache_stats_empty())
+        assert ct_fingerprint(idx1) == expected_fp
+        assert st1.misses == 4u64 && st1.hits == 0u64
+
+        // Corrupt the graph cache file; build_with_cache must count load_error, fall back to
+        // per-file parse cache (4 hits, 0 misses), and rewrite a valid graph cache entry.
+        let gkey: str = graph_cache_key(files)
+        let gpath: str = graph_cache_entry_path(root.clone(), gkey.clone())
+        std.sys.write_text(gpath, "corrupt-graph-cache")?
+        let (idx2, st2) = build_with_cache(files.clone(), Option<str>.Some(root.clone()), cache_stats_empty())
+        assert ct_fingerprint(idx2) == expected_fp
+        assert st2.load_errors == 1u64 && st2.hits == 4u64 && st2.misses == 0u64
+        assert graph_cache_load(root.clone(), gkey.clone(), files) is Option.Some(_)
+
+        // Mutating package.blood changes the graph cache key while per-file parse cache still hits.
+        let edited: Vec<SourceFile> = ct_sample_sources()
+        edited[0].text = "Package {\n    name: \"demo_renamed\"\n    src: \"src\"\n    entry: \"demo.main\"\n}\n"
+        assert graph_cache_key(edited) != gkey
+        let (idx3, st3) = build_with_cache(edited.clone(), Option<str>.Some(root.clone()), cache_stats_empty())
+        assert ct_fingerprint(idx3) == ct_fingerprint(build(edited.clone()))
+        assert st3.hits == 4u64 && st3.misses == 0u64 && st3.load_errors == 0u64
+    }
+}
+
+test "main: --max-memory enforces portable ceiling with exit 5 (XML & JSON) and rejects bad values" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("demo.blood", "namespace demo\npub fn alpha() -> u64 { 1u64 }\npub fn beta() -> u64 { alpha() }\n")?
+        // Tight ceiling trips on source-bytes with exit 5 (XML).
+        let rc_xml: u8 = run_cli_with_cache(["--max-memory=10"], Option<str>.None)
+        let out_xml: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err_xml: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc_xml == 5u8
+        assert out_xml.contains("code='memory-limit-exceeded'") && out_xml.contains("limit_bytes='10'")
+        assert err_xml.contains("memory-limit-exceeded")
+
+        // Tight ceiling with --json emits JSON refusal and exit 5.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_json: u8 = run_cli_with_cache(["--max-memory=10", "--json"], Option<str>.None)
+        let out_json: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_json == 5u8
+        assert out_json.contains("\"code\":\"memory-limit-exceeded\"") && out_json.contains("\"limit_bytes\":10")
+
+        // Mid ceiling passes source-bytes (~80 B) but trips estimated-index-bytes with exit 5.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_idx: u8 = run_cli_with_cache(["--max-memory=200"], Option<str>.None)
+        let out_idx: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_idx == 5u8
+        assert out_idx.contains("source='estimated-index-bytes'")
+
+        // Generous ceiling succeeds with exit 0.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_ok: u8 = run_cli_with_cache(["--max-memory=64M"], Option<str>.None)
+        assert rc_ok == 0u8
+
+        // Invalid value exits 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_bad: u8 = run_cli_with_cache(["--max-memory=not-a-size"], Option<str>.None)
+        assert rc_bad == 2u8
     }
 }

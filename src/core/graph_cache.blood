@@ -1,0 +1,515 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Content-keyed corpus manifest/graph cache codec and memory-limit helpers (pure core).
+///
+/// Key: BLAKE3 over format version + `CACHE_PARSER_MODE` + sorted `(rel_path, blake3(text))`
+/// of every input file (both `package.blood`/`workspace.blood` manifests and `.blood` sources).
+/// Layout: `<root>/v1/graph/<first 2 hex>/<64-hex-key>.gcache`.
+///
+/// `FileRec.text` is intentionally omitted from the on-disk payload and re-attached from the
+/// caller's `SourceFile` list on decode after verifying exact path order and length. All `f64`
+/// values (`rank`, `out_w`, `Site.weight`) are serialized via IEEE-754 bit patterns
+/// (`std.f64.to_bits` / `std.f64.from_bits`) so warm output is bit-for-bit identical to cold.
+namespace bleedwire
+
+pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 1u64
+pub const GRAPH_CACHE_MAGIC: str = "bleedwire.graph-cache/v1\n"
+
+priv const GRAPH_CACHE_KEY_TAG: str = "bleedwire.graph-cache-key/v1"
+priv const GRAPH_CACHE_VERSION_DIR: str = "v1"
+priv const GRAPH_CACHE_SUBDIR: str = "graph"
+priv const GRAPH_CACHE_MAX_ITEMS: u64 = 2_000_000u64
+
+priv struct FileHashPair {
+    path: str,
+    digest: str,
+}
+
+priv fn gc_blake_str(mut h: std.hash.Blake3, s: str) {
+    let bs: [u8] = s
+    std.hash.Blake3.update(mut h, bs)
+}
+
+priv fn gc_hash_text(text: str) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    gc_blake_str(mut h, text)
+    let digest: [u8; 32] = std.hash.Blake3.finish(h)
+    std.enc.hex_32(digest)
+}
+
+priv fn gc_sort_pairs(move xs: Vec<FileHashPair>) -> Vec<FileHashPair> {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: FileHashPair = FileHashPair { path: xs[i].path.clone(), digest: xs[i].digest.clone() }
+        let j: u64 = i
+        while j > 0u64 {
+            let before: bool = std.Ord.cmp(cur.path, xs[j - 1u64].path) is Ordering.Less
+            if !before { break }
+            xs[j].path = xs[j - 1u64].path.clone()
+            xs[j].digest = xs[j - 1u64].digest.clone()
+            j -= 1u64
+        }
+        xs[j].path = cur.path
+        xs[j].digest = cur.digest
+        i += 1u64
+    }
+    xs
+}
+
+priv fn graph_cache_key_with(files: [SourceFile], version: u64, mode: str) -> str {
+    let pairs: Vec<FileHashPair> = Vec.with_capacity<FileHashPair>(files.len())
+    for i in 0..files.len() {
+        pairs.push(FileHashPair {
+            path: files[i].path.clone(),
+            digest: gc_hash_text(files[i].text),
+        })
+    }
+    let sorted: Vec<FileHashPair> = gc_sort_pairs(move pairs)
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    gc_blake_str(mut h, GRAPH_CACHE_KEY_TAG)
+    gc_blake_str(mut h, "|v=")
+    gc_blake_str(mut h, "${version}")
+    gc_blake_str(mut h, "|mode=")
+    gc_blake_str(mut h, "${mode.len()}:")
+    gc_blake_str(mut h, mode)
+    gc_blake_str(mut h, "|n=")
+    gc_blake_str(mut h, "${sorted.len()}")
+    for p in sorted {
+        gc_blake_str(mut h, "|p=")
+        gc_blake_str(mut h, "${p.path.len()}:")
+        gc_blake_str(mut h, p.path)
+        gc_blake_str(mut h, "|h=")
+        gc_blake_str(mut h, p.digest)
+    }
+    let digest: [u8; 32] = std.hash.Blake3.finish(h)
+    std.enc.hex_32(digest)
+}
+
+/// Content-keyed corpus key over sorted `(rel_path, blake3(text))` of all manifests and
+/// source files plus `GRAPH_CACHE_FORMAT_VERSION` and `CACHE_PARSER_MODE`.
+pub fn graph_cache_key(files: [SourceFile]) -> str {
+    graph_cache_key_with(files, GRAPH_CACHE_FORMAT_VERSION, CACHE_PARSER_MODE)
+}
+
+/// Sharded on-disk path under `<root>/v1/graph/<2-hex>/<key>.gcache`.
+pub fn graph_cache_entry_path(root: str, key: str) -> str {
+    if !cache_key_valid(key) { return "" }
+    let base: str = std.path.join(root, GRAPH_CACHE_VERSION_DIR)
+    let graph_dir: str = std.path.join(base, GRAPH_CACHE_SUBDIR)
+    let shard: str = key[0u64..2u64].clone()
+    let dir: str = std.path.join(graph_dir, shard)
+    let name: str = "${key}.gcache"
+    std.path.join(dir, name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serialization
+
+priv struct GcCur {
+    s: str,
+    at: u64,
+}
+
+priv fn gc_enc_u64(mut out: str, v: u64) {
+    out.push("${v}")
+    out.push(";")
+}
+
+priv fn gc_enc_bool(mut out: str, b: bool) {
+    if b { out.push("1;") } else { out.push("0;") }
+}
+
+priv fn gc_enc_f64(mut out: str, v: f64) {
+    gc_enc_u64(mut out, std.f64.to_bits(v))
+}
+
+priv fn gc_enc_str(mut out: str, s: str) {
+    out.push("${s.len()}:")
+    out.push(s)
+}
+
+/// Lossless deterministic serialization of a built `Index` (excluding `FileRec.text`).
+pub fn encode_index_graph(idx: Index) -> str {
+    let out: str = GRAPH_CACHE_MAGIC.clone()
+    gc_enc_u64(mut out, idx.unresolved)
+    gc_enc_u64(mut out, idx.ambiguous)
+    gc_enc_u64(mut out, idx.type_refs)
+    gc_enc_u64(mut out, idx.capped)
+    gc_enc_u64(mut out, idx.external)
+
+    gc_enc_u64(mut out, idx.files.len())
+    for f in idx.files {
+        gc_enc_str(mut out, f.path)
+        gc_enc_str(mut out, f.ns)
+        gc_enc_u64(mut out, f.lines)
+    }
+
+    gc_enc_u64(mut out, idx.defs.len())
+    for d in idx.defs {
+        gc_enc_str(mut out, d.name)
+        gc_enc_str(mut out, d.final_name)
+        gc_enc_str(mut out, d.kind)
+        gc_enc_str(mut out, d.ns)
+        gc_enc_str(mut out, d.path)
+        gc_enc_str(mut out, d.parent)
+        gc_enc_u64(mut out, d.line)
+        gc_enc_u64(mut out, d.end_line)
+        gc_enc_str(mut out, d.vis)
+        gc_enc_str(mut out, d.doc)
+        gc_enc_str(mut out, d.sig)
+        gc_enc_bool(mut out, d.is_method)
+        gc_enc_str(mut out, d.owner_type)
+        gc_enc_u64(mut out, d.span_lo)
+        gc_enc_u64(mut out, d.span_hi)
+        gc_enc_u64(mut out, d.attrs.len())
+        for a in d.attrs {
+            gc_enc_str(mut out, a)
+        }
+        gc_enc_str(mut out, d.ret_type)
+        gc_enc_bool(mut out, d.generated)
+    }
+
+    gc_enc_u64(mut out, idx.sites.len())
+    for s in idx.sites {
+        gc_enc_u64(mut out, s.from)
+        gc_enc_u64(mut out, s.to)
+        gc_enc_u64(mut out, s.line)
+        gc_enc_str(mut out, s.kind)
+        gc_enc_str(mut out, s.prov)
+        gc_enc_f64(mut out, s.weight)
+    }
+
+    gc_enc_u64(mut out, idx.out_adj.len())
+    for row in idx.out_adj {
+        gc_enc_u64(mut out, row.len())
+        for to in row { gc_enc_u64(mut out, to) }
+    }
+
+    gc_enc_u64(mut out, idx.in_adj.len())
+    for row in idx.in_adj {
+        gc_enc_u64(mut out, row.len())
+        for from in row { gc_enc_u64(mut out, from) }
+    }
+
+    gc_enc_u64(mut out, idx.out_w.len())
+    for row in idx.out_w {
+        gc_enc_u64(mut out, row.len())
+        for w in row { gc_enc_f64(mut out, w) }
+    }
+
+    gc_enc_u64(mut out, idx.def_amb.len())
+    for a in idx.def_amb { gc_enc_u64(mut out, a) }
+
+    gc_enc_u64(mut out, idx.rank.len())
+    for r in idx.rank { gc_enc_f64(mut out, r) }
+
+    out
+}
+
+priv fn gc_dec_u64(mut c: GcCur) -> u64 fails { std.Malformed } {
+    let start: u64 = c.at
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    let saw: bool = false
+    while c.at < c.s.len() {
+        let b: u8 = c.s.byte(c.at)
+        if b == ';' {
+            saw = true
+            c.at += 1u64
+            break
+        }
+        if b < '0' || b > '9' { fail std.Malformed { at: c.at } }
+        let d: u64 = (b - '0').to_u64()
+        if val > (u64.MAX - d) / 10u64 { fail std.Malformed { at: c.at } }
+        val = val * 10u64 + d
+        digits += 1u64
+        c.at += 1u64
+    }
+    if !saw || digits == 0u64 { fail std.Malformed { at: start } }
+    val
+}
+
+priv fn gc_dec_bool(mut c: GcCur) -> bool fails { std.Malformed } {
+    let at: u64 = c.at
+    let v: u64 = gc_dec_u64(mut c)?
+    if v == 0u64 { return false }
+    if v == 1u64 { return true }
+    fail std.Malformed { at: at }
+}
+
+priv fn gc_dec_f64(mut c: GcCur) -> f64 fails { std.Malformed } {
+    let bits: u64 = gc_dec_u64(mut c)?
+    std.f64.from_bits(bits)
+}
+
+priv fn gc_dec_str(mut c: GcCur) -> str fails { std.Malformed } {
+    let start: u64 = c.at
+    let n: u64 = 0u64
+    let digits: u64 = 0u64
+    let saw: bool = false
+    while c.at < c.s.len() {
+        let b: u8 = c.s.byte(c.at)
+        if b == ':' {
+            saw = true
+            c.at += 1u64
+            break
+        }
+        if b < '0' || b > '9' { fail std.Malformed { at: c.at } }
+        let d: u64 = (b - '0').to_u64()
+        if n > (u64.MAX - d) / 10u64 { fail std.Malformed { at: c.at } }
+        n = n * 10u64 + d
+        digits += 1u64
+        c.at += 1u64
+    }
+    if !saw || digits == 0u64 { fail std.Malformed { at: start } }
+    if n > c.s.len() - c.at { fail std.Malformed { at: start } }
+    let out: str = c.s[c.at..c.at + n].clone()
+    c.at += n
+    out
+}
+
+priv fn gc_dec_count(mut c: GcCur) -> u64 fails { std.Malformed } {
+    let at: u64 = c.at
+    let n: u64 = gc_dec_u64(mut c)?
+    if n > GRAPH_CACHE_MAX_ITEMS || n > c.s.len() - c.at { fail std.Malformed { at: at } }
+    n
+}
+
+priv fn gc_decode_body(mut c: GcCur, files: [SourceFile]) -> Index fails { std.Malformed } {
+    let unresolved: u64 = gc_dec_u64(mut c)?
+    let ambiguous: u64 = gc_dec_u64(mut c)?
+    let type_refs: u64 = gc_dec_u64(mut c)?
+    let capped: u64 = gc_dec_u64(mut c)?
+    let external: u64 = gc_dec_u64(mut c)?
+
+    let nf: u64 = gc_dec_count(mut c)?
+    if nf != files.len() { fail std.Malformed { at: c.at } }
+    let recs: Vec<FileRec> = Vec.with_capacity<FileRec>(nf)
+    for i in 0..nf {
+        let path: str = gc_dec_str(mut c)?
+        let ns: str = gc_dec_str(mut c)?
+        let lines: u64 = gc_dec_u64(mut c)?
+        if path != files[i].path { fail std.Malformed { at: c.at } }
+        recs.push(FileRec { path, ns, text: files[i].text.clone(), lines })
+    }
+
+    let nd: u64 = gc_dec_count(mut c)?
+    let defs: Vec<Def> = Vec.with_capacity<Def>(nd)
+    for _ in 0..nd {
+        let name: str = gc_dec_str(mut c)?
+        let final_name: str = gc_dec_str(mut c)?
+        let kind: str = gc_dec_str(mut c)?
+        let dns: str = gc_dec_str(mut c)?
+        let path: str = gc_dec_str(mut c)?
+        let parent: str = gc_dec_str(mut c)?
+        let line: u64 = gc_dec_u64(mut c)?
+        let end_line: u64 = gc_dec_u64(mut c)?
+        let vis: str = gc_dec_str(mut c)?
+        let doc: str = gc_dec_str(mut c)?
+        let sig: str = gc_dec_str(mut c)?
+        let is_method: bool = gc_dec_bool(mut c)?
+        let owner_type: str = gc_dec_str(mut c)?
+        let span_lo: u64 = gc_dec_u64(mut c)?
+        let span_hi: u64 = gc_dec_u64(mut c)?
+        let na: u64 = gc_dec_count(mut c)?
+        let attrs: Vec<str> = Vec.with_capacity<str>(na)
+        for _ in 0..na { attrs.push(gc_dec_str(mut c)?) }
+        let ret_type: str = gc_dec_str(mut c)?
+        let generated: bool = gc_dec_bool(mut c)?
+        if end_line < line { fail std.Malformed { at: c.at } }
+        if line == 0u64 && end_line != 0u64 { fail std.Malformed { at: c.at } }
+        if span_hi < span_lo { fail std.Malformed { at: c.at } }
+        defs.push(Def {
+            name, final_name, kind, ns: dns, path, parent, line, end_line, vis,
+            doc, sig, is_method, owner_type, span_lo, span_hi, attrs, ret_type, generated,
+        })
+    }
+
+    let nsites: u64 = gc_dec_count(mut c)?
+    let sites: Vec<Site> = Vec.with_capacity<Site>(nsites)
+    for _ in 0..nsites {
+        let from: u64 = gc_dec_u64(mut c)?
+        let to: u64 = gc_dec_u64(mut c)?
+        let line: u64 = gc_dec_u64(mut c)?
+        let kind: str = gc_dec_str(mut c)?
+        let prov: str = gc_dec_str(mut c)?
+        let weight: f64 = gc_dec_f64(mut c)?
+        if from >= nd || to >= nd { fail std.Malformed { at: c.at } }
+        sites.push(Site { from, to, line, kind, prov, weight })
+    }
+
+    let n_out: u64 = gc_dec_count(mut c)?
+    if n_out != nd { fail std.Malformed { at: c.at } }
+    let out_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_out)
+    for _ in 0..n_out {
+        let k: u64 = gc_dec_count(mut c)?
+        let row: Vec<u64> = Vec.with_capacity<u64>(k)
+        for _ in 0..k {
+            let v: u64 = gc_dec_u64(mut c)?
+            if v >= nd { fail std.Malformed { at: c.at } }
+            row.push(v)
+        }
+        out_adj.push(move row)
+    }
+
+    let n_in: u64 = gc_dec_count(mut c)?
+    if n_in != nd { fail std.Malformed { at: c.at } }
+    let in_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_in)
+    for _ in 0..n_in {
+        let k: u64 = gc_dec_count(mut c)?
+        let row: Vec<u64> = Vec.with_capacity<u64>(k)
+        for _ in 0..k {
+            let v: u64 = gc_dec_u64(mut c)?
+            if v >= nd { fail std.Malformed { at: c.at } }
+            row.push(v)
+        }
+        in_adj.push(move row)
+    }
+
+    let n_ow: u64 = gc_dec_count(mut c)?
+    if n_ow != nd { fail std.Malformed { at: c.at } }
+    let out_w: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(n_ow)
+    for i in 0..n_ow {
+        let k: u64 = gc_dec_count(mut c)?
+        if k != out_adj[i].len() { fail std.Malformed { at: c.at } }
+        let row: Vec<f64> = Vec.with_capacity<f64>(k)
+        for _ in 0..k { row.push(gc_dec_f64(mut c)?) }
+        out_w.push(move row)
+    }
+
+    let n_amb: u64 = gc_dec_count(mut c)?
+    if n_amb != nd { fail std.Malformed { at: c.at } }
+    let def_amb: Vec<u64> = Vec.with_capacity<u64>(n_amb)
+    for _ in 0..n_amb { def_amb.push(gc_dec_u64(mut c)?) }
+
+    let n_rank: u64 = gc_dec_count(mut c)?
+    if n_rank != nd { fail std.Malformed { at: c.at } }
+    let rank: Vec<f64> = Vec.with_capacity<f64>(n_rank)
+    for _ in 0..n_rank { rank.push(gc_dec_f64(mut c)?) }
+
+    if c.at != c.s.len() { fail std.Malformed { at: c.at } }
+    Index {
+        files: recs,
+        defs,
+        sites,
+        out_adj,
+        in_adj,
+        unresolved,
+        ambiguous,
+        type_refs,
+        rank,
+        capped,
+        external,
+        out_w,
+        def_amb,
+    }
+}
+
+/// Strict decoder for `encode_index_graph`. Re-attaches `FileRec.text` from `files` after
+/// verifying file count, exact path match, and every structural/index invariant.
+pub fn decode_index_graph(data: str, files: [SourceFile]) -> Option<Index> {
+    let mlen: u64 = GRAPH_CACHE_MAGIC.len()
+    if data.len() < mlen { return Option<Index>.None }
+    if data[0u64..mlen] != GRAPH_CACHE_MAGIC { return Option<Index>.None }
+    let c: GcCur = GcCur { s: data.clone(), at: mlen }
+    try {
+        Option<Index>.Some(gc_decode_body(mut c, files)?)
+    } catch {
+        std.Malformed { .. } => Option<Index>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory-limit parsing, portable estimation, /proc/self/status parsing, and refusal rendering
+
+/// Parse a byte ceiling such as `512M`, `2G`, `65536`, `256KB`, `1024B`, or `0` (unlimited).
+/// Returns `None` on empty, malformed, or overflowing inputs.
+pub fn parse_memory_limit(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 { return Option<u64>.None }
+    let num_end: u64 = 0u64
+    while num_end < s.len() {
+        let b: u8 = s.byte(num_end)
+        if b < '0' || b > '9' { break }
+        num_end += 1u64
+    }
+    if num_end == 0u64 { return Option<u64>.None }
+    let base: u64 = try {
+        std.num.parse_u64(s[0u64..num_end])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return Option<u64>.None
+    }
+    let unit: str = s[num_end..s.len()].trim()
+    let mult: u64 = if unit.len() == 0u64 || unit == "B" || unit == "b" {
+        1u64
+    } else if unit == "K" || unit == "k" || unit == "KB" || unit == "kb" || unit == "KiB" || unit == "kib" {
+        1024u64
+    } else if unit == "M" || unit == "m" || unit == "MB" || unit == "mb" || unit == "MiB" || unit == "mib" {
+        1024u64 * 1024u64
+    } else if unit == "G" || unit == "g" || unit == "GB" || unit == "gb" || unit == "GiB" || unit == "gib" {
+        1024u64 * 1024u64 * 1024u64
+    } else {
+        return Option<u64>.None
+    }
+    if base > u64.MAX / mult { return Option<u64>.None }
+    Option<u64>.Some(base * mult)
+}
+
+/// Parse `VmRSS:` in bytes from Linux `/proc/self/status` contents (reported in kB).
+pub fn parse_proc_vmrss_bytes(status_text: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = status_text.len()
+    while i < n {
+        let line_start: u64 = i
+        while i < n && status_text.byte(i) != '\n' { i += 1u64 }
+        let line: str = status_text[line_start..i].clone()
+        if i < n { i += 1u64 }
+        if !line.starts_with("VmRSS:") { continue }
+        let rest: str = line[6u64..line.len()].trim()
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let b: u8 = rest.byte(end)
+            if b < '0' || b > '9' { break }
+            end += 1u64
+        }
+        if end == 0u64 { return Option<u64>.None }
+        let kb: u64 = try {
+            std.num.parse_u64(rest[0u64..end])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return Option<u64>.None
+        }
+        if kb > u64.MAX / 1024u64 { return Option<u64>.None }
+        return Option<u64>.Some(kb * 1024u64)
+    }
+    Option<u64>.None
+}
+
+/// Portable deterministic estimate of an `Index`'s in-memory footprint in bytes.
+pub fn estimate_index_bytes(idx: Index) -> u64 {
+    let total: u64 = 0u64
+    for f in idx.files {
+        total += f.text.len() + f.path.len() + f.ns.len() + 64u64
+    }
+    for d in idx.defs {
+        total += 192u64 + d.name.len() + d.final_name.len() + d.path.len() + d.doc.len() + d.sig.len() + d.ret_type.len()
+        for a in d.attrs { total += a.len() + 24u64 }
+    }
+    total += idx.sites.len() * 64u64
+    total += idx.rank.len() * 8u64
+    total += idx.def_amb.len() * 8u64
+    for row in idx.out_adj { total += 24u64 + row.len() * 8u64 }
+    for row in idx.in_adj { total += 24u64 + row.len() * 8u64 }
+    for row in idx.out_w { total += 24u64 + row.len() * 8u64 }
+    total
+}
+
+/// Honest XML refusal when `--max-memory` trips (exit code 5).
+pub fn memory_limit_xml(used_bytes: u64, limit_bytes: u64, source: str) -> str {
+    "<error schema='bleedwire.error/v1' code='memory-limit-exceeded' used_bytes='${used_bytes}' limit_bytes='${limit_bytes}' source='${xml_escape(source)}' counts_floor='1'/>\n"
+}
+
+/// Honest JSON refusal when `--max-memory` trips (exit code 5).
+pub fn memory_limit_json(used_bytes: u64, limit_bytes: u64, source: str) -> str {
+    "{\"schema\":\"bleedwire.error/v1\",\"code\":\"memory-limit-exceeded\",\"used_bytes\":${used_bytes},\"limit_bytes\":${limit_bytes},\"source\":${json_escape(source)},\"counts_floor\":1}\n"
+}
