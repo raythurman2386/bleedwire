@@ -318,7 +318,7 @@ priv fn pkg_dep_allows(src_mpkg: u64, cand_mpkg: u64, deps: [str], cand_name: st
 /// Cross-package guard for one candidate: same package/declared dep match, or a local/namespace/
 /// receiver-owner/qualified-path match, is allowed; an unrelated undeclared package is blocked.
 priv fn cand_pkg_allowed(
-    r: Ref, qual: str, c: u64, defs: [Def], def_file: [u64], def_ns: [u64],
+    rv: str, qual: str, c: u64, defs: [Def], def_file: [u64], def_ns: [u64],
     def_mpkg: [u64], def_pkg_name: [str], src_file: u64, src_ns: u64, src_ns_live: bool,
     src_mpkg: u64, deps: [str],
 ) -> bool {
@@ -326,7 +326,6 @@ priv fn cand_pkg_allowed(
     if def_file[c] == src_file { return true }
     if src_ns_live && def_ns[c] == src_ns
         && (src_mpkg == u64.MAX || def_mpkg[c] == u64.MAX || src_mpkg == def_mpkg[c]) { return true }
-    let rv: str = r.recv
     if rv.len() > 0u64 {
         let d: Def = defs[c]
         if owner_matches(d.owner_type, rv) || owner_matches(d.parent, rv) { return true }
@@ -335,18 +334,33 @@ priv fn cand_pkg_allowed(
     false
 }
 
+/// Resolve a deferred cross-file `Type.field` receiver hint against the workspace field-type map.
+priv fn resolve_recv_hint(recv: str, field_types: Map<str, str>) -> str {
+    if recv.len() == 0u64 || !contains_dot(recv.clone()) { return recv.clone() }
+    let seg: str = final_segment(recv.clone())
+    if seg.len() > 0u64 {
+        let c: u8 = seg.byte(0u64)
+        if c == '_' || (c >= 'a' && c <= 'z') {
+            return field_types.lookup_str(recv) ?? ""
+        }
+    }
+    recv.clone()
+}
+
 /// For non-call refs (fields, variants, paths) with a receiver hint, narrow candidates whose
-/// owner/parent matches the hint (falling back to all candidates when none match).
-priv fn narrow_owner_cands(r: Ref, defs: [Def], cands: [u64], mut out: Vec<u64>) {
+/// owner/parent matches the hint. For fields and variants with an explicit receiver hint, do not
+/// fall back to unrelated owners when no candidate matches.
+priv fn narrow_owner_cands(r: Ref, recv: str, defs: [Def], cands: [u64], mut out: Vec<u64>) {
     out.clear()
-    if r.recv.len() > 0u64 {
+    if recv.len() > 0u64 {
         for c in cands {
             let d: Def = defs[c]
-            if owner_matches(d.parent, r.recv) || owner_matches(d.owner_type, r.recv) {
+            if owner_matches(d.parent, recv) || owner_matches(d.owner_type, recv) {
                 out.push(c)
             }
         }
         if out.len() > 0u64 { return }
+        if r.kind == "field" || r.kind == "variant" { return }
         out.clear()
     }
     for c in cands { out.push(c) }
@@ -626,12 +640,12 @@ priv fn resolve_into(defs: [Def], def_file: [u64], def_pkg: [u64], def_ws: [u64]
 /// impl container); dot calls resolved only by final segment name fall back to
 /// "final-segment"; plain calls are "call"; non-call refs keep their ref kind
 /// ("path", "field", "variant", "type").
-priv fn site_prov(r: Ref, defs: [Def], to: u64, multi: bool) -> str {
+priv fn site_prov(r: Ref, recv: str, defs: [Def], to: u64, multi: bool) -> str {
     if multi { return "split" }
     if r.kind == "call" { return "call" }
     if r.kind == "dot" {
         let d: Def = defs[to]
-        if r.recv.len() > 0u64 && owner_matches(d.owner_type, r.recv) {
+        if recv.len() > 0u64 && owner_matches(d.owner_type, recv) {
             if d.parent.starts_with("impl ") { return "impl" }
             return "dot"
         }
@@ -714,6 +728,26 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         def_pkg_name.push(rec_pkg_name[fid].clone())
         def_mpkg.push(rec_mpkg[fid])
     }
+    let cross_field_types: Map<str, str> = Map.new<str, str>()
+    for r in refs {
+        if r.kind == "type" && r.from < n && defs[r.from].kind == "field" {
+            let fd: Def = defs[r.from]
+            let fty: str = final_segment(r.name.clone())
+            if fd.parent.len() > 0u64 && fty.len() > 0u64 {
+                let k1: str = "${fd.parent}.${fd.final_name}"
+                if cross_field_types.lookup_str(k1.clone()) is Option.None {
+                    cross_field_types.insert(k1, fty.clone())
+                }
+                let sp: str = final_segment(fd.parent.clone())
+                if sp != fd.parent {
+                    let k2: str = "${sp}.${fd.final_name}"
+                    if cross_field_types.lookup_str(k2.clone()) is Option.None {
+                        cross_field_types.insert(k2, fty)
+                    }
+                }
+            }
+        }
+    }
     let sites: Vec<Site> = Vec.with_capacity<Site>(refs.len())
     let edges: Vec<EdgeKey> = Vec.with_capacity<EdgeKey>(refs.len())
     let unresolved: u64 = 0u64
@@ -788,21 +822,29 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                         continue
                     }
                 }
+                if r.kind == "path" && dotted_qual && matched.len() == 0u64 {
+                    continue
+                }
+                let eff_recv: str = resolve_recv_hint(r.recv.clone(), cross_field_types)
                 let raw_pool: Vec<u64> = if use_pool {
                     matched
                 } else {
                     let copied: Vec<u64> = Vec.with_capacity(cv.len())
-                    for c in cv { copied.push(c) }
+                    for c in cv {
+                        // A bare non-call path cannot refer to a method (Type.method requires a qualifier).
+                        if r.kind == "path" && !dotted_qual && defs[c].is_method { continue }
+                        copied.push(c)
+                    }
                     copied
                 }
                 let narrowed: Vec<u64> = Vec.new()
                 if is_call {
                     for c in raw_pool.view_of() { narrowed.push(c) }
                 } else {
-                    narrow_owner_cands(r, defs.view_of(), raw_pool.view_of(), mut narrowed)
+                    narrow_owner_cands(r, eff_recv.clone(), defs.view_of(), raw_pool.view_of(), mut narrowed)
                     // A field mention without a receiver hint cannot distinguish same-named fields
                     // on different owners; leave it unresolved rather than fanning out to all.
-                    if r.kind == "field" && r.recv.len() == 0u64 && narrowed.len() > 1u64 {
+                    if r.kind == "field" && eff_recv.len() == 0u64 && narrowed.len() > 1u64 {
                         narrowed.clear()
                     }
                 }
@@ -814,7 +856,7 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                     let src_mpkg: u64 = rec_mpkg[src_file]
                     let src_deps: Vec<str> = rec_deps[src_file].clone()
                     for c in narrowed.view_of() {
-                        if cand_pkg_allowed(r, eff_qual, c, defs.view_of(), def_file.view_of(), def_ns.view_of(), def_mpkg.view_of(), def_pkg_name.view_of(), src_file, src_ns, src_ns_live, src_mpkg, src_deps.view_of()) {
+                        if cand_pkg_allowed(eff_recv, eff_qual, c, defs.view_of(), def_file.view_of(), def_ns.view_of(), def_mpkg.view_of(), def_pkg_name.view_of(), src_file, src_ns, src_ns_live, src_mpkg, src_deps.view_of()) {
                             filtered.push(c)
                         }
                     }
@@ -834,12 +876,12 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
                 if filtered.len() == 1u64 {
                     let to: u64 = filtered[0]
                     if to == r.from { continue }
-                    let prov: str = site_prov(r, defs.view_of(), to, false)
+                    let prov: str = site_prov(r, eff_recv.clone(), defs.view_of(), to, false)
                     sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: 1.0f64 })
                     edges.push(EdgeKey { from: r.from, to })
                     continue
                 }
-                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), filtered.view_of(), r.from, r.kind == "dot", r.recv, mut chosen)
+                resolve_into(defs.view_of(), def_file.view_of(), def_pkg.view_of(), def_ws.view_of(), def_ns.view_of(), filtered.view_of(), r.from, r.kind == "dot", eff_recv, mut chosen)
             }
         }
         if chosen.len() == 0u64 {
@@ -857,10 +899,11 @@ priv fn finish(move recs: Vec<FileRec>, move defs: Vec<Def>, move refs: Vec<Ref>
         let limit: u64 = if chosen.len() > MAX_FANOUT { MAX_FANOUT } else { chosen.len() }
         if chosen.len() > MAX_FANOUT { capped += 1u64 }
         let share: f64 = 1.0f64 / limit.to_f64()
+        let multi_recv: str = resolve_recv_hint(r.recv, cross_field_types)
         for k in 0..limit {
             let to: u64 = chosen[k]
             if to == r.from { continue }
-            let prov: str = site_prov(r, defs.view_of(), to, multi)
+            let prov: str = site_prov(r, multi_recv, defs.view_of(), to, multi)
             sites.push(Site { from: r.from, to, line: r.line, kind: r.kind.clone(), prov, weight: share })
             edges.push(EdgeKey { from: r.from, to })
             if multi && is_call { def_amb[to] += 1u64 }

@@ -207,9 +207,18 @@ priv fn ex_recv_hint(tree: blood.Surface, id: blood.SurfaceExprId, st: ExactStat
             }
             let base_ty: str = ex_recv_hint(tree, base, st)
             if base_ty.len() > 0u64 {
-                return ex_field_type_for(st, base_ty, name.clone())
+                let ft: str = ex_field_type_for(st, base_ty.clone(), name.clone())
+                if ft.len() > 0u64 { return ft }
+                if !contains_dot(base_ty.clone()) { return "${base_ty}.${name}" }
+                return ""
             }
             ex_field_hint(st, name)
+        },
+        .DotCall { recv, member, .. } => {
+            if member == "clone" || member == "new" {
+                return ex_recv_hint(tree, recv, st)
+            }
+            "".clone()
         },
         .Applied { base, type_args } => ex_recv_hint(tree, base, st),
         .Pinned { name, pin } => ex_path_recv_hint(st, name),
@@ -236,8 +245,20 @@ priv fn ex_span_ok(span: blood.TextSpan) -> bool {
     span.hi > span.lo
 }
 
+priv fn ex_env_hint_norm(hint: str) -> str {
+    if contains_dot(hint.clone()) {
+        let seg: str = final_segment(hint.clone())
+        if seg.len() > 0u64 {
+            let c: u8 = seg.byte(0u64)
+            if c == '_' || (c >= 'a' && c <= 'z') { return hint.clone() }
+        }
+    }
+    final_segment(hint)
+}
+
 priv fn ex_emit_path_ref(mut st: ExactState, name: str, span: blood.TextSpan) {
     if name.len() == 0u64 || !ex_span_ok(span) { return }
+    if !contains_dot(name.clone()) && st.cur_locals.contains(name.clone()) { return }
     let line: u64 = ex_line_at(st.starts.view_of(), span.lo)
     let recv: str = ex_path_ref_recv(st, name.clone())
     ex_add_ref(mut st, name.clone(), "path", line, recv, name.clone(), span.lo.to_u64(), span.hi.to_u64())
@@ -282,8 +303,11 @@ priv fn ex_bind_pat(tree: blood.Surface, mut st: ExactState, pat: blood.SurfaceP
     let p = tree.pats[ix]
     match p.kind {
         .Name { path } => {
-            if ex_is_pattern_binding(st, path.clone()) && owner_hint.len() > 0u64 {
-                st.cur_env.insert(path.clone(), final_segment(owner_hint.clone()))
+            if ex_is_pattern_binding(st, path.clone()) {
+                st.cur_locals.insert(path.clone())
+                if owner_hint.len() > 0u64 {
+                    st.cur_env.insert(path.clone(), ex_env_hint_norm(owner_hint.clone()))
+                }
             }
         },
         .Variant { path, fields, .. } => {
@@ -653,7 +677,12 @@ priv fn ex_walk_expr_format(tree: blood.Surface, mut st: ExactState, id: blood.S
         .Closure { params, ret, body } => {
             for p in params { ex_walk_opt_type(tree, p.ty, mut st) }
             ex_walk_opt_type(tree, ret, mut st)
+            let saved_locals: Set<str> = st.cur_locals.clone()
+            for p in params {
+                if p.name != "_" && p.name.len() > 0u64 { st.cur_locals.insert(p.name.clone()) }
+            }
             ex_walk_expr(tree, mut st, body)
+            st.cur_locals = saved_locals
         },
         .Applied { base, type_args } => {
             ex_walk_expr(tree, mut st, base)
@@ -880,8 +909,11 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
                 mut_hint = ex_recv_hint(tree, value, st)
             }
             ex_walk_expr(tree, mut st, value)
-            if name != "_" && mut_hint.len() > 0u64 {
-                st.cur_env.insert(name.clone(), final_segment(mut_hint))
+            if name != "_" && name.len() > 0u64 {
+                st.cur_locals.insert(name.clone())
+                if mut_hint.len() > 0u64 {
+                    st.cur_env.insert(name.clone(), ex_env_hint_norm(mut_hint))
+                }
             }
             ex_walk_expr(tree, mut st, body)
         },
@@ -900,8 +932,10 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
             ex_walk_expr(tree, mut st, body)
         },
         .Block { stmts, tail } => {
+            let saved_locals: Set<str> = st.cur_locals.clone()
             for s in stmts { ex_walk_expr(tree, mut st, s) }
             ex_walk_opt_expr(tree, tail, mut st)
+            st.cur_locals = saved_locals
         },
         .For { pat, ty, access, start, end, body, otherwise } => {
             ex_walk_opt_type(tree, ty, mut st)
@@ -909,17 +943,22 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
             if ty is Option.Some(t) { mut_hint = ex_type_hint(tree, t, st.cur_owner.clone()) }
             ex_walk_expr(tree, mut st, start)
             ex_walk_opt_expr(tree, end, mut st)
+            let saved_locals: Set<str> = st.cur_locals.clone()
             ex_walk_pat(tree, mut st, pat, mut_hint.clone())
             ex_bind_pat(tree, mut st, pat, mut_hint)
             ex_walk_expr(tree, mut st, body)
+            st.cur_locals = saved_locals
             ex_walk_opt_expr(tree, otherwise, mut st)
         },
         .TailLoop { init, body } => {
+            let saved_locals: Set<str> = st.cur_locals.clone()
             for it in init {
                 ex_walk_opt_type(tree, it.ty, mut st)
                 ex_walk_expr(tree, mut st, it.value)
+                if it.name != "_" && it.name.len() > 0u64 { st.cur_locals.insert(it.name.clone()) }
             }
             ex_walk_expr(tree, mut st, body)
+            st.cur_locals = saved_locals
         },
         .Comprehension { item, pat, ty, access, source, end, filter } => {
             ex_walk_opt_type(tree, ty, mut st)
@@ -927,10 +966,12 @@ priv fn ex_walk_expr_bindings(tree: blood.Surface, mut st: ExactState, id: blood
             if ty is Option.Some(t) { mut_hint = ex_type_hint(tree, t, st.cur_owner.clone()) }
             ex_walk_expr(tree, mut st, source)
             ex_walk_opt_expr(tree, end, mut st)
+            let saved_locals: Set<str> = st.cur_locals.clone()
             ex_walk_pat(tree, mut st, pat, mut_hint.clone())
             ex_bind_pat(tree, mut st, pat, mut_hint)
             ex_walk_expr(tree, mut st, item)
             ex_walk_opt_expr(tree, filter, mut st)
+            st.cur_locals = saved_locals
         },
         .While { cond, body } => {
             ex_walk_expr(tree, mut st, cond)
@@ -952,19 +993,23 @@ priv fn ex_walk_expr_branches(tree: blood.Surface, mut st: ExactState, id: blood
             let oh: str = ex_recv_hint(tree, scrutinee, st)
             ex_walk_expr(tree, mut st, scrutinee)
             for a in arms {
+                let saved_locals: Set<str> = st.cur_locals.clone()
                 ex_walk_pat(tree, mut st, a.pat, oh)
                 ex_bind_pat(tree, mut st, a.pat, oh)
                 ex_walk_opt_expr(tree, a.guard, mut st)
                 ex_walk_expr(tree, mut st, a.body)
+                st.cur_locals = saved_locals
             }
         },
         .Try { body, arms, pass_on } => {
             ex_walk_expr(tree, mut st, body)
             for a in arms {
+                let saved_locals: Set<str> = st.cur_locals.clone()
                 ex_walk_pat(tree, mut st, a.pat, "".clone())
                 ex_bind_pat(tree, mut st, a.pat, "".clone())
                 ex_walk_opt_expr(tree, a.guard, mut st)
                 ex_walk_expr(tree, mut st, a.body)
+                st.cur_locals = saved_locals
             }
         },
         .QuoteMatch { scrutinee, arms } => {
@@ -973,10 +1018,12 @@ priv fn ex_walk_expr_branches(tree: blood.Surface, mut st: ExactState, id: blood
             for a in arms {
                 match a {
                     .Arm { arm } => {
+                        let saved_locals: Set<str> = st.cur_locals.clone()
                         ex_walk_pat(tree, mut st, arm.pat, oh)
                         ex_bind_pat(tree, mut st, arm.pat, oh)
                         ex_walk_opt_expr(tree, arm.guard, mut st)
                         ex_walk_expr(tree, mut st, arm.body)
+                        st.cur_locals = saved_locals
                     },
                     .Splice { expr } => ex_walk_expr(tree, mut st, expr),
                 }

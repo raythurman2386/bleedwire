@@ -182,10 +182,12 @@ priv fn ex_emit_fn_header(
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     if own.len() > 0u64 {
         let short: str = final_segment(own.clone())
         st.cur_env.insert("self".clone(), short.clone())
         st.cur_env.insert("Self".clone(), short)
+        st.cur_locals.insert("self".clone())
     } else {
         st.cur_env.insert("Self".clone(), "Self".clone())
     }
@@ -236,6 +238,7 @@ priv fn ex_emit_sig(
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     ex_walk_fn_sig(tree, item, generics, params, ret, needs_row, fails_row, own, mut st)
 }
 
@@ -367,6 +370,7 @@ priv fn ex_emit_const(
     st.cur_from = id
     st.cur_owner = container_type.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     ex_walk_type(tree, ty, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
     ex_attr_exprs(tree, item.attrs, mut st)
@@ -397,10 +401,12 @@ priv fn ex_emit_test_header(
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     if own.len() > 0u64 {
         let short: str = final_segment(own.clone())
         st.cur_env.insert("self".clone(), short.clone())
         st.cur_env.insert("Self".clone(), short)
+        st.cur_locals.insert("self".clone())
     }
     own
 }
@@ -486,6 +492,7 @@ priv fn ex_emit_layer(
     st.cur_from = id
     st.cur_owner = item.name.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     ex_walk_layer_sig(tree, item, params, services, needs_row, fails_row, mut st)
     ex_walk_layer_members(tree, src, path, ns, item, members, mut st, id)
 }
@@ -647,6 +654,7 @@ priv fn ex_emit_alias(
     st.cur_from = id
     st.cur_owner = "".clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_locals = Set.new<str>()
     ex_walk_type(tree, ty, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
     ex_attr_exprs(tree, item.attrs, mut st)
