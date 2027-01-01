@@ -149,7 +149,7 @@ History verbs (`--hotspots`, `--cochange`, `--owners`, `--pr-context`) and `--do
 - `BLOOD_CC`: C compiler used by the Blood toolchain when building (locally `clang`).
 - `BLOOD_NO_VERDICT_CACHE=1`: forces fresh `blood test` execution by disabling the Blood test
   verdict cache.
-- `BLOOD_VERSION` (`0.0.28`) and `BLOOD_REPO` (`anomalyco/blood`): pinned in
+- `BLOOD_VERSION` (`0.0.30`) and `BLOOD_REPO` (`anomalyco/blood`): pinned in
   `.github/workflows/ci.yml` for installing the Blood toolchain.
 - `BIN`: override the binary path for `scripts/ci-smoke.sh` (default `target/bleedwire`).
 

@@ -29,7 +29,7 @@ Outbound links point only to the bleedwire GitHub repo and blood-lang.org.
 ## Copy / numbers provenance
 
 Every factual claim and number on the page comes from the local repository or a fresh run of
-`./target/bleedwire` on this tree at 0.1.0 (Blood 0.0.28):
+`./target/bleedwire` on this tree at 0.1.0 (Blood 0.0.30):
 
 - self-scan map: `files='81' symbols='1444' edges='7886' unresolved='2068' external='7376' ambiguous='0' capped='1'`
 - metrics: `defs 1444 · lines 26489 · complexity 6922 · 214 tests`

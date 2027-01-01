@@ -146,7 +146,7 @@ pub fn build_from_parsed(files: Vec<SourceFile>, parsed: Vec<Parsed>) -> Index {
         } else {
             parse_source(path.clone(), text.clone())
         }
-        let Parsed { defs: pdefs, refs: prefs, ns } = move parsed_one
+        let Parsed { defs: pdefs, refs: prefs, ns, .. } = move parsed_one
         let base: u64 = defs.len()
         for d in move pdefs {
             defs.push(move d)

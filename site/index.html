@@ -82,7 +82,7 @@
         one binary. no daemon. no network. no telemetry.
       </p>
 
-      <p class="hero-warning"><strong>early 0.1.0.</strong> resolution is heuristic and edit checks are syntax-only. build from source on Blood 0.0.28.</p>
+      <p class="hero-warning"><strong>early 0.1.0.</strong> resolution is heuristic and edit checks are syntax-only. build from source on Blood 0.0.30.</p>
 
       <div class="install" data-tabs>
         <div class="install-bar">
@@ -93,8 +93,8 @@
         </div>
         <div class="tab-panels">
           <div class="tab-panel" role="tabpanel" id="start-panel-agent" aria-labelledby="start-tab-agent">
-            <button type="button" class="command start-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.28, and read README.md before using it." aria-label="Copy the setup prompt for a coding agent">
-              <span class="cmd-text">Set up bleedwire from <span class="url">https://github.com/<wbr>raythurman2386/<wbr>bleedwire</span>, build it from source on Blood 0.0.28, and read README.md before using it.</span>
+            <button type="button" class="command start-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.30, and read README.md before using it." aria-label="Copy the setup prompt for a coding agent">
+              <span class="cmd-text">Set up bleedwire from <span class="url">https://github.com/<wbr>raythurman2386/<wbr>bleedwire</span>, build it from source on Blood 0.0.30, and read README.md before using it.</span>
               <span class="copy">copy</span>
             </button>
           </div>
@@ -147,7 +147,7 @@
       <div class="headline-stack">
         <p><span class="stamp">0 ambiguous</span> edges on its own 1,182-symbol graph.</p>
         <p><span class="stamp">42 tools</span> read-only stdio MCP, same renderers as the CLI.</p>
-        <p><span class="stamp">214 tests</span> across 31 test files. 0 lint findings on Blood 0.0.28.</p>
+        <p><span class="stamp">214 tests</span> across 31 test files. 0 lint findings on Blood 0.0.30.</p>
         <p><span class="stamp">3.4 MB</span> one release binary. no daemon, no network, no telemetry.</p>
       </div>
 
@@ -443,7 +443,7 @@
   <section id="built" class="band" aria-labelledby="built-h">
     <div class="rail">
       <h2 id="built-h">built in blood</h2>
-      <p>pure Blood 0.0.28. a capability-isolated core, a thin host, and the compiler's own syntax parser vendored under MIT.</p>
+      <p>pure Blood 0.0.30. a capability-isolated core, a thin host, and the compiler's own syntax parser vendored under MIT.</p>
       <a class="rail-link" href="https://github.com/raythurman2386/bleedwire/blob/main/docs/RESEARCH.md" target="_blank" rel="noopener">design notes <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
     </div>
 
@@ -485,7 +485,7 @@
         </article>
         <article class="fact">
           <span class="fact-k">214 tests · 0 lint · MIT</span>
-          <p>tested with Blood 0.0.28 across 31 test files, including pure-core tests with no host capabilities. <code>blood check .</code> clean, <code>blood lint .</code> zero findings.</p>
+          <p>tested with Blood 0.0.30 across 31 test files, including pure-core tests with no host capabilities. <code>blood check .</code> clean, <code>blood lint .</code> zero findings.</p>
         </article>
         <article class="fact">
           <span class="fact-k">one binary, no daemon</span>
@@ -516,9 +516,9 @@
 
         <div class="tab-panels terminal">
           <div class="tab-panel" role="tabpanel" id="agent-panel-prompt" aria-labelledby="agent-tab-prompt">
-            <button type="button" class="command block-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.28, and read README.md and docs/COMMANDS.md before using it." aria-label="Copy the agent setup prompt">
+            <button type="button" class="command block-command" data-copy="Set up bleedwire from https://github.com/raythurman2386/bleedwire, build it from source on Blood 0.0.30, and read README.md and docs/COMMANDS.md before using it." aria-label="Copy the agent setup prompt">
 <pre class="term-out">Set up bleedwire from <span class="c-red">https://github.com/raythurman2386/bleedwire</span>,
-build it from source on <span class="c-white">Blood 0.0.28</span>, and read
+build it from source on <span class="c-white">Blood 0.0.30</span>, and read
 <span class="c-gold">README.md</span> and <span class="c-gold">docs/COMMANDS.md</span> before using it.</pre>
               <span class="copy">copy</span>
             </button>
@@ -574,7 +574,7 @@ quality-panel
   <section id="get" class="band" aria-labelledby="get-h">
     <div class="rail">
       <h2 id="get-h">get it</h2>
-      <p>no installer or prebuilt release yet. clone it, build it with Blood 0.0.28 and clang, then point it at your tree.</p>
+      <p>no installer or prebuilt release yet. clone it, build it with Blood 0.0.30 and clang, then point it at your tree.</p>
       <a class="rail-link" href="https://github.com/raythurman2386/bleedwire" target="_blank" rel="noopener">clone on github <svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path></svg></a>
     </div>
 
@@ -589,7 +589,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire --version
 ./target/bleedwire [PATH] --for='where is the parser' --top-k=10
 ./target/bleedwire [PATH] --mcp" aria-label="Copy the build and first-run commands">
-<pre class="term-out"><span class="c-dim"># requirements: Blood 0.0.28 on PATH · clang for BLOOD_CC · git for history verbs</span>
+<pre class="term-out"><span class="c-dim"># requirements: Blood 0.0.30 on PATH · clang for BLOOD_CC · git for history verbs</span>
 <span class="prompt">$</span> git clone https://github.com/raythurman2386/bleedwire &amp;&amp; cd bleedwire
 <span class="prompt">$</span> export BLOOD_CC="$(command -v clang)"
 <span class="prompt">$</span> blood check .
@@ -604,7 +604,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
       </button>
 
       <div class="req-row">
-        <span><b>blood 0.0.28</b> pinned toolchain</span>
+        <span><b>blood 0.0.30</b> pinned toolchain</span>
         <span><b>clang</b> via <code>BLOOD_CC</code></span>
         <span><b>ubuntu ci</b> clang + lld; macos/windows untested</span>
         <span><b>mit</b> parser + toolkit</span>

@@ -3,7 +3,7 @@
 Research notes and design for a **Blood-only** version of [ripwire](https://github.com/redhat-et/ripwire),
 written in [Blood](https://github.com/anomalyco/blood). This document was produced alongside a
 working M0 prototype in this directory (`bleedwire`) that compiles and passes its tests with the
-local Blood toolchain (research baseline was `0.0.25`; the workspace is now pinned to `0.0.28`).
+local Blood toolchain (research baseline was `0.0.25`; the workspace is now pinned to `0.0.30`).
 
 ---
 
@@ -271,7 +271,7 @@ prints, never edits, agent configs remains future work.
 
 ## 4. What was built and measured
 
-Implemented modules (all pure Blood 0.0.28, std-only, plus the vendored MIT syntax parser):
+Implemented modules (all pure Blood 0.0.30, std-only, plus the vendored MIT syntax parser):
 
 - `src/core/lex.blood`, `src/core/parse.blood`, `src/core/parse_exact.blood` + `parse_exact/{syntax,types,expr,item}.blood`, `vendor/blood-syntax/**` — exact-first
   Blood parser with M0 fallback, byte spans, attrs, docs, receiver/owner hints.
@@ -313,7 +313,7 @@ Implemented modules (all pure Blood 0.0.28, std-only, plus the vendored MIT synt
   `docs/RELEASE.md`, plus research artifacts `docs/PARITY.md`, `docs/PARSER_REUSE.md`,
   `docs/DOGFOOD.md`.
 
-Verification with Blood 0.0.28 (current wave snapshot):
+Verification with Blood 0.0.30 (current wave snapshot):
 
 - `blood check .` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 214 tests passed, 0 failed across

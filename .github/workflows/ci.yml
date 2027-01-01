@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
   BLOOD_REPO: anomalyco/blood
 
 jobs:

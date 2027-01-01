@@ -4,7 +4,7 @@ All notable changes to bleedwire are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses semantic versioning intent (`MAJOR.MINOR.PATCH`; pre-1.0 minor releases may change
-behavior). The `0.1.0` line targets Blood `0.0.28`.
+behavior). The `0.1.0` line targets Blood `0.0.30`.
 
 ## [Unreleased]
 

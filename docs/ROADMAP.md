@@ -50,12 +50,12 @@ A release is "complete" when all of these hold:
 **Goal:** make the current working tool reproducible and shippable.
 
 *Status:* largely done — CI, release checklist, changelog, commands/MCP/config/security docs,
-smoke script, and pinned toolchain `0.0.28` exist; no installer/publish workflow or golden
+smoke script, and pinned toolchain `0.0.30` exist; no installer/publish workflow or golden
 per-mode suite yet.
 
 - Initialize the repository, CI workflow (check, fresh tests, lint, release build, smoke tests,
   byte-determinism diff, self-dogfood `--dead-code`/`--quality-panel` gate).
-- Pin toolchain (`toolchain: "0.0.28"` or current) and document upgrade procedure; vendor
+- Pin toolchain (`toolchain: "0.0.30"` or current) and document upgrade procedure; vendor
   parser pin/update script and license notices.
 - Versioned releases, changelog, single install script, `--version`/`--help` consistency test,
   reproducible release build flags (`--release --opt 3 --lto full`).
@@ -239,7 +239,7 @@ versions; tool schemas documented; CLI and MCP outputs identical for shared verb
 
 ## Phase 6 — Portability, packaging, and security (S–M)
 
-*Status:* CI on Ubuntu with pinned Blood 0.0.28, `docs/SECURITY.md`, `docs/RELEASE.md`,
+*Status:* CI on Ubuntu with pinned Blood 0.0.30, `docs/SECURITY.md`, `docs/RELEASE.md`,
 `docs/PARSER_REUSE.md`, `THIRD-PARTY-NOTICES.md`, parser pin notes, and cache threat/limits
 disclosure exist. Open: platform matrix, installers/checksums, WASM, fuzzing, SBOM.
 

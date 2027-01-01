@@ -1,7 +1,7 @@
 # bleedwire
 
 A ripwire-style code map and change-safety toolkit for **Blood source trees**, written in pure
-**Blood** (0.0.28). One binary, no daemon, no network server, no network, no telemetry, Blood-only.
+**Blood** (0.0.30). One binary, no daemon, no network server, no network, no telemetry, Blood-only.
 
 Documentation:
 
@@ -20,7 +20,7 @@ Documentation:
 
 ```sh
 export BLOOD_CC="$(command -v clang)"   # clang required by the Blood toolchain
-blood check .                            # workspace: all packages, Blood 0.0.28
+blood check .                            # workspace: all packages, Blood 0.0.30
 BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 214 tests, fresh
 blood lint bleedwire                     # 0 lint findings (also lint bleedwire.host,
                                          # bleedwire.mcp, blood-syntax, or `blood lint .`)
@@ -137,7 +137,7 @@ Batch mode uses `1` for any errored line (unknown verb, missing definition, or `
 
 ## Layout
 
-The repository is a Blood workspace (`workspace.blood`, `toolchain: "0.0.28"`) with four
+The repository is a Blood workspace (`workspace.blood`, `toolchain: "0.0.30"`) with four
 packages and a one-way dependency DAG:
 `blood-syntax` (vendored, `caps: []`) ← `bleedwire` core (`caps: []`) ←
 `bleedwire.mcp` (`caps: [.Stdio]`) ← `bleedwire.host` (`caps: [.Fs, .Stdio, .Env, .Process]`,
@@ -224,5 +224,5 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   pagination and every tool accepts `offset`/`limit`/`max_tokens`; tools carry `readOnlyHint`
   and integer schemas. No HTTP transport or resources/prompts/logging.
 - **quality-delta** compares only against this tool's deterministic snapshot format (v1).
-- **Tests/behavior:** 214 tests pass with Blood 0.0.28 across 31 test files (`blood lint .` or
+- **Tests/behavior:** 214 tests pass with Blood 0.0.30 across 31 test files (`blood lint .` or
   each package name reports 0 findings).

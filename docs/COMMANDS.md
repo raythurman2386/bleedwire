@@ -1,6 +1,6 @@
 # bleedwire command reference
 
-Reference for **bleedwire 0.1.0** (Blood `0.0.28`). The short card printed by `bleedwire --help`
+Reference for **bleedwire 0.1.0** (Blood `0.0.30`). The short card printed by `bleedwire --help`
 is a summary; this file documents every flag the binary accepts, its defaults, exit behavior,
 and examples. See [MCP.md](MCP.md) for the stdio server and [CONFIG.md](CONFIG.md) for cache,
 environment, and planned knobs.

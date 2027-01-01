@@ -1,14 +1,14 @@
 # Release checklist
 
 Procedure for cutting a bleedwire release (`MAJOR.MINOR.PATCH`, currently `0.1.0`) against
-the pinned Blood toolchain (`0.0.28`). CI (`.github/workflows/ci.yml`) runs the build/test/
+the pinned Blood toolchain (`0.0.30`). CI (`.github/workflows/ci.yml`) runs the build/test/
 lint/smoke/cache gates; cutting and publishing a tag and artifacts is still a manual
 maintainer step.
 
 ## 0. Preconditions
 
 - [ ] Clean working tree on the release commit; all intended changes reviewed.
-- [ ] Blood `0.0.28` installed and first on `PATH` (`blood --version` reports `0.0.28`).
+- [ ] Blood `0.0.30` installed and first on `PATH` (`blood --version` reports `0.0.30`).
 - [ ] `BLOOD_CC` points at `clang` (`export BLOOD_CC="$(command -v clang)"`); `git` available
       for history tests; `python3` available for smoke validation.
 - [ ] No local paths or machine-specific values in committed files.
@@ -112,7 +112,7 @@ each at least twice on a quiet machine and report median/best wall time and peak
 come from `--json`; time/RSS from `/usr/bin/time -v` (`Elapsed (wall clock) time`,
 `Maximum resident set size`) or shell `time`; cache counters from `--cache-stats` stderr.
 
-Environment: CPU `____`, RAM `____`, OS `____`, filesystem `____`, Blood `0.0.28`,
+Environment: CPU `____`, RAM `____`, OS `____`, filesystem `____`, Blood `0.0.30`,
 bleedwire binary SHA-256 `____`.
 
 | Corpus | Mode | Files | Symbols | Edges | Unresolved / External / Ambiguous / Capped | Wall time | Peak RSS | Cache hits/misses |
