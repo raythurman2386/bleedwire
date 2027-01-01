@@ -7,8 +7,11 @@ features.
 
 ## Current runtime configuration
 
-- **No config file.** There is no `.bleedwirerc`, `bleedwire.toml`, or package-level bleedwire
-  config read by the binary.
+- **Project config file (`.bleedwirerc`):** When a `.bleedwirerc` file exists in the crawl root
+  (unless `--no-config` is passed), bleedwire loads default options (`exclude`, `max-tokens`,
+  `max-file-size`, `top-k`, `depth`, `max-bytes`, `no-ignore`, `no-cache`, `quality-preset`,
+  `quality-cut`, `docs-dir`, `cache-max-bytes`, `cache-max-entries`; `#` comments and quoted
+  values supported). Explicit CLI flags always override `.bleedwirerc`.
 - **Runtime environment variables (cache only):**
 
 | Variable | Effect |
@@ -32,12 +35,16 @@ features.
 
 - **Default on when resolvable:** with `HOME` set, runs use `$HOME/.cache/bleedwire` unless
   disabled. Pass `--no-cache` or set `BLEEDWIRE_NO_CACHE=1` for cache-free runs.
-- **What is cached:** per-file parse results only (`Parsed`: namespace, exact flag, defs with
-  spans/docs/sigs/attrs, refs). Cache key is BLAKE3 over format version, parser mode
-  (`exact-first+m0-fallback/v2`), source path, and source content (length-prefixed). Layout:
-  `<root>/v1/parse/<first 2 hex>/<64 hex>.cache`. `package.blood` / `workspace.blood`
-  manifests are read by the manifest reader each run and never stored in the parse cache;
-graph/resolution/rank results are never cached.
+- **What is cached (two tiers):**
+  1. **Tier 1 — Corpus manifest/graph cache:** `<root>/v1/graph/<first 2 hex>/<64 hex>.gcache`
+     (format `v1`), keyed by BLAKE3 over format version, parser mode
+     (`exact-first+m0-fallback/v4`), and sorted `(path, blake3(text))` of all manifests and source
+     files. Serializes `Index` with bit-exact `f64` (`to_bits`/`from_bits`) and re-attaches source
+     text on decode.
+  2. **Tier 2 — Per-file parse cache:** `<root>/v1/parse/<first 2 hex>/<64 hex>.cache` (format
+     `v1`), keyed by BLAKE3 over format version, parser mode (`exact-first+m0-fallback/v4`),
+     source path, and source content. Cache misses are parsed in parallel via `std.tasks.par_map`
+     (`PoolTasks`) in deterministic order.
 - **Format and safety:** magic `bleedwire.parse-cache/v1\n`, strict length-prefixed UTF-8
   text encoding with bounded item counts (`CACHE_MAX_ITEMS = 1,000,000`); a decoder rejects
   bad magic, truncation, trailing bytes, malformed numbers/lengths/bools/counts, and semantic
@@ -52,11 +59,11 @@ graph/resolution/rank results are never cached.
   root is active; manifests and excluded/skipped files are not counted; `evicted` counts files
   removed by `--cache-max-bytes`/`--cache-max-entries` during that run.
 - **Determinism:** cached runs and `--no-cache` runs produce byte-identical stdout.
-- **Pruning and limits:** `--cache-prune` removes only `<cache_root>/v1` and reports removed
-  files. `--cache-max-bytes=N` and `--cache-max-entries=N` enforce caps under `<cache_root>/v1`
-  after cache load/store by evicting oldest-mtime entries first (path tie-break); `0` disables
-  the corresponding cap. There is still no manifest/graph cache or parallel crawler. `v1`
-  entries from a different parser mode simply become misses.
+- **Pruning and limits:** `--cache-prune` removes only `<cache_root>/v1` (both `graph/` and
+  `parse/`) and reports removed files. `--cache-max-bytes=N` and `--cache-max-entries=N` enforce
+  caps under `<cache_root>/v1` after cache load/store by evicting oldest-mtime entries first
+  (path tie-break); `0` disables the corresponding cap. `v1` entries from a different parser mode
+  simply become misses.
 
 ### CLI knobs
 
@@ -121,8 +128,9 @@ Compiled in and not configurable in `0.1.0` (source in parentheses):
 - Shaping/analysis defaults: `--clones` min body lines `4`; `--pack-signatures` top-k `50`;
   `--slice` shows at most `120` matching lines; `--recall`/`--lego` default `10` rows;
   `--explain-rank` default top-k `10`; edit diff preview cap `80` changed lines (`EV_DIFF_MAX_LINES`).
-- Cache: format `v1`, parser mode `exact-first+m0-fallback/v2`, max decoded items `1,000,000`
-  (`src/core/cache.blood`; filesystem I/O and environment root in `src/host/cache_io.blood`).
+- Cache: format `v1`, parser mode `exact-first+m0-fallback/v4`, max decoded items `1,000,000`
+  (parse) / `2,000,000` (graph) (`src/core/cache.blood`, `src/core/graph_cache.blood`; filesystem
+  I/O, parallel parse, and environment root in `src/host/cache_io.blood`).
 - MCP maximum inbound line: `4194304` bytes (4 MiB) (`src/mcp/server.blood`).
 - Quality snapshot schema `bleedwire.quality/v1` (version `1`); delta schema
   `bleedwire.quality-delta/v1` (`src/core/quality.blood`).
@@ -157,8 +165,6 @@ History verbs (`--hotspots`, `--cochange`, `--owners`, `--pr-context`) and `--do
 
 From `docs/ROADMAP.md`; none of these exist or have any effect today:
 
-- `.bleedwirerc` project config (excludes, defaults), further `BLEEDWIRE_*` knobs.
-- Cache manifest/graph hash, parallel parse (`std.tasks`), and cold/warm perf gates.
-- `--max-memory`/deadline; `--doctor` toolchain/cache/parser-vendor diagnostics beyond index/git.
-- `--wrap=AGENT` config recipes, `--mcp-tools` profiles, `--help-task`, shell completions, and
-  an HTTP MCP transport.
+- Further `BLEEDWIRE_*` knobs beyond cache env vars.
+- `--doctor` toolchain/cache/parser-vendor diagnostics beyond index/git.
+- `--mcp-tools` profiles, shell completions, and an HTTP MCP transport.

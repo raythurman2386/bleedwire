@@ -74,6 +74,15 @@ rc=0
 grep -q "error='invalid-base'" "$TMP/badbase.txt" || fail "--pr-context=-bad missing invalid-base"
 note "version/help/unknown-flag/invalid-base ok ($ver)"
 
+# --- ergonomics & memory guard smoke (--help-task, --wrap=list, --max-memory) ---
+run_rc "$TMP/help_task.json" 0 "$BIN" --help-task='who calls parse_opts' --json
+grep -q '"schema":"bleedwire.help-task/v1"' "$TMP/help_task.json" || fail "--help-task JSON schema missing"
+run_rc "$TMP/wrap_list.json" 0 "$BIN" --wrap=list --json
+grep -q '"schema":"bleedwire.wrap/v1"' "$TMP/wrap_list.json" || fail "--wrap=list JSON schema missing"
+run_rc "$TMP/mem_guard.json" 5 "$BIN" src --exclude=vendor/blood-syntax --no-cache --max-memory=1024 --json
+grep -q '"code":"memory-limit-exceeded"' "$TMP/mem_guard.json" || fail "--max-memory=1024 missing memory-limit-exceeded"
+note "help-task/wrap/max-memory(exit 5) ok"
+
 # --- map smoke (XML + JSON) ---
 "$BIN" src --exclude=vendor/blood-syntax --top-k=5 > "$TMP/map.xml"
 [[ -s "$TMP/map.xml" ]] || fail "map XML output is empty"

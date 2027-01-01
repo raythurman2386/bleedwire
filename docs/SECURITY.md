@@ -119,15 +119,16 @@ current code, not the roadmap.
   instead of substituting an empty payload. An existing empty file is a valid empty payload
   (for replace, that plans removal of the target's lines and is still parse-validated).
   `--edit-payload=-` reads all of stdin.
-- **Atomic write with stale check, no backup.** Before writing, `--apply` re-reads the target
-  and refuses with `error='stale-file'` (exit `1`) if it is missing or no longer matches the
-  indexed source, then rewrites the whole file atomically via `std.sys.Fs.write_atomic` (temp
+- **Atomic write with stale, symlink, git, and rollback guards.** Before writing, `--apply`
+  refuses symlink targets (`lstat` → `symlink-target`), refuses dirty/untracked git targets
+  unless `--force`, re-reads the target and refuses `stale-file` (exit `1`) if missing or changed
+  since indexing, then rewrites the whole file atomically via `std.sys.Fs.write_atomic` (temp
   sibling + rename). `--verify` re-reads the written file and checks exact content; bare
   `--verify`/`--verify=parse` also requires exact-parser acceptance, `--verify=check` runs
   `blood check <path>`, `--verify=test` runs `blood test <path>`, and `--verify=all` runs all
-  three (`write-verify-failed` on failure; no rollback). The `blood` executable is resolved
-  from `PATH` with argv only and the caller's environment; treat it as trusted input. There is
-  no backup, rollback, or file lock.
+  three. If `--verify` fails, bleedwire rolls back the file to its pre-edit bytes and emits
+  `write-verify-failed`. The `blood` executable is resolved from `PATH` with argv only and the
+  caller's environment; treat it as trusted input. There is no multi-file transaction lock.
 - **Unconfined output path.** `--quality-snapshot=FILE` writes to any path the user can write,
   without `--apply` or containment checks.
 
@@ -155,12 +156,11 @@ and reads every in-scope `.blood`/manifest file under `PATH` into memory.
 - **Cache is not a security or resource bound.** The cache avoids reparsing unchanged files
   (per-file parse only, no manifest/graph cache), but every invocation still crawls, reads
   all in-scope files, and rebuilds the full index sequentially. There is no parallel parse.
-- **Bounded file guards, no time/memory ceiling.** `--max-file-size=N` skips oversized sources
-  and `.gitignore`/`.ignore`/`--no-ignore` control crawl scope; `--cache-max-entries`/
-  `--cache-max-bytes` bound cache disk use; there is still no total-source-byte cap, timeout,
-  or memory ceiling. Large inputs can consume substantial time and memory; the recorded
-  monorepo measurement in `docs/RESEARCH.md` is ~6 s and ~1.5 GB RSS for 6,552 files
-  (pre-cache).
+- **Bounded file and memory guards.** `--max-file-size=N` skips oversized sources,
+  `.gitignore`/`.ignore`/`--no-ignore` control crawl scope, `--cache-max-entries`/
+  `--cache-max-bytes` bound cache disk use, and `--max-memory=BYTES|MB` enforces a portable
+  total-source + estimated-index ceiling (plus Linux `/proc/self/status` `VmRSS:` when readable),
+  exiting `5` (`memory-limit-exceeded`) if exceeded. There is still no per-query timeout.
 - **User-supplied processes.** `--run-trace=CMD` executes an argv-split command via
   `std.sys.Process` without a shell; `--verify=check|test|all` executes `blood` from `PATH`;
   both inherit the caller's privileges and environment and are callable only from the trusted

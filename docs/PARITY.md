@@ -8,9 +8,10 @@
 > (`--deps`, `--external-surface`, `--graph-query`, `--clones`, `--slice`, `--arch`, `--recall`,
 > `--lego`, `--doc-drift`, `--doctor`, `--skipped`, `--detail`, `--explain-rank`,
 > `--pack-signatures`, `--skeleton`), validated edits with `--verify[=parse|check|test|all]`,
-> 42 read-only MCP tools (pagination + per-tool shaping), 38 batch verbs, and 214 tests. Exit
+> 42 read-only MCP tools (pagination + per-tool shaping), 38 batch verbs, and 260 tests. Exit
 > codes now include `2` for `--arch` violations, `3` for shaped output budget omissions on any
-> verb, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. The source
+> verb, `4` for `--test-gate` tests, `5` for `--max-memory`, `6` for `--test-gate` partial
+> verdict, and `1` for `invalid-base`/`parse-rejected`/`missing-payload`. The source
 > tree is now a workspace (`src/core`, `src/host`, `src/mcp`, `vendor/blood-syntax`); Part B's
 > measurements refer to the earlier 22-tool build; see `docs/COMMANDS.md`, `docs/RESEARCH.md`
 > §4, and `docs/RELEASE.md` for the current state and benchmark template.
