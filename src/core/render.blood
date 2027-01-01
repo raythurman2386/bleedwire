@@ -407,6 +407,38 @@ pub fn render_tests(idx: Index, name: str, tests: Vec<u64>, gate: bool) -> str {
     render_tests_with_paths(idx, name, tests, gate, empty)
 }
 
+/// Render a full `TestGatePlan` as deterministic single-quoted XML, including impacted/untested
+/// counts, partial-verdict flags, selected test rows, and top-ranked `<untested>` obligations.
+pub fn render_test_gate_plan(idx: Index, name: str, plan: TestGatePlan, all_reaching: bool) -> str {
+    let out: str = ""
+    let partial_n: u64 = if plan.partial { 1u64 } else { 0u64 }
+    out.push("<test-gate of='${xml_escape(name)}' count='${plan.tests.len()}' impacted='${plan.impacted_total}' untested='${plan.untested_total}' partial='${partial_n}'")
+    if plan.partial_reason.len() > 0u64 {
+        out.push(" partial_reason='${xml_escape(plan.partial_reason)}'")
+    }
+    if plan.untested_total > plan.untested.len() {
+        out.push(" untested_capped='1'")
+    }
+    out.push(" rules='${xml_escape(blood_test_plan_note(all_reaching))}' counts_floor='1'>\n")
+    for id in source_order(idx, plan.tests) {
+        let d: Def = idx.defs[id]
+        out.push("<s t='test' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}'")
+        for p in plan.paths {
+            if p.id == id {
+                out.push(" hops='${p.hops}' path='${xml_escape(p.path)}'")
+                break
+            }
+        }
+        out.push("/>\n")
+    }
+    for u in plan.untested {
+        let d: Def = idx.defs[u.id]
+        out.push("<untested t='${d.kind}' n='${xml_escape(d.name)}' p='${xml_escape(d.path)}:${d.line}' depth='${u.depth}' fan_in='${u.fan_in}' cc='${u.cc}'/>\n")
+    }
+    out.push("</test-gate>\n")
+    out
+}
+
 pub fn render_dead(idx: Index, ids: Vec<u64>) -> str {
     let out: str = ""
     out.push("<dead count='${ids.len()}' counts_floor='1'>\n")
@@ -860,6 +892,41 @@ pub fn render_tests_json_with_paths(idx: Index, name: str, tests: Vec<u64>, path
 pub fn render_tests_json(idx: Index, name: str, tests: Vec<u64>) -> str {
     let empty: Vec<TestPath> = Vec.new()
     render_tests_json_with_paths(idx, name, tests, empty)
+}
+
+/// JSON mirror of `render_test_gate_plan`.
+pub fn render_test_gate_plan_json(idx: Index, name: str, plan: TestGatePlan, _all_reaching: bool) -> str {
+    let partial_s: str = if plan.partial { "true" } else { "false" }
+    let out: str = "{\"of\":${json_escape(name)},\"count\":${plan.tests.len()},\"impacted\":${plan.impacted_total},\"untested\":${plan.untested_total},\"partial\":${partial_s}"
+    if plan.partial_reason.len() > 0u64 {
+        out.push(",\"partial_reason\":${json_escape(plan.partial_reason)}")
+    }
+    if plan.untested_total > plan.untested.len() {
+        out.push(",\"untested_capped\":true")
+    }
+    out.push(",\"tests\":[")
+    let ordered: Vec<u64> = source_order(idx, plan.tests)
+    for i in 0..ordered.len() {
+        if i > 0u64 { out.push(",") }
+        let d: Def = idx.defs[ordered[i]]
+        out.push("{\"t\":\"test\",\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line}")
+        for p in plan.paths {
+            if p.id == ordered[i] {
+                out.push(",\"hops\":${p.hops},\"path\":${json_escape(p.path)}")
+                break
+            }
+        }
+        out.push("}")
+    }
+    out.push("],\"untested_symbols\":[")
+    for i in 0..plan.untested.len() {
+        if i > 0u64 { out.push(",") }
+        let u: UntestedRow = plan.untested[i]
+        let d: Def = idx.defs[u.id]
+        out.push("{\"t\":${json_escape(d.kind)},\"n\":${json_escape(d.name)},\"p\":${json_escape(d.path)},\"line\":${d.line},\"depth\":${u.depth},\"fan_in\":${u.fan_in},\"cc\":${u.cc}}")
+    }
+    out.push("]}\n")
+    out
 }
 
 pub fn render_dead_json(idx: Index, ids: Vec<u64>) -> str {

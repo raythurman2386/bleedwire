@@ -322,12 +322,15 @@ priv fn batch_answer_flow(idx: Index, verb: str, arg: str, json: bool) -> Option
         return Option<BatchAnswer>.Some(batch_answer_ok(out))
     }
     if verb == "test-gate" {
-        let tests: Vec<u64> = reaching_tests(idx, targets.clone())
-        let hit: bool = tests.len() > 0u64
+        let plan: TestGatePlan = blood_test_gate_plan(idx, targets.clone(), TestGateOpts {
+            all_reaching: false,
+            multi_target_ambiguous: targets.len() > 1u64,
+        })
+        let hit: bool = plan.tests.len() > 0u64
         let out: str = if json {
-            render_tests_json(idx, arg, tests.clone())
+            render_test_gate_plan_json(idx, arg, plan, false)
         } else {
-            render_tests(idx, arg, tests.clone(), true)
+            render_test_gate_plan(idx, arg, plan, false)
         }
         return Option<BatchAnswer>.Some(BatchAnswer { text: out, error: false, gate_hit: hit })
     }

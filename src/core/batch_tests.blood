@@ -377,8 +377,16 @@ test "batch exit code precedence is 1 over 4 over 0" {
     let idx: Index = batch_test_index()
     let gate_only: BatchResult = run_batch(idx, "test-gate target\n", false)
     assert gate_only.exit_code == 4u8
-    let gate_miss: BatchResult = run_batch(idx, "test-gate helper\n", false)
+    // `helper` lives in b.blood which has sibling b_tests.blood -> blood_test_plan selects it.
+    let gate_sibling: BatchResult = run_batch(idx, "test-gate helper\n", false)
+    assert gate_sibling.exit_code == 4u8
+    // A symbol in a file with no sibling tests and no 1-hop tests exits 0 in batch mode.
+    let solo_idx: Index = build([
+        SourceFile { path: "solo.blood", text: "pub fn lone() -> u64 { 1u64 }\n" },
+    ])
+    let gate_miss: BatchResult = run_batch(solo_idx, "test-gate lone\n", false)
     assert gate_miss.exit_code == 0u8
+    assert gate_miss.text.contains("untested='1'") && gate_miss.text.contains("<untested t='fn' n='lone'")
     let gate_and_unknown: BatchResult = run_batch(idx, "test-gate target\nwat\n", false)
     assert gate_and_unknown.exit_code == 1u8
     let gate_and_missing: BatchResult = run_batch(idx, "test-gate target\ndefs nope_xyz\n", false)
@@ -386,4 +394,41 @@ test "batch exit code precedence is 1 over 4 over 0" {
     let gate_and_unknown_json: BatchResult = run_batch(idx, "test-gate target\nwat\n", true)
     assert gate_and_unknown_json.exit_code == 1u8
     let _: std.json.Value = std.json.decode<std.json.Value>(gate_and_unknown_json.text)?
+}
+
+test "batch test-gate uses blood_test_plan parity and reports untested symbols in XML and JSON" {
+    let idx: Index = build([
+        SourceFile {
+            path: "mod.blood",
+            text: "pub fn leaf() -> u64 { 1u64 }\npub fn mid() -> u64 { leaf() }\n",
+        },
+        SourceFile {
+            path: "mod_tests.blood",
+            text: "test \"sib only\" { assert true }\n",
+        },
+        SourceFile {
+            path: "other.blood",
+            text: "pub fn outer() -> u64 { mid() }\npub fn isolated() -> u64 { 2u64 }\ntest \"far test\" { mid() }\n",
+        },
+    ])
+    // Sibling test in mod_tests.blood is selected, while 2-hop non-sibling `far test` is excluded
+    // by default 1-hop+sibling blood_test_plan, matching CLI and MCP.
+    let xml_res: BatchResult = run_batch(idx.clone(), "test-gate leaf\n", false)
+    assert xml_res.exit_code == 4u8
+    assert xml_res.text.contains("<test-gate of='leaf' count='1'")
+    assert xml_res.text.contains("n='sib only'")
+    assert !xml_res.text.contains("n='far test'")
+    // `outer` in other.blood calls `mid` (impacted) and has no reaching tests or sibling tests.
+    assert xml_res.text.contains("untested='1'")
+    assert xml_res.text.contains("<untested t='fn' n='outer'")
+
+    let json_res: BatchResult = run_batch(idx, "test-gate leaf\n", true)
+    assert json_res.exit_code == 4u8
+    let v: std.json.Value = std.json.decode<std.json.Value>(json_res.text)?
+    let item: std.json.Value = v.get("results")?.at(0)?
+    assert item.get("of")? == std.json.Value.Str { value: "leaf" }
+    assert item.get("count")? == std.json.decode<std.json.Value>("1")?
+    assert item.get("untested")? == std.json.decode<std.json.Value>("1")?
+    assert item.get("untested_symbols")?.len() == 1u64
+    assert item.get("untested_symbols")?.at(0)?.get("n")? == std.json.Value.Str { value: "outer" }
 }

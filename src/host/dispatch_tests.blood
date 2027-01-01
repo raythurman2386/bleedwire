@@ -489,3 +489,102 @@ test "main: edit-check compares contract against git HEAD and enriches XML/JSON"
         }
     }
 }
+
+test "main: test-gate reports untested impacted symbols ranked by fan-in/cc and exits 6 on partial verdict" {
+    // Untested graph: `core_leaf` called by `high_fanin` (fan-in 2) and `complex_caller` (fan-in 0, high cc).
+    let src: str = "pub fn core_leaf() -> u64 { 1u64 }\npub fn high_fanin() -> u64 { core_leaf() }\npub fn u1() -> u64 { high_fanin() }\npub fn u2() -> u64 { high_fanin() }\npub fn complex_caller(x: u64) -> u64 {\n    if x > 1u64 && x < 10u64 {\n        if x == 5u64 || x == 6u64 { return core_leaf() }\n    }\n    0u64\n}\n"
+    let idx: Index = build([SourceFile { path: "untested.blood", text: src }])
+    let (rc_x, out_x) = mt_capture_target(idx.clone(), ["--test-gate=core_leaf"], "")
+    assert rc_x == 6u8
+    assert out_x.contains("count='0'")
+    assert out_x.contains("impacted='5'")
+    assert out_x.contains("untested='5'")
+    assert out_x.contains("partial='1'")
+    assert out_x.contains("partial_reason='untested-impacted'")
+    assert out_x.contains("<untested t='fn' n='high_fanin'")
+    assert out_x.contains("<untested t='fn' n='complex_caller'")
+
+    let (rc_j, out_j) = mt_capture_target(idx, ["--test-gate=core_leaf", "--json"], "")
+    assert rc_j == 6u8
+    let v: std.json.Value = std.json.decode<std.json.Value>(out_j)?
+    assert v.get("count")? == std.json.decode<std.json.Value>("0")?
+    assert v.get("impacted")? == std.json.decode<std.json.Value>("5")?
+    assert v.get("untested")? == std.json.decode<std.json.Value>("5")?
+    assert v.get("partial")? == std.json.Value.Bool { value: true }
+    assert v.get("partial_reason")? == std.json.Value.Str { value: "untested-impacted" }
+    let us: std.json.Value = v.get("untested_symbols")?
+    assert us.len() == 5u64
+    // `core_leaf` and `high_fanin` both have fan-in 2; `core_leaf` is at depth 0 so it ranks first,
+    // `high_fanin` (fan-in 2, depth 1) ranks second, and `complex_caller` (fan-in 0, cc 4) ranks
+    // ahead of `u1`/`u2` (fan-in 0, cc 0).
+    assert us.at(0)?.get("n")? == std.json.Value.Str { value: "core_leaf" }
+    assert us.at(1)?.get("n")? == std.json.Value.Str { value: "high_fanin" }
+    assert us.at(2)?.get("n")? == std.json.Value.Str { value: "complex_caller" }
+
+    // Exit 4 takes precedence over exit 6 when tests are found even if other impacted symbols are untested.
+    let mixed: Index = build([
+        SourceFile { path: "m.blood", text: "pub fn base() -> u64 { 1u64 }\ntest \"direct base\" { base() }\n" },
+        SourceFile { path: "caller.blood", text: "pub fn uncov_caller() -> u64 { base() }\n" },
+    ])
+    let (rc_m, out_m) = mt_capture_target(mixed, ["--test-gate=base", "--json"], "")
+    assert rc_m == 4u8
+    let vm: std.json.Value = std.json.decode<std.json.Value>(out_m)?
+    assert vm.get("count")? == std.json.decode<std.json.Value>("1")?
+    assert vm.get("untested")? == std.json.decode<std.json.Value>("1")?
+    assert vm.get("partial")? == std.json.Value.Bool { value: true }
+
+    // Ambiguous target (multiple defs matching the same name) with 0 local tests exits 6 even if covered transitively.
+    let amb: Index = build([
+        SourceFile { path: "p1.blood", text: "pub fn dup() -> u64 { 1u64 }\npub fn w1() -> u64 { dup() }\ntest \"t1\" { w1() }\n" },
+        SourceFile { path: "p2.blood", text: "pub fn dup() -> u64 { 2u64 }\npub fn w2() -> u64 { dup() }\ntest \"t2\" { w2() }\n" },
+    ])
+    let (rc_a, out_a) = mt_capture_target(amb, ["--test-gate=dup"], "")
+    assert rc_a == 6u8
+    assert out_a.contains("partial='1'") && out_a.contains("partial_reason='ambiguous-target'")
+
+    // Cap at 25 untested impacted symbols sets untested_capped='1' / "untested_capped":true.
+    let big_src: str = "pub fn hub() -> u64 { 1u64 }\n"
+    for i in 0u64..30u64 {
+        big_src.push("pub fn c_${i}() -> u64 { hub() }\n")
+    }
+    let big_idx: Index = build([SourceFile { path: "big.blood", text: big_src }])
+    let (rc_b, out_b) = mt_capture_target(big_idx.clone(), ["--test-gate=hub"], "")
+    assert rc_b == 6u8
+    assert out_b.contains("untested='31'") && out_b.contains("untested_capped='1'")
+    let (rc_bj, out_bj) = mt_capture_target(big_idx, ["--test-gate=hub", "--json"], "")
+    assert rc_bj == 6u8
+    let vb: std.json.Value = std.json.decode<std.json.Value>(out_bj)?
+    assert vb.get("untested")? == std.json.decode<std.json.Value>("31")?
+    assert vb.get("untested_capped")? == std.json.Value.Bool { value: true }
+    assert vb.get("untested_symbols")?.len() == TEST_GATE_UNTESTED_CAP
+}
+
+test "main: bare --test-gate exits 6 when changed files have only untested symbols" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-disp-p6")
+        let root: str = "/tmp/bleedwire-disp-p6-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root) ?? ()
+        }
+        let a_path: str = "$root/src/a.blood"
+        let base_a: str = "pub fn solo() -> u64 { 1u64 }\n"
+        std.sys.write_text(a_path.clone(), base_a)?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+        let mod_a: str = "pub fn solo() -> u64 { 2u64 }\n"
+        std.sys.write_text(a_path.clone(), mod_a)?
+        let idx: Index = build([SourceFile { path: a_path.clone(), text: mod_a.clone() }])
+        provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+            let o: Opts = parse_opts([root.clone(), "--test-gate"])
+            let rc: u8 = run_target_mode(idx, o)
+            assert rc == 6u8
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("<test-gate of='@changed' count='0'")
+            assert out.contains("untested='1'") && out.contains("partial='1'")
+            assert out.contains("<untested t='fn' n='solo'")
+        }
+    }
+}

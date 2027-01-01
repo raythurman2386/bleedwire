@@ -598,41 +598,48 @@ priv fn run_changed_test_gate(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, 
         let _ = write_stdout(msg2)
         return 1u8
     }
-    let tests: Vec<u64> = Vec.new()
-    let paths: Vec<TestPath> = Vec.new()
-    if o.all_reaching {
-        let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
-        tests = all_tests
-        paths = all_paths
-    } else {
-        tests = blood_test_plan(idx, targets, false)
+    let plan: TestGatePlan = blood_test_gate_plan(idx, targets.clone(), TestGateOpts {
+        all_reaching: o.all_reaching,
+        multi_target_ambiguous: false,
+    })
+    let files_with_defs: Map<str, u64> = Map.new()
+    for id in targets {
+        files_with_defs.insert(idx.defs[id].path.clone(), 1u64)
     }
+    let missing_changed_file: bool = for p in changed {
+        if files_with_defs.lookup_str(p) is Option.None {
+            break true
+        }
+    } else {
+        false
+    }
+    if missing_changed_file {
+        plan.partial = true
+        if plan.partial_reason.len() == 0u64 {
+            plan.partial_reason = "partial-changed"
+        }
+    }
+    let base: u8 = blood_test_gate_exit_code(plan)
     let out: str = if o.json {
-        render_tests_json_with_paths(idx, gate_name, tests.clone(), paths)
+        render_test_gate_plan_json(idx, gate_name, plan, o.all_reaching)
     } else {
-        render_tests_with_paths(idx, gate_name, tests.clone(), true, paths)
+        render_test_gate_plan(idx, gate_name, plan, o.all_reaching)
     }
-    let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
     emit_out(out, o, base)
 }
 
 priv fn run_check_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "test-gate" {
-        let tests: Vec<u64> = Vec.new()
-        let paths: Vec<TestPath> = Vec.new()
-        if o.all_reaching {
-            let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
-            tests = all_tests
-            paths = all_paths
-        } else {
-            tests = blood_test_plan(idx, targets, false)
-        }
+        let plan: TestGatePlan = blood_test_gate_plan(idx, targets.clone(), TestGateOpts {
+            all_reaching: o.all_reaching,
+            multi_target_ambiguous: targets.len() > 1u64,
+        })
+        let base: u8 = blood_test_gate_exit_code(plan)
         let out: str = if o.json {
-            render_tests_json_with_paths(idx, o.query, tests.clone(), paths)
+            render_test_gate_plan_json(idx, o.query, plan, o.all_reaching)
         } else {
-            render_tests_with_paths(idx, o.query, tests.clone(), true, paths)
+            render_test_gate_plan(idx, o.query, plan, o.all_reaching)
         }
-        let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
         return Option<u8>.Some(emit_out(out, o, base))
     }
     if o.mode == "expand" {

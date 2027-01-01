@@ -1673,6 +1673,246 @@ pub fn blood_test_plan(idx: Index, targets: Vec<u64>, all_reaching: bool) -> Vec
     out
 }
 
+/// Default cap on untested impacted symbols rendered by `--test-gate`.
+pub const TEST_GATE_UNTESTED_CAP: u64 = 25u64
+
+/// An impacted non-test symbol with no reaching tests, ranked by fan-in then complexity.
+@derive(Copy)
+pub struct UntestedRow {
+    pub id: u64,
+    pub depth: u64,
+    pub fan_in: u64,
+    pub cc: u64,
+}
+
+/// Options controlling `blood_test_gate_plan`.
+@derive(Copy)
+pub struct TestGateOpts {
+    pub all_reaching: bool,
+    pub multi_target_ambiguous: bool,
+}
+
+/// Complete test-gate plan: selected tests, witness paths (for all-reaching extras), impacted
+/// non-test symbol count, top ranked untested impacted symbols (capped at `TEST_GATE_UNTESTED_CAP`),
+/// and partial-verdict metadata.
+pub struct TestGatePlan {
+    pub tests: Vec<u64>,
+    pub paths: Vec<TestPath>,
+    pub impacted_total: u64,
+    pub untested_total: u64,
+    pub untested: Vec<UntestedRow>,
+    pub partial: bool,
+    pub partial_reason: str,
+}
+
+priv struct UntestedSortItem {
+    id: u64,
+    depth: u64,
+    fan_in: u64,
+    cc: u64,
+    path: str,
+    line: u64,
+    name: str,
+}
+
+impl std.Eq for UntestedSortItem {
+    @inline fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+impl std.Ord for UntestedSortItem {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.fan_in != b.fan_in {
+            return if a.fan_in > b.fan_in { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.cc != b.cc {
+            return if a.cc > b.cc { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.depth != b.depth {
+            return if a.depth < b.depth { Ordering.Less } else { Ordering.Greater }
+        }
+        let pc: Ordering = std.Ord.cmp(a.path, b.path)
+        if pc != Ordering.Equal { return pc }
+        if a.line != b.line {
+            return if a.line < b.line { Ordering.Less } else { Ordering.Greater }
+        }
+        let nc: Ordering = std.Ord.cmp(a.name, b.name)
+        if nc != Ordering.Equal { return nc }
+        std.Ord.cmp(a.id, b.id)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn tg_is_impactable_def(d: Def) -> bool {
+    !is_test_kind(d.kind) && d.kind != "field" && d.kind != "variant"
+}
+
+/// Compute the full test-gate plan for `targets`, including:
+/// - selected tests (`blood_test_plan`, plus shortest witness paths when `all_reaching` is true);
+/// - impacted non-test symbols (targets + transitive reverse callers up to depth 64);
+/// - untested impacted non-test symbols (those neither transitively reached by any test/prop over
+///   forward edges nor covered by a sibling Blood test file), ranked by fan-in desc, approx CC desc,
+///   depth asc, path asc, line asc, name asc, capped at `TEST_GATE_UNTESTED_CAP`;
+/// - partial-verdict metadata when untested impacted symbols exist, target resolution matched
+///   multiple symbols (`multi_target_ambiguous`), or an impacted symbol has ambiguous edges.
+pub fn blood_test_gate_plan(idx: Index, targets: Vec<u64>, opts: TestGateOpts) -> TestGatePlan {
+    let all_reaching: bool = opts.all_reaching
+    let multi_target_ambiguous: bool = opts.multi_target_ambiguous
+    let tests: Vec<u64> = Vec.new()
+    let paths: Vec<TestPath> = Vec.new()
+    if all_reaching {
+        let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets.clone())
+        tests = all_tests
+        paths = all_paths
+    } else {
+        tests = blood_test_plan(idx, targets.clone(), false)
+    }
+
+    let n: u64 = idx.defs.len()
+    let dist: Vec<u64> = Vec.filled(n, u64.MAX)
+    let queue: Vec<u64> = Vec.new()
+    for t in targets {
+        if t < n && dist[t] == u64.MAX {
+            dist[t] = 0u64
+            queue.push(t)
+        }
+    }
+    let mut_head: u64 = 0u64
+    let mut_level_end: u64 = queue.len()
+    let mut_d: u64 = 1u64
+    while mut_head < mut_level_end && mut_d <= 64u64 {
+        while mut_head < mut_level_end {
+            let u: u64 = queue[mut_head]
+            mut_head += 1u64
+            for p in idx.in_adj[u] {
+                if p < n && dist[p] == u64.MAX {
+                    dist[p] = mut_d
+                    queue.push(p)
+                }
+            }
+        }
+        mut_level_end = queue.len()
+        mut_d += 1u64
+    }
+
+    let impacted_ids: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if dist[i] != u64.MAX && tg_is_impactable_def(idx.defs[i]) {
+            impacted_ids.push(i)
+        }
+    }
+    let impacted_total: u64 = impacted_ids.len()
+
+    // Forward reachability from every test/prop marks all transitively tested symbols in O(V+E).
+    let covered: Vec<bool> = Vec.filled(n, false)
+    let cstack: Vec<u64> = Vec.new()
+    let test_files: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if is_test_kind(idx.defs[i].kind) {
+            covered[i] = true
+            cstack.push(i)
+            test_files.insert(idx.defs[i].path.clone(), 1u64)
+        }
+    }
+    while cstack.len() > 0u64 {
+        let u: u64 = cstack.pop() ?? 0u64
+        for v in idx.out_adj[u] {
+            if v < n && !covered[v] {
+                covered[v] = true
+                cstack.push(v)
+            }
+        }
+    }
+
+    let untested_ids: Vec<u64> = Vec.new()
+    let has_amb_graph: bool = false
+    for id in impacted_ids {
+        if idx.def_amb.len() > id && idx.def_amb[id] > 0u64 {
+            has_amb_graph = true
+        }
+        if covered[id] { continue }
+        let dpath: str = idx.defs[id].path
+        let sib_covered: bool = false
+        if !bw_is_test_file_path(dpath) {
+            for sp in bw_sibling_test_paths(dpath) {
+                if test_files.lookup_str(sp) is Option.Some(_) {
+                    sib_covered = true
+                    break
+                }
+            }
+        }
+        if !sib_covered {
+            untested_ids.push(id)
+        }
+    }
+
+    let untested_total: u64 = untested_ids.len()
+    let untested: Vec<UntestedRow> = Vec.new()
+    if untested_total > 0u64 {
+        let file_idx: Map<str, u64> = Map.new()
+        for fi in 0..idx.files.len() {
+            file_idx.insert(idx.files[fi].path.clone(), fi)
+        }
+        let pref: Vec<Vec<u64>> = hist_cc_prefix(idx)
+        let ranked: Vec<UntestedSortItem> = Vec.with_capacity(untested_total)
+        for id in untested_ids {
+            let d: Def = idx.defs[id]
+            let fan_in: u64 = idx.in_adj[id].len()
+            let cc: u64 = if file_idx.lookup_str(d.path) is Option.Some(fi) {
+                hist_def_cc(pref[fi].view_of(), d.line, d.end_line)
+            } else {
+                0u64
+            }
+            ranked.push(UntestedSortItem {
+                id,
+                depth: dist[id],
+                fan_in,
+                cc,
+                path: d.path.clone(),
+                line: d.line,
+                name: d.name.clone(),
+            })
+        }
+        ranked.sort()
+        let lim: u64 = if ranked.len() < TEST_GATE_UNTESTED_CAP { ranked.len() } else { TEST_GATE_UNTESTED_CAP }
+        for i in 0..lim {
+            let r: UntestedSortItem = ranked[i]
+            untested.push(UntestedRow { id: r.id, depth: r.depth, fan_in: r.fan_in, cc: r.cc })
+        }
+    }
+
+    let partial: bool = untested_total > 0u64 || multi_target_ambiguous || has_amb_graph
+    let partial_reason: str = if untested_total > 0u64 {
+        "untested-impacted"
+    } else if multi_target_ambiguous {
+        "ambiguous-target"
+    } else if has_amb_graph {
+        "ambiguous-graph"
+    } else {
+        ""
+    }
+
+    TestGatePlan {
+        tests,
+        paths,
+        impacted_total,
+        untested_total,
+        untested,
+        partial,
+        partial_reason,
+    }
+}
+
+/// Exit code precedence for `--test-gate`:
+/// - `4` when reaching tests were selected to run (`plan.tests.len() > 0`);
+/// - `6` (partial verdict) when no tests were selected, yet coverage cannot be certified complete
+///   because untested impacted symbols exist or target/graph resolution is partial/ambiguous;
+/// - `0` when no tests were selected and impacted coverage is clean and unambiguous.
+pub fn blood_test_gate_exit_code(plan: TestGatePlan) -> u8 {
+    if plan.tests.len() > 0u64 { return 4u8 }
+    if plan.partial || plan.untested_total > 0u64 { return 6u8 }
+    0u8
+}
+
 pub fn dead_defs(idx: Index) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
     for i in 0..idx.defs.len() {
