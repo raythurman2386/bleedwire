@@ -3,7 +3,7 @@
 /// bleedwire workspace: pure core (`bleedwire`), host CLI (`bleedwire.host`), MCP stdio service
 /// (`bleedwire.mcp`), and the vendored Blood compiler syntax parser (`blood-syntax`).
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: [
         "src/core",
         "src/host",
