@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host edit-apply I/O safety: symlink refusal (`lstat`), git dirty/untracked target guard
+/// (overridable with `--force`), atomic write with stale-file check, and automatic atomic
+/// rollback when post-apply `--verify` fails.
+namespace bleedwire
+
+/// Options governing host-side edit application, safety guards, and post-apply verification.
+pub struct EditApplyOpts {
+    pub verify: bool,
+    pub verify_mode: str,
+    pub root: str,
+    pub force: bool,
+}
+
+/// Structured outcome of applying (and optionally verifying) a planned edit.
+pub struct EditApplyOutcome {
+    pub ok: bool,
+    pub error: str,
+    pub verify_failed: bool,
+    pub rolled_back: bool,
+}
+
+/// Refuse symlink targets via `lstat` without following links. Missing files return `Option.None`
+/// so the subsequent stale-file check reports `stale-file`.
+pub fn edit_check_symlink(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None
+    }
+    if st_opt is Option.Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            return Option<str>.Some("symlink-target")
+        }
+    }
+    Option<str>.None
+}
+
+/// Check whether `path` is dirty (uncommitted modifications) or untracked inside a git
+/// repository. Returns `Option.None` when not inside a git repo, when `git` is unavailable,
+/// or when the target file is clean.
+pub fn edit_check_git_target(root: str, path: str) -> Option<str> needs { std.sys.Process } {
+    let git_dir: str = if root.len() > 0u64 { root.clone() } else { "." }
+    let repo_opt: Option<str> = git_root(git_dir.clone())
+    let repo_root: str = if repo_opt is Option.Some(rr) {
+        rr
+    } else if git_root(path.clone()) is Option.Some(rr2) {
+        rr2
+    } else {
+        return Option<str>.None
+    }
+    let prefix: str = hist_prefix(git_dir.clone())
+    let rel_opt: Option<str> = hist_repo_relative(git_dir, prefix, path.clone())
+    if rel_opt is Option.None {
+        return Option<str>.None
+    }
+    let rel: str = rel_opt ?? ""
+    if rel.len() == 0u64 {
+        return Option<str>.None
+    }
+    let status_opt: Option<str> = git_output(
+        repo_root,
+        ["status", "--porcelain=v1", "--untracked-files=all", "--", ":(top,literal)${rel}"],
+    )
+    if status_opt is Option.None {
+        return Option<str>.None
+    }
+    let porcelain: str = status_opt ?? ""
+    edit_classify_git_status(porcelain)
+}
+
+/// Atomically write `text` to `path`. Returns `true` on success, `false` on I/O error.
+priv fn edit_write_atomic_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let bytes: [u8] = text
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Apply `r` to disk with safety guards:
+/// 1. Refuse symlink targets (`symlink-target`).
+/// 2. Unless `force`, refuse dirty or untracked targets inside a git repo (`dirty-target` /
+///    `untracked-target`).
+/// 3. Re-read `r.path` and require exact equality with `expected` (`stale-file`), preserving the
+///    original bytes in memory for rollback.
+/// 4. Atomically write `r.new_text` (`write-failed` on I/O error).
+/// 5. When `verify` is enabled, run `verify_written_edit_mode`; on failure, atomically restore
+///    the preserved original bytes and report `verify_failed = true` with `rolled_back`.
+pub fn edit_apply_with_rollback(
+    r: EditResult,
+    expected: str,
+    opts: EditApplyOpts,
+) -> EditApplyOutcome needs { std.sys.Fs, std.sys.Process } {
+    if edit_check_symlink(r.path.clone()) is Option.Some(sym_err) {
+        return EditApplyOutcome { ok: false, error: sym_err, verify_failed: false, rolled_back: false }
+    }
+    if !opts.force {
+        if edit_check_git_target(opts.root.clone(), r.path.clone()) is Option.Some(git_err) {
+            return EditApplyOutcome { ok: false, error: git_err, verify_failed: false, rolled_back: false }
+        }
+    }
+    let current_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(r.path.clone())?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+    }
+    if current_opt is Option.None {
+        return EditApplyOutcome { ok: false, error: "stale-file", verify_failed: false, rolled_back: false }
+    }
+    let original: str = current_opt ?? ""
+    if original != expected {
+        return EditApplyOutcome { ok: false, error: "stale-file", verify_failed: false, rolled_back: false }
+    }
+    if !edit_write_atomic_text(r.path.clone(), r.new_text.clone()) {
+        return EditApplyOutcome { ok: false, error: "write-failed", verify_failed: false, rolled_back: false }
+    }
+    if opts.verify {
+        if !verify_written_edit_mode(r.clone(), opts.verify_mode.clone(), opts.root.clone()) {
+            let restored: bool = edit_write_atomic_text(r.path.clone(), original)
+            return EditApplyOutcome {
+                ok: false,
+                error: "write-verify-failed",
+                verify_failed: true,
+                rolled_back: restored,
+            }
+        }
+    }
+    EditApplyOutcome { ok: true, error: "", verify_failed: false, rolled_back: false }
+}

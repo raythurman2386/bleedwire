@@ -21,7 +21,7 @@ Documentation:
 ```sh
 export BLOOD_CC="$(command -v clang)"   # clang required by the Blood toolchain
 blood check .                            # workspace: all packages, Blood 0.0.30
-BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 214 tests, fresh
+BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching  # 260 tests, fresh
 blood lint bleedwire                     # 0 lint findings (also lint bleedwire.host,
                                          # bleedwire.mcp, blood-syntax, or `blood lint .`)
 mkdir -p target
@@ -34,7 +34,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 # orient / map / task bundles
 ./target/bleedwire [PATH]                            # ranked map (XML, top 200, external/amb/entry)
 ./target/bleedwire [PATH] --top-k=25 [--max-tokens=N] [--offset=N --limit=N]  # bound/paginate any verb
-./target/bleedwire [PATH] --for='TASK WORDS' [--max-tokens=N]  # lexical seeds + weighted PPR
+./target/bleedwire [PATH] --for='TASK WORDS' [--max-tokens=N]  # pure BM25F + name-exact/subtoken+body router
 ./target/bleedwire [PATH] --exemplar='TASK'          # existing code worth imitating
 ./target/bleedwire [PATH] --pack-task='TASK' [--max-bytes=N]   # quota-governed bundle v2 (16000)
 ./target/bleedwire [PATH] --outline | --tree | --skeleton
@@ -59,10 +59,10 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire [PATH] --graph-query='callers(NAME)'
 
 # tests / quality / analysis
-./target/bleedwire [PATH] --test-gate=NAME [--all-reaching]    # Blood-aligned planner (exit 4)
+./target/bleedwire [PATH] --test-gate[=NAME|@changed] [--all-reaching]  # Blood planner + untested obligation (exit 4/6)
 ./target/bleedwire [PATH] --dead-code
 ./target/bleedwire [PATH] --metrics
-./target/bleedwire [PATH] --quality-panel
+./target/bleedwire [PATH] --quality-panel [--quality-preset=strict|default|lenient] [--quality-cut=N]
 ./target/bleedwire [PATH] --deps | --external-surface
 ./target/bleedwire [PATH] --clones[=N] | --slice='FUNC VAR'
 ./target/bleedwire [PATH] --arch=FILE                # layering gate (exit 2 on violations)
@@ -76,7 +76,7 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire [PATH] --pr-context=BASE          # invalid/option-like BASE -> invalid-base
 ./target/bleedwire [PATH] --quality-snapshot=FILE
 ./target/bleedwire [PATH] --situ[=FILE]             # working-tree changed files/defs/callers/tests/risk
-./target/bleedwire [PATH] --quality-delta[=FILE|REV] # snapshot file or git baseline; exit 2 on debt
+./target/bleedwire [PATH] --quality-delta[=FILE|REV] [--quality-ack[=REASON]]  # snapshot/git baseline + acks; exit 2 on debt
 ./target/bleedwire [PATH] --edit-check=NAME                # arity + HEAD contract surface
 ./target/bleedwire [PATH] --edit-check-strong=NAME
 ./target/bleedwire [PATH] --edit-safety=NAME
@@ -92,16 +92,19 @@ blood build bleedwire.main --release --opt 3 --lto full -o target/bleedwire
 ./target/bleedwire PATH --exclude=SUBSTR             # repeatable path/dir exclusion
 ./target/bleedwire PATH --no-cache | --cache=DIR | --cache-stats | --cache-prune
 ./target/bleedwire PATH --cache-max-bytes=N | --cache-max-entries=N
-./target/bleedwire PATH --max-file-size=N --no-ignore
+./target/bleedwire PATH --max-file-size=N --max-memory=N --no-ignore --no-config
+./target/bleedwire --help-task='QUESTION' | --wrap[=claude|codex|opencode|cursor|generic|list]
 ./target/bleedwire --help | --version
 ```
 
 ## Exit codes
 
 `0` answer; `1` refusal / no match / input or git error / invalid `--pr-context` base /
-`parse-rejected` edit; `2` unknown flag, bad `--batch`/`--cache` usage, `--quality-delta` debt, or
-`--arch` violation; `3` `--max-tokens` shaped output withheld rows or exceeded its ceiling for any verb;
-`4` `--test-gate` found tests to run.
+`parse-rejected` edit; `2` unknown flag, bad `--batch`/`--cache`/`--max-memory` usage,
+`--quality-delta` debt, or `--arch` violation; `3` `--max-tokens` shaped output withheld rows or
+exceeded its ceiling for any verb; `4` `--test-gate` found tests to run; `5` `--max-memory`
+budget exceeded (`memory-limit-exceeded`); `6` `--test-gate` partial verdict (no tests found, but
+`untested > 0`, ambiguous target/graph, or changed file with no indexed definitions).
 
 Batch mode uses `1` for any errored line (unknown verb, missing definition, or `arch` gate) else
 `4` if any `test-gate` line found tests, else `0`.
@@ -117,20 +120,26 @@ Batch mode uses `1` for any errored line (unknown verb, missing definition, or `
 - **Manifests:** `package.blood` and `workspace.blood` are data, not symbols. `Package` fields
   (`name`, `entry`, `src`, `deps`, `test_deps`) and `Workspace.members` drive package/workspace
   ownership tiers, external-call classification, and map `entry='1'` markers.
-- **Resolution and graph:** qualified callee paths (`b.lib.f`, `Type.method`) are matched
-  against namespace/package-qualified candidate names before tiering, so cross-package calls in
-  an indexed workspace resolve to the named package even when another package defines the same
-  symbol name; a dotted callee that matches no candidate is classified external/unresolved
-  rather than falling back to a same-name local definition. Otherwise tiered heuristic
-  resolution (same file → namespace → owner type → package/workspace → all, capped at 16 with
-  `capped=`), edge provenance (`call`, `dot`,
-  `final-segment`, `impl`, `split`) and 1/fan-out weighting into weighted PageRank, `amb='K'`
-  ambiguity counts per symbol, and an `external` vs `internal/unresolved` split.
-- **Cache:** per-file content-hash (BLAKE3) parse cache, enabled by default when a cache root is
-  resolvable (`BLEEDWIRE_CACHE_DIR` → `XDG_CACHE_HOME/bleedwire` → `HOME/.cache/bleedwire`),
-  disable with `--no-cache` or `BLEEDWIRE_NO_CACHE`, override with `--cache=DIR`; `--cache-stats`
-  prints hit/miss/store/load-error counters to stderr. Cache output is byte-identical to
-  uncached; corrupt entries self-heal. See [docs/CONFIG.md](docs/CONFIG.md).
+- **Resolution and graph:** AST-assisted receiver/return/field/`Self` hints, synthesized `@derive`
+  impls (`generated=1`), and cross-package `priv` visibility enforcement. Qualified callee paths
+  (`b.lib.f`, `Type.method`) are matched against namespace/package-qualified candidate names before
+  tiering, so cross-package calls in an indexed workspace resolve to the named package even when
+  another package defines the same symbol name; a dotted callee that matches no candidate is
+  classified external/unresolved rather than falling back to a same-name local definition.
+  Otherwise tiered resolution (same file → namespace → owner type → package/workspace → all,
+  capped at 16 with `capped=`), edge provenance (`call`, `dot`, `final-segment`, `impl`, `split`)
+  and 1/fan-out weighting into weighted PageRank (default map), `amb='K'` ambiguity counts per
+  symbol, and an `external` vs `internal/unresolved` split. `--for` uses pure lexical Okapi BM25F
+  (`k1=1.5`, `b=0.75`) with camelCase/snake_case subtoken splitting and `name-exact` vs
+  `subtoken+body` routing (not fused with PageRank).
+- **Cache and parallelism:** two-tier BLAKE3 cache enabled by default when a cache root is
+  resolvable (`BLEEDWIRE_CACHE_DIR` → `XDG_CACHE_HOME/bleedwire` → `HOME/.cache/bleedwire`):
+  Tier 1 corpus manifest/graph cache (`<root>/v1/graph/...gcache`, bit-exact `f64`) and Tier 2
+  per-file parse cache (`<root>/v1/parse/...cache`, mode `exact-first+m0-fallback/v4`), with
+  parallel deterministic parsing via `std.tasks.par_map` (`PoolTasks`). Disable with `--no-cache`
+  or `BLEEDWIRE_NO_CACHE`, override with `--cache=DIR`; `--cache-stats` prints counters to stderr.
+  Cache output is byte-identical to uncached; corrupt entries self-heal. See
+  [docs/CONFIG.md](docs/CONFIG.md).
 - **Map disclosure:** `<r schema='bleedwire.map/v1' ... unresolved='N' external='N' ambiguous='N'
   capped='N'>`; rows carry `entry='1'` for manifest entry definitions and `amb='K'` for
   ambiguous fan-out. JSON mirrors this (`external`, `entry:true`, `amb`).
@@ -140,7 +149,7 @@ Batch mode uses `1` for any errored line (unknown verb, missing definition, or `
 The repository is a Blood workspace (`workspace.blood`, `toolchain: "0.0.30"`) with four
 packages and a one-way dependency DAG:
 `blood-syntax` (vendored, `caps: []`) ← `bleedwire` core (`caps: []`) ←
-`bleedwire.mcp` (`caps: [.Stdio]`) ← `bleedwire.host` (`caps: [.Fs, .Stdio, .Env, .Process]`,
+`bleedwire.mcp` (`caps: [.Stdio]`) ← `bleedwire.host` (`caps: [.Fs, .Stdio, .Env, .Process, .Scheduler]`,
 entry `bleedwire.main`). The host and MCP packages share namespace `bleedwire` with core so the
 public CLI/API surface and `bleedwire.main` entry stay stable, while capability and visibility
 boundaries stay per package. Every package uses the default automatic test batch (sibling
@@ -179,22 +188,24 @@ isolate pure/host/MCP tests and there is no build cycle.
 | `src/mcp/{server,schema,tools}_tests.blood` | 3 MCP test files (20 tests; pure dispatch + `Stdio.Capture` loop tests) |
 | `vendor/blood-syntax/package.blood` | `blood-syntax`: vendored MIT parser subset, `caps: []`, no deps; shims + `LICENSE.blood.txt` + `README.md` |
 
-The application source tree under `src/` holds 47 modules, 31 test files (153 pure-core,
-41 host, 20 MCP tests), and 3 package manifests; `vendor/blood-syntax/` holds 28 copied parser files, 2 shims, its manifest, license,
+The application source tree under `src/` holds 51 modules, 35 test files (186 pure-core,
+54 host, 20 MCP tests = 260 total), and 3 package manifests; `vendor/blood-syntax/` holds 28 copied parser files, 2 shims, its manifest, license,
 and patch notes. Self-dogfood indexes `src` (the vendor package lives outside `src`), so
 `bleedwire src --exclude=vendor/blood-syntax` is equivalent to `bleedwire src`; the exclude
 remains harmless and explicit if the vendor path is ever mounted under `src`.
 
 ## Limits (disclosed)
 
-- **Resolution is heuristic.** No full type inference, no cross-package visibility enforcement,
-  and no compiler K2 store / typed resolver. `external` vs `unresolved` is a qualifier/builtin/
+- **Resolution is AST-assisted heuristic.** Uses exact-parser param/`let`/field/return/`Self`
+  hints, synthesized `@derive` impls, and cross-package `priv` enforcement, but no full Hindley-
+  Milner type inference or compiler K2 store. `external` vs `unresolved` is a qualifier/builtin/
   manifest-dependency heuristic; `--external-surface` is a call/dot-name floor.
-- **Cache is per-file parse only.** Keyed by format version + parser mode + path + source
-  content; manifests are never parse-cached; no graph/manifest cache or parallel parse/read.
-  `--cache-prune` removes `<root>/v1`; `--cache-max-bytes=N`/`--cache-max-entries=N` evict the
-  oldest-mtime entries first (path tie-break) after loading and report `evicted=`. `.gitignore`
-  and `.ignore` are honored (`--no-ignore` disables) and `--max-file-size` bounds source size.
+- **Cache and memory:** Tier 1 corpus graph cache (`v1/graph`) + Tier 2 per-file parse cache
+  (`v1/parse`, mode `exact-first+m0-fallback/v4`) with parallel `std.tasks.par_map` on misses.
+  `--cache-prune` removes `<root>/v1`; `--cache-max-bytes=N`/`--cache-max-entries=N` evict
+  oldest-mtime entries first (path tie-break) and report `evicted=`. `.gitignore`/`.ignore`
+  (`--no-ignore`), `--max-file-size`, `--max-memory` (exit `5`), and `.bleedwirerc` (`--no-config`)
+  bound crawl and memory.
 - **Git history caps:** last 500 commits for churn/hotspots, last 300 for co-change; `.`,
   subdirectory, and absolute roots convert history paths to indexed/repo spellings. `--pr-context`
   rejects an empty or leading-`-` base (`invalid-base`).
@@ -208,9 +219,10 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   with the exact parser (`parse-rejected` refuses with a diff preview). `--edit-check` adds
   call-site arity facts (`arity_checked`, `checked`, `incompatible`, `unread`) and, when git
   is available, HEAD contract comparison (`head_status`, `base_params`, `base_vis`,
-  `base_rev='HEAD'`). `--apply` re-reads the file (`stale-file` refuses) and writes atomically
-  without a backup; `--verify[=parse|check|test|all]` gates post-write content/parse and
-  optional `blood check`/`blood test` (`write-verify-failed`, no rollback).
+  `base_rev='HEAD'`). `--apply` refuses symlink targets (`symlink-target`), refuses dirty/untracked
+  git targets unless `--force`, re-reads the file (`stale-file` refuses), writes atomically, and
+  rolls back to the original content if `--verify[=parse|check|test|all]` fails
+  (`write-verify-failed`).
 - **`--max-tokens` and `--offset`/`--limit` work across verbs.** Treating each verb's primary
   XML/JSON row array (or top-level elements) as rows, they omit or select whole rows and add
   `est_tokens`/`max_tokens`/`fit_bytes`/`shown`/`withheld`/`total`/`over_ceiling` plus
@@ -224,5 +236,6 @@ remains harmless and explicit if the vendor path is ever mounted under `src`.
   pagination and every tool accepts `offset`/`limit`/`max_tokens`; tools carry `readOnlyHint`
   and integer schemas. No HTTP transport or resources/prompts/logging.
 - **quality-delta** compares only against this tool's deterministic snapshot format (v1).
-- **Tests/behavior:** 214 tests pass with Blood 0.0.30 across 31 test files (`blood lint .` or
-  each package name reports 0 findings).
+- **Tests/behavior:** 260 tests pass with Blood 0.0.30 across 35 test files (`blood lint .` or
+  each package name reports 0 findings); held-out Blood evals (`scripts/eval.sh`) and benchmark
+  gates (`scripts/bench.sh`) pass.

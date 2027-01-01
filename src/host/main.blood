@@ -8,12 +8,23 @@ pub const VERSION: str = "bleedwire 0.1.0"
 priv fn run_cli_early(o: Opts) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "help" { return Option<u8>.Some(write_stdout(usage_text())) }
     if o.mode == "version" { return Option<u8>.Some(write_stdout("${VERSION}\n")) }
+    if o.mode == "help-task" {
+        let out: str = if o.json { help_task_json(o.root, o.query) } else { help_task_xml(o.root, o.query) }
+        return Option<u8>.Some(emit_out(out, o, 0u8))
+    }
+    if o.mode == "wrap" {
+        let out: str = if o.json { wrap_json(o.query) } else { wrap_xml(o.query) }
+        let base: u8 = if wrap_is_known(o.query) { 0u8 } else { 1u8 }
+        return Option<u8>.Some(emit_out(out, o, base))
+    }
     if o.mode == "bad" { return Option<u8>.Some(2u8) }
     Option<u8>.None
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    run_cli_with_cache(args, Option<str>.None)
+    provide { std.tasks.Tasks.Deterministic } {
+        run_cli_with_cache(args, Option<str>.None)
+    }
 }
 
 priv fn emit_cache_stats(stats: CacheStats, enabled: bool) needs { std.sys.Stdio } {
@@ -21,17 +32,37 @@ priv fn emit_cache_stats(stats: CacheStats, enabled: bool) needs { std.sys.Stdio
     eprint("bleedwire: cache enabled=${en} hits=${stats.hits} misses=${stats.misses} stores=${stats.stores} load_errors=${stats.load_errors} evicted=${stats.evicted}")
 }
 
-priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let o: Opts = parse_opts(args)
     if run_cli_early(o) is Option.Some(code) { return code }
+    if !o.no_config {
+        let rc_path: str = bleedwirerc_path(o.root)
+        if read_text_opt(rc_path) is Option.Some(rc_text) {
+            let rc: RcConfig = parse_bleedwirerc(rc_text)
+            apply_rc_config(mut o, rc)
+        }
+    }
     let cache_opt: Option<str> = if o.no_cache { Option<str>.None }
         else if o.cache_dir.len() > 0u64 { Option<str>.Some(o.cache_dir.clone()) }
         else { default_cache }
     if o.cache_prune { return run_cache_prune(o, cache_opt) }
     let cache_enabled: bool = cache_opt is Option.Some(_)
-    let (loaded_opt, stats) = load_index_report_cached_opts(o.root, o.excludes.clone(), o.max_file_size, o.no_ignore, cache_opt, cache_stats_empty(), o.cache_max_bytes, o.cache_max_entries)
+    let (outcome, stats) = load_index_report_cached_opts(o.root, o.excludes.clone(), o.max_file_size, o.max_memory, o.no_ignore, cache_opt, cache_stats_empty(), o.cache_max_bytes, o.cache_max_entries)
     if o.cache_stats { emit_cache_stats(stats, cache_enabled) }
-    let .Some(loaded) = loaded_opt else { return 1u8 }
+    let loaded: LoadReport = match outcome {
+        LoadOutcome.Ok { report } => report,
+        LoadOutcome.Empty => return 1u8,
+        LoadOutcome.MemoryExceeded { used_bytes, limit_bytes, source } => {
+            let msg: str = if o.json {
+                memory_limit_json(used_bytes, limit_bytes, source)
+            } else {
+                memory_limit_xml(used_bytes, limit_bytes, source)
+            }
+            let _ = write_stdout(msg)
+            eprint("bleedwire: memory-limit-exceeded (used=${used_bytes} limit=${limit_bytes} source=${source})")
+            return 5u8
+        }
+    }
     let LoadReport { idx, skipped } = loaded
     if o.mode == "skipped" {
         let out: str = if o.json { skipped_json(skipped) } else { skipped_xml(skipped) }
@@ -51,7 +82,7 @@ priv fn run_cli_with_cache(args: Vec<str>, default_cache: Option<str>) -> u8 nee
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
         let default_cache: Option<str> = if cache_disabled_by_env() {
             Option<str>.None

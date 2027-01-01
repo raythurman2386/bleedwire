@@ -93,8 +93,8 @@ metadata and omits rows whole. Error results are never shaped. The same renderer
 are used, so XML/JSON answers match the CLI for the same verb and parameters, with these
 differences:
 
-- `bleedwire_test_gate` now uses the CLI Blood planner and supports `all_reaching` with
-  witness `hops`/`path`; batch `test-gate` still uses legacy transitive reachability.
+- `bleedwire_test_gate` uses the CLI Blood planner (`blood_test_plan` / `blood_test_gate_plan`)
+  and supports `all_reaching` with witness `hops`/`path` (matching CLI and `--batch`).
 - `bleedwire_edit_check_strong` and `bleedwire_edit_safety` target the **first** match;
   the CLI loops over every match.
 - `bleedwire_explain_rank` defaults `top_k` to 10 (matching CLI); `bleedwire_detail` on a

@@ -109,5 +109,110 @@ test "main: run-trace and verify flags parse and appear in usage" {
         assert u.contains("--verify")
         assert u.contains("--offset=") && u.contains("--limit=")
         assert u.contains("--cache-max-bytes=") && u.contains("--cache-max-entries=")
+        assert u.contains("--help-task=") && u.contains("--wrap=") && u.contains("--no-config")
+    }
+}
+
+test "main: ergonomics flags parse and rc precedence respects explicit CLI overrides" {
+    provide { std.sys.Stdio.Capture } {
+        let ht: Opts = parse_opts(["--help-task=find who calls foo"])
+        assert ht.mode == "help-task" && ht.query == "find who calls foo"
+        assert parse_opts(["--help-task"]).mode == "bad"
+
+        let w1: Opts = parse_opts(["--wrap=claude"])
+        assert w1.mode == "wrap" && w1.query == "claude"
+        let w2: Opts = parse_opts(["--wrap", "codex", "--json"])
+        assert w2.mode == "wrap" && w2.query == "codex" && w2.json
+        let w3: Opts = parse_opts(["--wrap"])
+        assert w3.mode == "wrap" && w3.query == "list"
+        let w4: Opts = parse_opts(["--wrap", "--json"])
+        assert w4.mode == "wrap" && w4.query == "list" && w4.json
+
+        assert parse_opts(["--no-config"]).no_config
+        assert !parse_opts(["."]).no_config
+
+        // .bleedwirerc defaults apply when CLI flags are omitted
+        let rc: RcConfig = parse_bleedwirerc("exclude=vendor\ntop-k=25\nmax-tokens=1200\nmax-file-size=8192\nno-ignore=true\nno-cache=true\nquality-preset=strict\nquality-cut=4\n")
+        let o_default: Opts = parse_opts(["."])
+        apply_rc_config(mut o_default, rc.clone())
+        assert o_default.excludes.len() == 1u64 && o_default.excludes[0] == "vendor"
+        assert o_default.top_k == 25u64 && o_default.max_tokens == 1200u64 && o_default.max_file_size == 8192u64
+        assert o_default.no_ignore && o_default.no_cache
+        assert o_default.quality_preset == "strict" && o_default.quality_cut == 4u64
+
+        // Explicit CLI flags ALWAYS override .bleedwirerc, even when set to default values
+        let o_override: Opts = parse_opts([".", "--top-k=200", "--max-tokens=500", "--quality-preset=default", "--quality-cut=2", "--exclude=target"])
+        apply_rc_config(mut o_override, rc)
+        assert o_override.top_k == 200u64
+        assert o_override.max_tokens == 500u64
+        assert o_override.quality_preset == "default"
+        assert o_override.quality_cut == 2u64
+        assert o_override.excludes.len() == 2u64 && o_override.excludes[0] == "vendor" && o_override.excludes[1] == "target"
+    }
+}
+
+test "main: run_cli handles help-task, wrap without indexing, and .bleedwirerc with --no-config" {
+    // --help-task and --wrap require zero repo indexing (succeed even in an empty workspace)
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        let rc1: u8 = run_cli([".", "--help-task=find who calls rankGraphTeleport"])
+        assert rc1 == 0u8
+        let out1: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out1.contains("intent='symbol-callers'") && out1.contains("--callers=&apos;rankGraphTeleport&apos;")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2: u8 = run_cli([".", "--help-task=find dead code", "--json"])
+        assert rc2 == 0u8
+        let out2: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out2.contains("\"intent\":\"dead-code\"") && out2.contains("--dead-code")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3: u8 = run_cli(["--wrap=claude"])
+        assert rc3 == 0u8
+        let out3: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out3.contains("agent='claude'") && out3.contains("CLAUDE.md")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc4: u8 = run_cli(["--wrap=list", "--json"])
+        assert rc4 == 0u8
+        let out4: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out4.contains("\"count\":5")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc5: u8 = run_cli(["--wrap=nonexistent"])
+        assert rc5 == 1u8
+        let out5: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out5.contains("error='unknown-agent'")
+    }
+
+    // .bleedwirerc in workspace root applies excludes and top-k; --no-config bypasses it; CLI overrides it
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("generated")?
+        std.sys.write_text("keep.blood", "pub fn keep_a() -> u64 { 1u64 }\npub fn keep_b() -> u64 { keep_a() }\n")?
+        std.sys.write_text("generated/skip.blood", "pub fn skipped_fn() -> u64 { 2u64 }\n")?
+        std.sys.write_text(".bleedwirerc", "# project config\nexclude=generated\ntop-k=1\n")?
+
+        let rc_rc: u8 = run_cli(["."])
+        assert rc_rc == 0u8
+        let out_rc: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_rc.contains("files='1'")
+        assert !out_rc.contains("skipped_fn")
+        assert out_rc.contains("keep_a") != out_rc.contains("keep_b")
+
+        // Explicit CLI --top-k overrides .bleedwirerc's top-k=1
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_cli: u8 = run_cli([".", "--top-k=10"])
+        assert rc_cli == 0u8
+        let out_cli: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_cli.contains("files='1'")
+        assert !out_cli.contains("skipped_fn")
+        assert out_cli.contains("keep_a") && out_cli.contains("keep_b")
+
+        // --no-config bypasses .bleedwirerc completely (vendor/skip.blood is included and all 3 shown)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_nc: u8 = run_cli([".", "--no-config"])
+        assert rc_nc == 0u8
+        let out_nc: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_nc.contains("files='2'")
+        assert out_nc.contains("skipped_fn") && out_nc.contains("keep_a") && out_nc.contains("keep_b")
     }
 }

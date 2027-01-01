@@ -17,7 +17,7 @@
 namespace bleedwire
 
 pub const CACHE_FORMAT_VERSION: u64 = 1u64
-pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback/v3"
+pub const CACHE_PARSER_MODE: str = "exact-first+m0-fallback/v4"
 pub const CACHE_MAGIC: str = "bleedwire.parse-cache/v1\n"
 
 priv const CACHE_KEY_TAG: str = "bleedwire.parse-cache-key/v1"
@@ -160,6 +160,8 @@ pub fn encode_parsed(p: Parsed) -> str {
         for a in d.attrs {
             enc_str(mut out, a)
         }
+        enc_str(mut out, d.ret_type)
+        enc_bool(mut out, d.generated)
     }
     enc_u64(mut out, p.refs.len())
     for r in p.refs {
@@ -265,6 +267,8 @@ priv fn decode_body(mut c: Cur) -> Parsed fails { std.Malformed } {
         for _ in 0..na {
             attrs.push(dec_str(mut c)?)
         }
+        let ret_type: str = dec_str(mut c)?
+        let generated: bool = dec_bool(mut c)?
         defs.push(Def {
             name,
             final_name,
@@ -282,6 +286,8 @@ priv fn decode_body(mut c: Cur) -> Parsed fails { std.Malformed } {
             span_lo,
             span_hi,
             attrs,
+            ret_type,
+            generated,
         })
     }
     let nr: u64 = dec_count(mut c)?

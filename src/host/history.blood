@@ -1043,7 +1043,7 @@ pub fn pr_context_xml(idx: Index, root: str, base: str) -> str needs { std.sys.P
         let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
         caller_counts.insert(cp2, prev + 1u64)
     }
-    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let tests: Vec<u64> = blood_test_plan(idx, targets.clone(), false)
     let out: str = ""
     out.push("<pr-context base='${xml_escape(base)}' root='${xml_escape(root)}' changed_file_count='${changed.len()}' changed_defs='${targets.len()}' callers='${outside_callers.len()}' tests='${tests.len()}' counts_floor='1' risk_rule='churn&gt;=${HIST_RISK_CHURN}|commits&gt;=${HIST_RISK_COMMITS}|callers&gt;=${HIST_RISK_CALLERS}'>\n")
     for i in 0..changed.len() {
@@ -1141,7 +1141,7 @@ pub fn pr_context_json(idx: Index, root: str, base: str) -> str needs { std.sys.
         let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
         caller_counts.insert(cp2, prev + 1u64)
     }
-    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let tests: Vec<u64> = blood_test_plan(idx, targets.clone(), false)
     let out: str = "{\"schema\":\"bleedwire.pr-context/v1\",\"base\":${json_escape(base)},\"root\":${json_escape(root)},\"changed_file_count\":${changed.len()},\"changed_defs\":${targets.len()},\"callers\":${outside_callers.len()},\"tests\":${tests.len()},\"risk_rule\":\"churn>=${HIST_RISK_CHURN}|commits>=${HIST_RISK_COMMITS}|callers>=${HIST_RISK_CALLERS}\",\"files\":["
     for i in 0..changed.len() {
         if i > 0u64 {
@@ -1281,7 +1281,7 @@ priv fn hist_situ_data(idx: Index, root: str, filter: str) -> (Option<HistSituDa
         let prev: u64 = caller_counts.lookup_str(cp2) ?? 0u64
         caller_counts.insert(cp2, prev + 1u64)
     }
-    let tests: Vec<u64> = reaching_tests(idx, targets.clone())
+    let tests: Vec<u64> = blood_test_plan(idx, targets.clone(), false)
     let risky: u64 = 0u64
     for i in 0..changed.len() {
         let p: str = changed[i].clone()

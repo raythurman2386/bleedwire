@@ -1,0 +1,272 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Host edit-apply I/O safety tests: MemFs rollback on verify failure, symlink refusal,
+/// git dirty/untracked target guards, `--force` override, non-git passthrough, and real
+/// compiler `--verify=check`/`--verify=test` rollback in a temporary git repository.
+namespace bleedwire
+
+priv fn edit_io_make_symlink(target: str, link_path: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    cmd.args = ["-s", target.clone(), link_path.clone()]
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Output>.None
+    }
+    if out_opt is Option.Some(o) {
+        return o.status == (std.sys.Exit.Code { code: 0u8 })
+    }
+    false
+}
+
+test "edit-io: MemFs rollback restores original bytes on --verify=parse failure" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let orig: str = "pub fn ok() -> u64 { 1u64 }\n"
+        let broken: str = "pub fn ok( -> u64 {\n"
+        std.sys.write_text("a.blood", orig.clone())?
+        let r_bad: EditResult = EditResult {
+            path: "a.blood",
+            start_line: 1u64,
+            end_line: 1u64,
+            old_lines: 1u64,
+            new_lines: 1u64,
+            new_text: broken.clone(),
+        }
+        let opts: EditApplyOpts = EditApplyOpts { verify: true, verify_mode: "parse", root: ".", force: false }
+        let res: EditApplyOutcome = edit_apply_with_rollback(r_bad, orig.clone(), opts.clone())
+        assert !res.ok
+        assert res.verify_failed
+        assert res.rolled_back
+        assert res.error == "write-verify-failed"
+        let on_disk: str = std.sys.Fs.read_text("a.blood") ?? ""
+        assert on_disk == orig
+
+        // Stale file is refused before writing.
+        let r_stale: EditResult = EditResult {
+            path: "a.blood",
+            start_line: 1u64,
+            end_line: 1u64,
+            old_lines: 1u64,
+            new_lines: 1u64,
+            new_text: "pub fn ok() -> u64 { 2u64 }\n",
+        }
+        let stale_res: EditApplyOutcome = edit_apply_with_rollback(r_stale.clone(), "different\n", opts.clone())
+        assert !stale_res.ok && !stale_res.verify_failed && stale_res.error == "stale-file"
+        assert (std.sys.Fs.read_text("a.blood") ?? "") == orig
+
+        // Valid edit with verify=parse succeeds and persists new bytes.
+        let good_res: EditApplyOutcome = edit_apply_with_rollback(r_stale, orig, opts)
+        assert good_res.ok && !good_res.verify_failed && !good_res.rolled_back
+        assert (std.sys.Fs.read_text("a.blood") ?? "") == "pub fn ok() -> u64 { 2u64 }\n"
+    }
+}
+
+test "edit-io: symlink target is refused via lstat without modifying symlink or target" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-edit-sym")
+        let root: str = "/tmp/bleedwire-edit-sym-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        let real_path: str = "${root}/real.blood"
+        let link_path: str = "${root}/link.blood"
+        let orig: str = "pub fn target() -> u64 { 1u64 }\n"
+        std.sys.write_text(real_path.clone(), orig.clone())?
+        assert edit_io_make_symlink(real_path.clone(), link_path.clone())
+        assert (edit_check_symlink(link_path.clone()) ?? "") == "symlink-target"
+        assert edit_check_symlink(real_path.clone()) is Option.None
+
+        let idx: Index = build([SourceFile { path: link_path.clone(), text: orig.clone() }])
+        std.sys.Stdio.Capture.feed_text("pub fn target() -> u64 { 9u64 }\n")
+        let o: Opts = parse_opts([root.clone(), "--replace-symbol-body=target", "--edit-payload=-", "--apply"])
+        let rc: u8 = run_target_mode(idx.clone(), o)
+        assert rc == 1u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out == "<edit error='symlink-target'/>\n"
+
+        // Even with --force and --json, symlink targets remain refused.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn target() -> u64 { 9u64 }\n")
+        let oj: Opts = parse_opts([root.clone(), "--replace-symbol-body=target", "--edit-payload=-", "--apply", "--force", "--json"])
+        let rcj: u8 = run_target_mode(idx, oj)
+        assert rcj == 1u8
+        let outj: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert outj == "{\"error\":\"symlink-target\"}\n"
+
+        // Both the symlink itself and its underlying file are untouched.
+        let st: std.sys.Stat = std.sys.Fs.lstat(link_path)?
+        assert st.kind is std.sys.FileKind.Symlink
+        assert (std.sys.Fs.read_text(real_path) ?? "") == orig
+    }
+}
+
+test "edit-io: git dirty and untracked guards refuse without --force and allow with --force" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-edit-git")
+        let root: str = "/tmp/bleedwire-edit-git-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        let tracked_path: str = "${root}/src/a.blood"
+        let untracked_path: str = "${root}/src/new.blood"
+        let base_a: str = "pub fn alpha() -> u64 { 1u64 }\n"
+        std.sys.write_text(tracked_path.clone(), base_a.clone())?
+        assert git_output(root.clone(), ["init", "-q"]) is Option.Some(_)
+        assert git_output(root.clone(), ["add", "."]) is Option.Some(_)
+        assert git_output(root.clone(), ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "init"]) is Option.Some(_)
+
+        // 1. Untracked file is refused without --force (XML + JSON).
+        let base_new: str = "pub fn fresh() -> u64 { 10u64 }\n"
+        std.sys.write_text(untracked_path.clone(), base_new.clone())?
+        let idx_new: Index = build([SourceFile { path: untracked_path.clone(), text: base_new.clone() }])
+        std.sys.Stdio.Capture.feed_text("pub fn fresh() -> u64 { 20u64 }\n")
+        let rc_u: u8 = run_target_mode(idx_new.clone(), parse_opts([root.clone(), "--replace-symbol-body=fresh", "--edit-payload=-", "--apply"]))
+        assert rc_u == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "<edit error='untracked-target'/>\n"
+        assert (std.sys.Fs.read_text(untracked_path.clone()) ?? "") == base_new
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn fresh() -> u64 { 20u64 }\n")
+        let rc_uj: u8 = run_target_mode(idx_new.clone(), parse_opts([root.clone(), "--replace-symbol-body=fresh", "--edit-payload=-", "--apply", "--json"]))
+        assert rc_uj == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "{\"error\":\"untracked-target\"}\n"
+
+        // --force overrides untracked-target guard.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn fresh() -> u64 { 20u64 }\n")
+        let rc_uf: u8 = run_target_mode(idx_new, parse_opts([root.clone(), "--replace-symbol-body=fresh", "--edit-payload=-", "--apply", "--force"]))
+        assert rc_uf == 0u8
+        assert (std.sys.Fs.read_text(untracked_path) ?? "").contains("20u64")
+
+        // 2. Dirty tracked file (unstaged modification) is refused without --force.
+        let dirty_a: str = "pub fn alpha() -> u64 { 2u64 }\n"
+        std.sys.write_text(tracked_path.clone(), dirty_a.clone())?
+        let idx_dirty: Index = build([SourceFile { path: tracked_path.clone(), text: dirty_a.clone() }])
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn alpha() -> u64 { 3u64 }\n")
+        let rc_d: u8 = run_target_mode(idx_dirty.clone(), parse_opts([root.clone(), "--replace-symbol-body=alpha", "--edit-payload=-", "--apply"]))
+        assert rc_d == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "<edit error='dirty-target'/>\n"
+        assert (std.sys.Fs.read_text(tracked_path.clone()) ?? "") == dirty_a
+
+        // 3. Staged modification is also refused as dirty-target.
+        assert git_output(root.clone(), ["add", "src/a.blood"]) is Option.Some(_)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn alpha() -> u64 { 3u64 }\n")
+        let rc_s: u8 = run_target_mode(idx_dirty.clone(), parse_opts([root.clone(), "--replace-symbol-body=alpha", "--edit-payload=-", "--apply", "--json"]))
+        assert rc_s == 1u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "{\"error\":\"dirty-target\"}\n"
+
+        // --force overrides dirty-target guard.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn alpha() -> u64 { 3u64 }\n")
+        let rc_df: u8 = run_target_mode(idx_dirty, parse_opts([root.clone(), "--replace-symbol-body=alpha", "--edit-payload=-", "--apply", "--force"]))
+        assert rc_df == 0u8
+        assert (std.sys.Fs.read_text(tracked_path.clone()) ?? "").contains("3u64")
+
+        // 4. Clean tracked file succeeds without --force.
+        assert git_output(root.clone(), ["add", "src/a.blood"]) is Option.Some(_)
+        assert git_output(root.clone(), ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "clean"]) is Option.Some(_)
+        let clean_a: str = std.sys.Fs.read_text(tracked_path.clone()) ?? ""
+        let idx_clean: Index = build([SourceFile { path: tracked_path.clone(), text: clean_a }])
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn alpha() -> u64 { 4u64 }\n")
+        let rc_c: u8 = run_target_mode(idx_clean, parse_opts([root.clone(), "--replace-symbol-body=alpha", "--edit-payload=-", "--apply"]))
+        assert rc_c == 0u8
+        assert (std.sys.Fs.read_text(tracked_path) ?? "").contains("4u64")
+    }
+}
+
+test "edit-io: non-git directory is not blocked by git target guard" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-edit-nogit")
+        let root: str = "/tmp/bleedwire-edit-nogit-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        let path: str = "${root}/a.blood"
+        let orig: str = "pub fn solo() -> u64 { 1u64 }\n"
+        std.sys.write_text(path.clone(), orig.clone())?
+        let idx: Index = build([SourceFile { path: path.clone(), text: orig }])
+        std.sys.Stdio.Capture.feed_text("pub fn solo() -> u64 { 5u64 }\n")
+        let rc: u8 = run_target_mode(idx, parse_opts([root.clone(), "--replace-symbol-body=solo", "--edit-payload=-", "--apply"]))
+        assert rc == 0u8
+        assert (std.sys.Fs.read_text(path) ?? "").contains("5u64")
+    }
+}
+
+test "edit-io: --apply --verify=check and --verify=test automatically roll back on failure" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-edit-rb")
+        let root: str = "/tmp/bleedwire-edit-rb-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer {
+            std.sys.Fs.remove_tree(root.clone()) ?? ()
+        }
+        std.sys.write_text(
+            "${root}/package.blood",
+            "Package {\n    name: \"demo\"\n    src: \".\"\n    entry: \"demo.main\"\n    caps: []\n}\n",
+        )?
+        let v_path: str = "${root}/v.blood"
+        let orig: str = "pub fn calc() -> u64 { 1u64 }\ntest \"calc returns one\" { assert calc() == 1u64 }\n"
+        std.sys.write_text(v_path.clone(), orig.clone())?
+        assert git_output(root.clone(), ["init", "-q"]) is Option.Some(_)
+        assert git_output(root.clone(), ["add", "."]) is Option.Some(_)
+        assert git_output(root.clone(), ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "init"]) is Option.Some(_)
+
+        let idx: Index = build([SourceFile { path: v_path.clone(), text: orig.clone() }])
+
+        // 1. Syntactically valid Blood that fails `blood check` (type error): must roll back.
+        std.sys.Stdio.Capture.feed_text("pub fn calc() -> u64 { \"wrong-type\" }\n")
+        let rc_chk: u8 = run_target_mode(
+            idx.clone(),
+            parse_opts([root.clone(), "--replace-symbol-body=calc", "--edit-payload=-", "--apply", "--verify=check"]),
+        )
+        assert rc_chk == 1u8
+        let out_chk: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_chk == "<edit error='write-verify-failed' rolled_back='1'/>\n"
+        assert (std.sys.Fs.read_text(v_path.clone()) ?? "") == orig
+
+        // 2. Same check failure with --json reports `"rolled_back":true`.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn calc() -> u64 { \"wrong-type\" }\n")
+        let rc_chk_j: u8 = run_target_mode(
+            idx.clone(),
+            parse_opts([root.clone(), "--replace-symbol-body=calc", "--edit-payload=-", "--apply", "--verify=check", "--json"]),
+        )
+        assert rc_chk_j == 1u8
+        let out_chk_j: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_chk_j == "{\"error\":\"write-verify-failed\",\"rolled_back\":true}\n"
+        assert (std.sys.Fs.read_text(v_path.clone()) ?? "") == orig
+
+        // 3. Type-checks cleanly but fails unit test under `--verify=test`: must roll back.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("pub fn calc() -> u64 { 2u64 }\n")
+        let rc_tst: u8 = run_target_mode(
+            idx,
+            parse_opts([root.clone(), "--replace-symbol-body=calc", "--edit-payload=-", "--apply", "--verify=test"]),
+        )
+        assert rc_tst == 1u8
+        let out_tst: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out_tst == "<edit error='write-verify-failed' rolled_back='1'/>\n"
+        assert (std.sys.Fs.read_text(v_path) ?? "") == orig
+
+        // No leftover temp/backup files in root (only .git, package.blood, v.blood).
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root.clone())?
+        for e in entries {
+            assert e.name == ".git" || e.name == "package.blood" || e.name == "v.blood"
+        }
+        // Git working tree is clean after rollback.
+        let status: str = git_output(root, ["status", "--porcelain"]) ?? "ERR"
+        assert status == ""
+    }
+}

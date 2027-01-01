@@ -59,7 +59,11 @@ bleedwire [PATH] [FLAGS]
 | `--offset=N` | `0` | Zero-based row offset for page/limit pagination across every query verb (XML/JSON rows; plain-text lines). |
 | `--limit=N` | `0` (all) | Maximum rows per page after `--offset`; `0` means no limit. |
 | `--max-file-size=N` | `0` (unlimited) | Skip non-manifest `.blood` files larger than `N` bytes with `--skipped` reason `too-large`. |
+| `--max-memory=BYTES\|MB` | `0` (off) | Bound total source bytes, estimated index bytes, and (on Linux) VmRSS; emits `memory-limit-exceeded` and exits `5`. Accepts `B`/`K`/`KB`/`KiB`/`M`/`MB`/`MiB`/`G`/`GB`/`GiB` or raw bytes; invalid values exit `2`. |
 | `--no-ignore` | off | Disable `.gitignore` and `.ignore` handling in the crawl. |
+| `--no-config` | off | Skip loading `.bleedwirerc` defaults from the crawl root. |
+| `--help-task=QUERY` | — | Early zero-index deterministic verb router (`bleedwire.help-task/v1`) recommending an exact `bleedwire` command for a task description. |
+| `--wrap[=AGENT]` | `list` | Early zero-index integration recipe emitter (`bleedwire.wrap/v1`) for `claude`, `codex`, `opencode`, `cursor`, `generic`, or `list`. Exit `1` on unknown agent. |
 | `--cache-prune` | off | Early standalone action: remove only `<cache_root>/v1` and report `bleedwire.cache-prune/v1` (JSON/XML); honors `--cache`/`--no-cache`/env root precedence. |
 | `--cache-max-bytes=N` | `0` (off) | After cache load/store, evict oldest-mtime entries (path tie-break) until total cache size is at most `N` bytes; reported as `evicted=` in `--cache-stats`. |
 | `--cache-max-entries=N` | `0` (off) | Same eviction policy capped to at most `N` cache files under `<cache_root>/v1`. |
@@ -78,9 +82,11 @@ bleedwire [PATH] [FLAGS]
 | --- | --- |
 | `0` | Answer produced (including valid zero-row reports such as `map`, `dead-code`, `doc-drift` with rows, `metrics`, `--test-gate` with no tests, `--pack-task` even when `over_ceiling='1'`). |
 | `1` | No matching definition for target/neighbor/specific verbs; input/load error (no `.blood` files, unreadable batch file); git unavailable / `diff-failed` / `invalid-base` (`--pr-context` with empty or leading-`-` base); bad/missing quality baseline; snapshot write failure; `--arch` rule file read failure; edit refusal (`ambiguous-target`, `has-callers`, `missing-payload`, `edit-plan-failed`, `parse-rejected`, `write-failed`); `--graph-query` not found / error; `--affected`/`--from-trace`/`--recall`/`--slice`/`--lego`/`--detail` with nothing found. |
-| `2` | Unknown flag, bad `--batch`/`--cache` usage, `--quality-delta` reporting metric debt, or `--arch` violations (`gate='1'`). |
+| `2` | Unknown flag, bad `--batch`/`--cache`/`--max-memory` usage, `--quality-delta` reporting metric debt, or `--arch` violations (`gate='1'`). |
 | `3` | `--max-tokens` shaped output withheld at least one row (`withheld > 0`) or could not fit its empty envelope (`over_ceiling='1'`) for any verb. |
 | `4` | `--test-gate` found one or more tests to run. |
+| `5` | `--max-memory` guard stopped the run (`memory-limit-exceeded`). |
+| `6` | `--test-gate` partial verdict: zero tests selected, but `untested > 0`, ambiguous multi-def target/graph, or changed `.blood` file with no indexed definitions. |
 
 Batch mode has its own precedence: `1` if any line errored (unknown verb, missing definition,
 `graph-query`/`slice`/`recall`/`lego` not found, or an `arch` gate hit), else `4` if any
@@ -137,15 +143,19 @@ row count; `withheld = total - shown`. Budget checks use both bytes and `estimat
 Cache is on by default when a root is resolvable: `BLEEDWIRE_CACHE_DIR` (non-empty) → else
 `$XDG_CACHE_HOME/bleedwire` → else `$HOME/.cache/bleedwire`; disabled if none exist or
 `BLEEDWIRE_NO_CACHE` is non-empty and not `"0"`. `--cache=DIR` overrides the default (and
-`BLEEDWIRE_NO_CACHE`); `--no-cache` disables regardless. Per-file parse results are keyed by
-BLAKE3(format version `1`, parser mode `exact-first+m0-fallback/v2`, path, source content) and
-stored as `<root>/v1/parse/<first2hex>/<64hex>.cache`. Manifests are read each run and never parse-cached.
-Hits, misses, stores, corrupt/unreadable entries (`load_errors`, which are reparsed and
-rewritten), and cap evictions (`evicted`) are shown by `--cache-stats`:
+`BLEEDWIRE_NO_CACHE`); `--no-cache` disables regardless. Two tiers are stored under `<root>/v1/`:
+(1) a corpus manifest/graph cache (`<root>/v1/graph/<first2hex>/<64hex>.gcache`, format `v1`,
+keyed by sorted `(path, blake3(text))` of all manifests and sources plus parser mode
+`exact-first+m0-fallback/v4`, with bit-exact `f64` serialization); and (2) a per-file parse cache
+(`<root>/v1/parse/<first2hex>/<64hex>.cache`, format `v1`, keyed by format version, parser mode
+`exact-first+m0-fallback/v4`, path, and source content). Cache misses are parsed in parallel via
+`std.tasks.par_map` (`PoolTasks`) while preserving deterministic output. Hits, misses, stores,
+corrupt/unreadable entries (`load_errors`, which self-heal), and cap evictions (`evicted`) are
+shown by `--cache-stats`:
 `bleedwire: cache enabled=1 hits=78 misses=0 stores=0 load_errors=0 evicted=0` (stderr).
 `--cache-prune` removes only `<root>/v1`; `--cache-max-bytes`/`--cache-max-entries` trim old
-entries under `<root>/v1` in mtime order (path tie-break). There is no parallel parse, and
-cached/uncached outputs are byte-identical.
+entries under `<root>/v1` in mtime order (path tie-break). Cached and uncached outputs are
+byte-identical.
 
 ```sh
 ./target/bleedwire src --exclude=vendor/blood-syntax --cache=/tmp/bw-cache --cache-stats --top-k=5
@@ -158,7 +168,7 @@ BLEEDWIRE_CACHE_DIR=/tmp/bw-cache BLEEDWIRE_NO_CACHE=1 ./target/bleedwire src --
 | Flag | Argument | Behavior / defaults |
 | --- | --- | --- |
 | *(default)* | `[PATH]` | Ranked symbol map by weighted PageRank, up to 200 rows (`--top-k=N`); shaped when `--max-tokens>0`. |
-| `--for=TASK` | task words | Lexical seeds (name ×4, doc ×2, signature ×1, path ×1; stopwords removed) as teleport + weighted personalized PageRank. Default 25 rows; shaped when `--max-tokens>0`. |
+| `--for=TASK` | task words | Pure lexical Okapi BM25F (`k1=1.5`, `b=0.75`, 5 weighted fields: name×4, doc×2.5, sig×1.5, path×1, body×1; not fused with PageRank) with camelCase/snake_case subtoken splitting, `name-exact` vs `subtoken+body` router (`route=`), mention anchoring, and test-file demotion. Default 25 rows; shaped when `--max-tokens>0`. |
 | `--exemplar=TASK` | task words | Non-test definitions ranked for the task with signatures, callees, caller counts; default 10 rows (`--top-k=0` also means 10). Exit `1` if no rows. |
 | `--pack-task=TASK` | task words | Quota-governed v2 bundle (`schema='bleedwire.pack-task/v2'`), `--max-bytes=N` default 16000 (`0` = default). Section quotas: signatures 45%, callers 20%, tests 8%, bodies 25%, envelope reserve 2%; excess drops bodies → tests → callers → sigs. If even the header exceeds the budget, emits a marker-only doc with `over_ceiling='1'` (still exit `0`). |
 | `--outline` | — | All printable definitions grouped by file path then line. |
@@ -222,10 +232,10 @@ bleedwire [PATH] --graph-query='impact(parse_opts,1)'
 
 | Flag | Argument | Behavior |
 | --- | --- | --- |
-| `--test-gate=NAME` | symbol or changed set | Blood-aligned approximate planner over the heuristic graph: a test-like target (`test` or `prop`) selects itself; default selects test-like definitions with a direct (1-hop) call edge to a target plus every test/prop in sibling `<stem>_tests.blood`/`<stem>_test.blood`/`<stem>_spec.blood` and directory-local `tests.blood` files of non-test target files; `--all-reaching` selects test-like definitions that transitively reach any target and still adds sibling tests. K2/type-checked edges are not used. Output includes `rules='...'`. With `--all-reaching`, test-like rows added beyond the non-all-reaching plan get `hops='N'` and `path='test -> helper -> target'` attributes (JSON: `hops`, `path`) showing the shortest resolved call path to a target; local-plan rows stay unannotated. Bare `--test-gate` (or `--test-gate=@changed`) targets definitions in working-tree changed/untracked `.blood` files and runs the same planner. Exit `4` when tests found, `0` when definition exists with none, `1` when no definition matches or changed-set/git errors. |
+| `--test-gate=NAME` | symbol or changed set | Blood-aligned planner over the index graph (`blood_test_gate_plan`): a test-like target (`test` or `prop`) selects itself; default selects test-like definitions with a direct (1-hop) call edge to a target plus every test/prop in sibling `<stem>_tests.blood`/`<stem>_test.blood`/`<stem>_spec.blood` and directory-local `tests.blood` files of non-test target files; `--all-reaching` selects test-like definitions that transitively reach any target (annotating extra rows with shortest witness `hops`/`path`) and still adds sibling tests. Also computes the `untested` impacted-symbol obligation (capped at 25 rows, ranked by fan-in/cc/depth, disclosing `impacted`, `untested`, `untested_capped`, `partial`, `partial_reason`). Bare `--test-gate` (or `--test-gate=@changed`) targets working-tree changed/untracked `.blood` files. Exit `4` when tests found, `6` on partial verdict (`count==0` with `untested>0`, ambiguous target/graph, or changed file with no defs), `0` when clean/covered, `1` when missing or git error. |
 | `--dead-code` | — | Unreferenced private top-level `fn` definitions (excludes `pub`, `main`, container members, non-fn kinds). |
 | `--metrics` | — | Per-definition line count, approximate complexity, params, fan-in/out, plus kind totals and grand totals. |
-| `--quality-panel` | — | Risky definitions ranked by count of agreeing signals: `high_complexity` (approx cc ≥ 8), `long_body` (≥ 50 lines), `high_fan_out` (≥ 8), `untested` (non-test fn with edges and no reaching test; skips `main` and container members), `dead_candidate` (in `dead-code`), `many_callers` (fan-in ≥ 5). |
+| `--quality-panel` | — | Risky definitions ranked by agreement across 6 orthogonal evidence families (`structural`, `lexical`, `coupling`, `testability`, `contract`, `duplication`). Configurable with `--quality-preset=strict\|default\|lenient` and `--quality-cut=N`. |
 | `--deps` | — | Module/package dependency graph (`bleedwire.deps/v1`). Module key = nearest declared `Package` manifest (`pkg:<name>`/`pkgdir:<dir>`), else namespace when non-empty, else source directory (`module_key='package-else-ns-else-dir'`). Edges are resolved call edges between modules (`calls` weighted call sites, `unique` def pairs); cycles are Tarjan SCCs of ≥2 modules. Exit `0`. |
 | `--external-surface` | — | Names referenced by call/dot refs with no in-tree definition, with occurrence counts (`bleedwire.external-surface/v1`). Heuristic floor: excludes type refs, implicit calls, and prelude operations; includes unresolved method names like `len`/`push`. Exit `0`. |
 | `--clones[=N]` | optional min lines | Function-body clone groups (`bleedwire.clones/v1`): lexer tokens of `fn` bodies, comments/whitespace stripped, non-keyword identifiers renamed `v1..vN`, numbers `N`, literals `S`; groups of ≥2 sharing a skeleton; default min body lines 4 (`0` = default); `exact='1'` when normalized tokens also match exactly. Exit `0`. |
@@ -263,7 +273,7 @@ paths); subdirectory/absolute roots are converted to `:(top,literal)` git pathsp
 | `--owners=PATH` | indexed or repo-relative path | Top authors of `PATH` by commit count (top 10 shown). Exit `1` on git error/empty path. |
 | `--pr-context=BASE` | git rev/ref | Diff `BASE...HEAD` (fallback `BASE`) against the index: changed files, changed defs, outside callers, reaching tests, risk flags (`churn>=100 \| commits>=10 \| callers>=5`). Empty or leading-`-` `BASE` is refused with `error='invalid-base'` (exit `1`) before invoking git. |
 | `--quality-snapshot=FILE` | output file | Write the deterministic quality snapshot JSON (`schema: bleedwire.quality/v1`, version 1) to `FILE` and print a confirmation. Writes without `--apply`; failure exits `1`. |
-| `--quality-delta[=FILE\|REV]` | snapshot or git rev | With an existing snapshot file, compare against it. Bare or `=REV`/`A..B` (using right side `B`) builds a baseline snapshot from git via `git ls-tree`/`git show`; `HEAD` is the bare default. Reports rows whose lines/cc/fan-in/fan-out grew or whose test coverage regressed; new defs are `new_count`, not debt. Exit `2` on debt, `1` on `git-unavailable`/`diff-failed`/bad baseline. |
+| `--quality-delta[=FILE\|REV]` | snapshot or git rev | With an existing snapshot file, compare against it. Bare or `=REV`/`A..B` (using right side `B`) builds a baseline snapshot from git via `git ls-tree`/`git show`; `HEAD` is the bare default. Reports rows whose lines/cc/fan-in/fan-out grew, test coverage regressed, or Blood-native `needs`/`fails` contracts, dead-code, or clones regressed; new defs are `new_count`, not debt. Supports `.bleedwire_quality_acks` ledger and `--quality-ack[=REASON]`. Exit `2` on unacked debt, `1` on `git-unavailable`/`diff-failed`/bad baseline. |
 | `--situ[=FILE]` | optional path filter | Working-tree briefing (`bleedwire.situ/v1`): changed files, changed defs, outside callers, reaching tests, and churn/commit/caller risk summary; git errors render deterministic error answers exit `1`. |
 
 ### Edit inspection and edit verbs
@@ -287,9 +297,10 @@ verbs (`--replace-symbol-body`, `--insert-before-symbol`, `--insert-after-symbol
   post-write `blood check`/`blood test` gates.
 - **Dry-run output:** a valid plan prints the edit result (`path`, `start_line`, `end_line`,
   `old_lines`, `new_lines`, `new_text`); the diff preview is only included on `parse-rejected`
-  errors. `--apply` re-reads the file and refuses `stale-file` (exit `1`) if it is missing or
-  changed since indexing, then rewrites the whole file atomically via
-  `std.sys.Fs.write_atomic` (no backup) and prints the same result.
+  errors. `--apply` refuses symlink targets (`symlink-target`), refuses dirty/untracked git
+  targets unless `--force`, re-reads the file (`stale-file` if missing/changed since indexing),
+  rewrites the whole file atomically via `std.sys.Fs.write_atomic`, and rolls back to the original
+  file bytes if `--verify` fails (`write-verify-failed`).
 - **Payload:** replace/insert verbs require `--edit-payload=FILE` or `-` (stdin). A missing or
   unreadable `FILE` returns `error='missing-payload'` (exit `1`); an existing empty file is a
   valid empty payload. `--safe-delete` takes no payload and refuses with
@@ -306,7 +317,7 @@ verbs (`--replace-symbol-body`, `--insert-before-symbol`, `--insert-after-symbol
 | `--safe-delete=NAME` | symbol | Remove target's full span/lines; direct-caller gate unless `--force`. No payload. |
 | `--edit-payload=FILE\|-` | file path or `-` | Payload text; `-` reads all of stdin. Missing/unreadable file → `missing-payload`. |
 | `--apply` | — | Write the validated plan. Only meaningful with an edit verb. |
-| `--verify[=parse\|check\|test\|all]` | `parse` when bare | With `--apply`, re-read the written file and check exact content; `parse` also requires exact-parser acceptance, `check` runs `blood check <path>`, `test` runs `blood test <path>`, `all` runs parse + both compiler gates (cwd = root). Failure emits `write-verify-failed` (write already happened, no rollback). |
+| `--verify[=parse\|check\|test\|all]` | `parse` when bare | With `--apply`, re-read the written file and check exact content; `parse` also requires exact-parser acceptance, `check` runs `blood check <path>`, `test` runs `blood test <path>`, `all` runs parse + both compiler gates (cwd = root). Failure rolls back the original file content and emits `write-verify-failed`. |
 | `--dry-run` | — | Clear `--apply` (last of `--apply`/`--dry-run` wins). |
 | `--force` | — | Skip the direct-caller refusal gate for `--safe-delete`. |
 
@@ -351,10 +362,9 @@ bleedwire [PATH] --safe-delete=old_helper --force --apply
   `edit-check-strong`/`edit-safety` target the first match. `arch` takes inline rule text (no
   file access); `from-trace` takes inline trace text; `doc-drift` takes an optional filter;
   `slice`/`graph-query` take their spec/expression.
-- Batch `test-gate` uses legacy transitive reverse-call reachability (`reaching_tests`, no
-  sibling expansion and no `--all-reaching`). `graph-query`, `slice`, `recall`, and `lego` set
-  the error flag (exit `1`) when their found marker is zero. For CLI-aligned Blood-planner
-  test-gate use the single-shot CLI.
+- Batch `test-gate` now uses the same Blood-aligned planner (`blood_test_gate_plan`, including
+  sibling tests and `untested` obligation) as the CLI and MCP. `graph-query`, `slice`, `recall`,
+  and `lego` set the error flag (exit `1`) when their found marker is zero.
 - `arch` violation (`gate='1'` / `"gate":1`) sets batch error exit `1` (CLI uses `2`).
   Report verbs that exit 0 on empty (`doc-drift`, `deps`, `external-surface`, `clones`,
   `pack-signatures`, `skeleton`, `explain-rank`, `pack-task-budget`) keep `error=false`.
@@ -409,5 +419,6 @@ is the classic renderer (default 12000); `bleedwire_pack_task_budget` is the v2 
 `--quality-snapshot`, `--quality-delta`, `--situ`, `--edit-check`, `--edit-check-strong`,
 `--edit-safety`, `--replace-symbol-body`, `--insert-before-symbol`, `--insert-after-symbol`,
 `--safe-delete`, `--edit-payload`, `--apply`, `--dry-run`, `--verify`, `--force`, `--mcp`, `--batch`,
-`--max-file-size`, `--no-ignore`, `--cache-prune`, `--cache-max-bytes`, `--cache-max-entries`,
-`--offset`, `--limit`, `--run-trace`.
+`--max-file-size`, `--max-memory`, `--no-ignore`, `--no-config`, `--cache-prune`,
+`--cache-max-bytes`, `--cache-max-entries`, `--offset`, `--limit`, `--run-trace`,
+`--quality-preset`, `--quality-cut`, `--quality-ack`, `--help-task`, `--wrap`.

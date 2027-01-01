@@ -120,6 +120,130 @@ pub fn hist_def_cc(pref: [u64], line: u64, end_line: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Blood-native contract extraction (`needs` / `fails`) and ack ledger helpers
+
+priv fn hist_trim_and_push_unique(mut items: Vec<str>, raw: str) {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return }
+    for e in items {
+        if e == t { return }
+    }
+    items.push(t)
+}
+
+/// Extract a canonical, sorted, comma-separated list of items from a `needs { ... }` or
+/// `fails { ... }` clause in a Blood signature string.
+priv fn hist_extract_clause(sig: str, kw: str) -> str {
+    let n: u64 = sig.len()
+    let klen: u64 = kw.len()
+    if klen == 0u64 || n < klen { return "".clone() }
+    let i: u64 = 0u64
+    let items: Vec<str> = Vec.new()
+    while i < n {
+        let b: u8 = sig.byte(i)
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                let q: u8 = sig.byte(i)
+                if q == '\\' { i += 2u64; continue }
+                i += 1u64
+                if q == '"' { break }
+            }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let q: u8 = sig.byte(i)
+                if q == '\\' { i += 2u64; continue }
+                i += 1u64
+                if q == '\'' { break }
+            }
+            continue
+        }
+        if i + klen <= n && hist_is_ident_byte(b) && (i == 0u64 || !hist_is_ident_byte(sig.byte(i - 1u64))) {
+            let after_ok: bool = i + klen >= n || !hist_is_ident_byte(sig.byte(i + klen))
+            if after_ok && sig[i..i + klen] == kw {
+                let j: u64 = i + klen
+                while j < n && (sig.byte(j) == ' ' || sig.byte(j) == '\t' || sig.byte(j) == '\n' || sig.byte(j) == '\r') {
+                    j += 1u64
+                }
+                if j < n && sig.byte(j) == '{' {
+                    j += 1u64
+                    let start: u64 = j
+                    let depth: u64 = 1u64
+                    while j < n && depth > 0u64 {
+                        let c: u8 = sig.byte(j)
+                        if c == '{' { depth += 1u64 }
+                        else if c == '}' {
+                            depth -= 1u64
+                            if depth == 0u64 { break }
+                        }
+                        j += 1u64
+                    }
+                    let inner: str = sig[start..j].clone()
+                    let parts: Vec<str> = inner.split(",")
+                    for p in parts {
+                        hist_trim_and_push_unique(mut items, p)
+                    }
+                    if j < n && sig.byte(j) == '}' { j += 1u64 }
+                    i = j
+                    continue
+                } else if j < n && (hist_is_ident_byte(sig.byte(j)) || sig.byte(j) == '.') {
+                    let start: u64 = j
+                    while j < n && (hist_is_ident_byte(sig.byte(j)) || sig.byte(j) == '.') {
+                        j += 1u64
+                    }
+                    hist_trim_and_push_unique(mut items, sig[start..j].clone())
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if items.len() == 0u64 { return "".clone() }
+    items.sort()
+    let out: str = ""
+    for k in 0..items.len() {
+        if k > 0u64 { out.push(",") }
+        out.push(items[k])
+    }
+    out
+}
+
+/// Items present in `cur_csv` that were not present in `base_csv`, sorted, plus count.
+priv fn hist_added_items(cur_csv: str, base_csv: str) -> (str, u64) {
+    if cur_csv.len() == 0u64 { return ("".clone(), 0u64) }
+    let base_set: Map<str, u64> = Map.new()
+    if base_csv.len() > 0u64 {
+        let bp: Vec<str> = base_csv.split(",")
+        for b in bp {
+            let t: str = b.trim().clone()
+            if t.len() > 0u64 && !base_set.contains_str(t) {
+                base_set.insert(t, 1u64)
+            }
+        }
+    }
+    let added: Vec<str> = Vec.new()
+    let cp: Vec<str> = cur_csv.split(",")
+    for c in cp {
+        let t: str = c.trim().clone()
+        if t.len() > 0u64 && !base_set.contains_str(t) {
+            hist_trim_and_push_unique(mut added, t)
+        }
+    }
+    if added.len() == 0u64 { return ("".clone(), 0u64) }
+    added.sort()
+    let out: str = ""
+    for k in 0..added.len() {
+        if k > 0u64 { out.push(",") }
+        out.push(added[k])
+    }
+    (out, added.len())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Quality snapshot and delta
 
 priv struct HistQualityRow {
@@ -132,6 +256,10 @@ priv struct HistQualityRow {
     fan_in: u64,
     fan_out: u64,
     has_test: u64,
+    needs: str,
+    fails: str,
+    is_dead: u64,
+    clone_fp: str,
 }
 
 /// `has_test[i]` is true when definition `i` is a test or is transitively called by a test.
@@ -157,16 +285,37 @@ priv fn hist_tested_flags(idx: Index) -> Vec<bool> {
     seen
 }
 
+priv fn hist_clone_fps(idx: Index) -> Vec<str> {
+    let n: u64 = idx.defs.len()
+    let fps: Vec<str> = Vec.with_capacity(n)
+    for _i in 0..n { fps.push("".clone()) }
+    let res: ClResult = cl_find_groups(idx, CL_DEFAULT_MIN_LINES)
+    for g in res.groups {
+        let fp_s: str = "${g.fp}"
+        for mid in g.members {
+            if mid < n && fps[mid].len() == 0u64 {
+                fps[mid] = fp_s.clone()
+            }
+        }
+    }
+    fps
+}
+
 priv fn hist_quality_rows(idx: Index) -> Vec<HistQualityRow> {
     let tested: Vec<bool> = hist_tested_flags(idx)
+    let dead_ids: Vec<u64> = dead_defs(idx)
+    let n: u64 = idx.defs.len()
+    let dead: Vec<bool> = Vec.filled(n, false)
+    for id in dead_ids { dead[id] = true }
+    let clone_fps: Vec<str> = hist_clone_fps(idx)
     let prefix: Vec<Vec<u64>> = hist_cc_prefix(idx)
     let fmap: Map<str, u64> = Map.new()
     for fi in 0..idx.files.len() {
         fmap.insert(idx.files[fi].path.clone(), fi)
     }
     let key_counts: Map<str, u64> = Map.new()
-    let rows: Vec<HistQualityRow> = Vec.with_capacity(idx.defs.len())
-    for i in 0..idx.defs.len() {
+    let rows: Vec<HistQualityRow> = Vec.with_capacity(n)
+    for i in 0..n {
         let d: Def = idx.defs[i]
         let base: str = "${d.path}\t${d.kind}\t${d.name}"
         let seen_n: u64 = key_counts.lookup_str(base) ?? 0u64
@@ -178,6 +327,7 @@ priv fn hist_quality_rows(idx: Index) -> Vec<HistQualityRow> {
             cc = hist_def_cc(prefix[fi].view_of(), d.line, d.end_line)
         }
         let has_test: u64 = if tested[i] { 1u64 } else { 0u64 }
+        let is_dead: u64 = if dead[i] { 1u64 } else { 0u64 }
         rows.push(HistQualityRow {
             key,
             path: d.path.clone(),
@@ -188,6 +338,10 @@ priv fn hist_quality_rows(idx: Index) -> Vec<HistQualityRow> {
             fan_in: idx.in_adj[i].len(),
             fan_out: idx.out_adj[i].len(),
             has_test,
+            needs: hist_extract_clause(d.sig, "needs"),
+            fails: hist_extract_clause(d.sig, "fails"),
+            is_dead,
+            clone_fp: clone_fps[i].clone(),
         })
     }
     rows
@@ -200,7 +354,7 @@ pub fn quality_snapshot_json(idx: Index) -> str {
     let out: str = "{\n\"schema\":\"${HIST_QUALITY_SCHEMA}\",\n\"version\":1,\n\"count\":${rows.len()},\n\"defs\":[\n"
     for i in 0..rows.len() {
         let r: HistQualityRow = rows[i]
-        out.push("{\"key\":${json_escape(r.key)},\"path\":${json_escape(r.path)},\"kind\":${json_escape(r.kind)},\"name\":${json_escape(r.name)},\"lines\":${r.lines},\"approx_cc\":${r.cc},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"has_test\":${r.has_test}}")
+        out.push("{\"key\":${json_escape(r.key)},\"path\":${json_escape(r.path)},\"kind\":${json_escape(r.kind)},\"name\":${json_escape(r.name)},\"lines\":${r.lines},\"approx_cc\":${r.cc},\"fan_in\":${r.fan_in},\"fan_out\":${r.fan_out},\"has_test\":${r.has_test},\"needs\":${json_escape(r.needs)},\"fails\":${json_escape(r.fails)},\"is_dead\":${r.is_dead},\"clone_fp\":${json_escape(r.clone_fp)}}")
         if i + 1u64 < rows.len() {
             out.push(",")
         }
@@ -350,6 +504,10 @@ priv fn hist_parse_quality_line(line: str) -> Option<HistQualityRow> {
     if ht_o is Option.None {
         return Option.None
     }
+    let needs: str = hist_json_string_field(line, "needs") ?? ""
+    let fails: str = hist_json_string_field(line, "fails") ?? ""
+    let is_dead: u64 = hist_json_u64_field(line, "is_dead") ?? 0u64
+    let clone_fp: str = hist_json_string_field(line, "clone_fp") ?? ""
     Option.Some(HistQualityRow {
         key: key_o ?? "",
         path: path_o ?? "",
@@ -360,6 +518,10 @@ priv fn hist_parse_quality_line(line: str) -> Option<HistQualityRow> {
         fan_in: fi_o ?? 0u64,
         fan_out: fo_o ?? 0u64,
         has_test: ht_o ?? 0u64,
+        needs,
+        fails,
+        is_dead,
+        clone_fp,
     })
 }
 
@@ -400,7 +562,7 @@ priv fn hist_parse_baseline(baseline: str) -> Option<Vec<HistQualityRow>> {
             return Option.None
         }
         let row: HistQualityRow = row_o ?? HistQualityRow {
-            key: "", path: "", kind: "", name: "", lines: 0u64, cc: 0u64, fan_in: 0u64, fan_out: 0u64, has_test: 0u64,
+            key: "", path: "", kind: "", name: "", lines: 0u64, cc: 0u64, fan_in: 0u64, fan_out: 0u64, has_test: 0u64, needs: "", fails: "", is_dead: 0u64, clone_fp: "",
         }
         if seen.lookup_str(row.key) is Option.Some(_) {
             return Option.None
@@ -419,11 +581,21 @@ priv struct HistDeltaRow {
     kind: str,
     name: str,
     key: str,
+    sym_id: str,
+    cur_lines: u64,
     d_lines: i64,
     d_cc: i64,
     d_fan_in: i64,
     d_fan_out: i64,
     d_has_test: i64,
+    d_needs: u64,
+    d_fails: u64,
+    added_needs: str,
+    added_fails: str,
+    new_dead: u64,
+    new_clone: u64,
+    clone_fp: str,
+    kinds: str,
 }
 
 impl std.Eq for HistDeltaRow {
@@ -454,10 +626,56 @@ priv fn hist_delta_u64(cur: u64, base: u64) -> i64 {
     }
 }
 
+priv fn hist_pos_u64(v: i64) -> u64 {
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+/// Canonical whitespace-free symbol identifier for `.bleedwire_quality_acks` lines:
+/// replaces `\t` with `:` and spaces with `%20`.
+priv fn hist_ack_sym_id(key: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b: u8 = key.byte(i)
+        if b == '\t' {
+            out.push(":")
+        } else if b == ' ' {
+            out.push("%20")
+        } else {
+            out.push(key[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn hist_push_kind(mut s: str, k: str) {
+    if s.len() > 0u64 { s.push(",") }
+    s.push(k)
+}
+
+priv fn hist_metrics_mag(r: HistDeltaRow) -> u64 {
+    let ht: u64 = if r.d_has_test < 0i64 { 1u64 } else { 0u64 }
+    hist_pos_u64(r.d_lines) + hist_pos_u64(r.d_cc) + hist_pos_u64(r.d_fan_in) + hist_pos_u64(r.d_fan_out) + ht
+}
+
+priv fn hist_row_kinds_csv(r: HistDeltaRow) -> str {
+    let s: str = ""
+    if hist_metrics_mag(r) > 0u64 { hist_push_kind(mut s, "metrics") }
+    if r.d_needs > 0u64 { hist_push_kind(mut s, "needs_drift") }
+    if r.d_fails > 0u64 { hist_push_kind(mut s, "fails_drift") }
+    if r.new_dead > 0u64 { hist_push_kind(mut s, "dead_code") }
+    if r.new_clone > 0u64 { hist_push_kind(mut s, "clone") }
+    s
+}
+
 priv struct HistDeltaFold {
     rows: Vec<HistDeltaRow>,
     new_count: u64,
     removed_count: u64,
+    acked_count: u64,
+    stale_acks: u64,
+    bad_acks: u64,
 }
 
 priv fn hist_compute_delta(cur_rows: Vec<HistQualityRow>, base_rows: Vec<HistQualityRow>) -> HistDeltaFold {
@@ -480,21 +698,65 @@ priv fn hist_compute_delta(cur_rows: Vec<HistQualityRow>, base_rows: Vec<HistQua
             let d_fan_in: i64 = hist_delta_u64(cur.fan_in, base.fan_in)
             let d_fan_out: i64 = hist_delta_u64(cur.fan_out, base.fan_out)
             let d_has_test: i64 = hist_delta_u64(cur.has_test, base.has_test)
-            if d_lines > 0i64 || d_cc > 0i64 || d_fan_in > 0i64 || d_fan_out > 0i64 || d_has_test < 0i64 {
-                rows.push(HistDeltaRow {
+            let (added_needs, d_needs): (str, u64) = hist_added_items(cur.needs, base.needs)
+            let (added_fails, d_fails): (str, u64) = hist_added_items(cur.fails, base.fails)
+            let new_dead: u64 = if base.is_dead == 0u64 && cur.is_dead == 1u64 { 1u64 } else { 0u64 }
+            let new_clone: u64 = if cur.clone_fp.len() > 0u64 && cur.clone_fp != base.clone_fp { 1u64 } else { 0u64 }
+            let metrics_hit: bool = d_lines > 0i64 || d_cc > 0i64 || d_fan_in > 0i64 || d_fan_out > 0i64 || d_has_test < 0i64
+            if metrics_hit || d_needs > 0u64 || d_fails > 0u64 || new_dead > 0u64 || new_clone > 0u64 {
+                let row: HistDeltaRow = HistDeltaRow {
                     path: cur.path.clone(),
                     kind: cur.kind.clone(),
                     name: cur.name.clone(),
                     key: cur.key.clone(),
+                    sym_id: hist_ack_sym_id(cur.key),
+                    cur_lines: if cur.lines > 0u64 { cur.lines } else { 1u64 },
                     d_lines,
                     d_cc,
                     d_fan_in,
                     d_fan_out,
                     d_has_test,
-                })
+                    d_needs,
+                    d_fails,
+                    added_needs,
+                    added_fails,
+                    new_dead,
+                    new_clone,
+                    clone_fp: if new_clone > 0u64 { cur.clone_fp.clone() } else { "".clone() },
+                    kinds: "".clone(),
+                }
+                row.kinds = hist_row_kinds_csv(row)
+                rows.push(row)
             }
         } else {
             new_count = new_count + 1u64
+            let new_dead: u64 = if cur.is_dead == 1u64 { 1u64 } else { 0u64 }
+            let new_clone: u64 = if cur.clone_fp.len() > 0u64 { 1u64 } else { 0u64 }
+            if new_dead > 0u64 || new_clone > 0u64 {
+                let row: HistDeltaRow = HistDeltaRow {
+                    path: cur.path.clone(),
+                    kind: cur.kind.clone(),
+                    name: cur.name.clone(),
+                    key: cur.key.clone(),
+                    sym_id: hist_ack_sym_id(cur.key),
+                    cur_lines: if cur.lines > 0u64 { cur.lines } else { 1u64 },
+                    d_lines: 0i64,
+                    d_cc: 0i64,
+                    d_fan_in: 0i64,
+                    d_fan_out: 0i64,
+                    d_has_test: 0i64,
+                    d_needs: 0u64,
+                    d_fails: 0u64,
+                    added_needs: "".clone(),
+                    added_fails: "".clone(),
+                    new_dead,
+                    new_clone,
+                    clone_fp: if new_clone > 0u64 { cur.clone_fp.clone() } else { "".clone() },
+                    kinds: "".clone(),
+                }
+                row.kinds = hist_row_kinds_csv(row)
+                rows.push(row)
+            }
         }
     }
     rows.sort()
@@ -504,47 +766,389 @@ priv fn hist_compute_delta(cur_rows: Vec<HistQualityRow>, base_rows: Vec<HistQua
             removed_count = removed_count + 1u64
         }
     }
-    HistDeltaFold { rows, new_count, removed_count }
+    HistDeltaFold {
+        rows,
+        new_count,
+        removed_count,
+        acked_count: 0u64,
+        stale_acks: 0u64,
+        bad_acks: 0u64,
+    }
 }
 
-/// Compare the current index quality snapshot with `baseline_json` (from `quality_snapshot_json`).
-/// Reports definitions whose lines, complexity, fan-in/fan-out increased or whose test coverage
-/// regressed; new definitions are disclosed as `new_count` and never counted as debt.
-pub fn quality_delta_xml(idx: Index, baseline_json: str) -> str {
+// ---------------------------------------------------------------------------------------------
+// `.bleedwire_quality_acks` ratchet ledger
+
+priv struct HistAckRecord {
+    kind: str,
+    sym_id: str,
+    magnitude: u64,
+    reason: str,
+}
+
+impl std.Eq for HistAckRecord {
+    @inline fn eq(a: Self, b: Self) -> bool { a.kind == b.kind && a.sym_id == b.sym_id }
+}
+
+impl std.Ord for HistAckRecord {
+    @inline fn cmp(a: Self, b: Self) -> Ordering {
+        if a.kind != b.kind { return std.Ord.cmp(a.kind, b.kind) }
+        std.Ord.cmp(a.sym_id, b.sym_id)
+    }
+    @inline fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct HistAckLedger {
+    records: Vec<HistAckRecord>,
+    index: Map<str, u64>,
+    bad_lines: u64,
+}
+
+priv fn hist_is_ack_kind(k: str) -> bool {
+    k == "metrics" || k == "needs_drift" || k == "fails_drift" || k == "dead_code" || k == "clone"
+}
+
+priv fn hist_ack_map_key(kind: str, sym_id: str) -> str {
+    "${kind} ${sym_id}"
+}
+
+priv fn hist_next_token(line: str, pos: u64) -> (str, u64) {
+    let n: u64 = line.len()
+    let i: u64 = pos
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    let start: u64 = i
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1u64 }
+    (line[start..i].clone(), i)
+}
+
+priv fn hist_parse_acks(text: str) -> HistAckLedger {
+    let records: Vec<HistAckRecord> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    let bad_lines: u64 = 0u64
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if t.len() == 0u64 || t.starts_with("#") { continue }
+        let (tag, p1): (str, u64) = hist_next_token(t, 0u64)
+        if tag != "ack" { bad_lines += 1u64; continue }
+        let (kind, p2): (str, u64) = hist_next_token(t, p1)
+        if !hist_is_ack_kind(kind) { bad_lines += 1u64; continue }
+        let (sym_id, p3): (str, u64) = hist_next_token(t, p2)
+        if sym_id.len() == 0u64 { bad_lines += 1u64; continue }
+        let (mag_s, p4): (str, u64) = hist_next_token(t, p3)
+        if mag_s.len() == 0u64 { bad_lines += 1u64; continue }
+        let mag_o: Option<u64> = try {
+            Option.Some(std.num.parse_u64(mag_s)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None,
+        }
+        if mag_o is Option.None { bad_lines += 1u64; continue }
+        let mag: u64 = mag_o ?? 0u64
+        let reason: str = if p4 < t.len() { t[p4..t.len()].trim().clone() } else { "".clone() }
+        let mk: str = hist_ack_map_key(kind, sym_id)
+        if index.lookup_str(mk) is Option.Some(ri) {
+            if mag > records[ri].magnitude {
+                records[ri].magnitude = mag
+            }
+            if reason.len() > 0u64 {
+                records[ri].reason = reason
+            }
+        } else {
+            let ri: u64 = records.len()
+            index.insert(mk, ri)
+            records.push(HistAckRecord { kind, sym_id, magnitude: mag, reason })
+        }
+    }
+    HistAckLedger { records, index, bad_lines }
+}
+
+priv fn hist_render_acks(records_in: Vec<HistAckRecord>) -> str {
+    let recs: Vec<HistAckRecord> = Vec.with_capacity(records_in.len())
+    for r in records_in {
+        recs.push(HistAckRecord {
+            kind: r.kind.clone(),
+            sym_id: r.sym_id.clone(),
+            magnitude: r.magnitude,
+            reason: r.reason.clone(),
+        })
+    }
+    recs.sort()
+    let out: str = "# bleedwire quality acks (ratchet ledger: ack <kind> <sym_id> <magnitude> <reason>)\n"
+    for r in recs {
+        if r.reason.len() > 0u64 {
+            out.push("ack ${r.kind} ${r.sym_id} ${r.magnitude} ${r.reason}\n")
+        } else {
+            out.push("ack ${r.kind} ${r.sym_id} ${r.magnitude}\n")
+        }
+    }
+    out
+}
+
+priv fn hist_check_ack_kind(
+    ledger: HistAckLedger,
+    mut used: Vec<bool>,
+    kind: str,
+    sym_id: str,
+    mag: u64,
+    mut acked: u64,
+    mut unacked_kinds: str,
+) {
+    let mk: str = hist_ack_map_key(kind, sym_id)
+    if ledger.index.lookup_str(mk) is Option.Some(ri) {
+        used[ri] = true
+        if ledger.records[ri].magnitude >= mag {
+            acked += 1u64
+            return
+        }
+    }
+    hist_push_kind(mut unacked_kinds, kind)
+}
+
+priv fn hist_apply_acks(move fold: HistDeltaFold, acks_text: str) -> HistDeltaFold {
+    let ledger: HistAckLedger = hist_parse_acks(acks_text)
+    if ledger.records.len() == 0u64 {
+        return HistDeltaFold {
+            rows: fold.rows,
+            new_count: fold.new_count,
+            removed_count: fold.removed_count,
+            acked_count: 0u64,
+            stale_acks: 0u64,
+            bad_acks: ledger.bad_lines,
+        }
+    }
+    let used: Vec<bool> = Vec.filled(ledger.records.len(), false)
+    let kept: Vec<HistDeltaRow> = Vec.new()
+    let acked: u64 = 0u64
+    for r in fold.rows {
+        let unacked: str = ""
+        let m_mag: u64 = hist_metrics_mag(r)
+        if m_mag > 0u64 {
+            hist_check_ack_kind(ledger, mut used, "metrics", r.sym_id, m_mag, mut acked, mut unacked)
+        }
+        if r.d_needs > 0u64 {
+            hist_check_ack_kind(ledger, mut used, "needs_drift", r.sym_id, r.d_needs, mut acked, mut unacked)
+        }
+        if r.d_fails > 0u64 {
+            hist_check_ack_kind(ledger, mut used, "fails_drift", r.sym_id, r.d_fails, mut acked, mut unacked)
+        }
+        if r.new_dead > 0u64 {
+            hist_check_ack_kind(ledger, mut used, "dead_code", r.sym_id, r.cur_lines, mut acked, mut unacked)
+        }
+        if r.new_clone > 0u64 {
+            hist_check_ack_kind(ledger, mut used, "clone", r.sym_id, r.cur_lines, mut acked, mut unacked)
+        }
+        if unacked.len() > 0u64 {
+            kept.push(HistDeltaRow {
+                path: r.path.clone(),
+                kind: r.kind.clone(),
+                name: r.name.clone(),
+                key: r.key.clone(),
+                sym_id: r.sym_id.clone(),
+                cur_lines: r.cur_lines,
+                d_lines: r.d_lines,
+                d_cc: r.d_cc,
+                d_fan_in: r.d_fan_in,
+                d_fan_out: r.d_fan_out,
+                d_has_test: r.d_has_test,
+                d_needs: r.d_needs,
+                d_fails: r.d_fails,
+                added_needs: r.added_needs.clone(),
+                added_fails: r.added_fails.clone(),
+                new_dead: r.new_dead,
+                new_clone: r.new_clone,
+                clone_fp: r.clone_fp.clone(),
+                kinds: unacked,
+            })
+        }
+    }
+    let stale: u64 = 0u64
+    for u in used {
+        if !u { stale += 1u64 }
+    }
+    HistDeltaFold {
+        rows: kept,
+        new_count: fold.new_count,
+        removed_count: fold.removed_count,
+        acked_count: acked,
+        stale_acks: stale,
+        bad_acks: ledger.bad_lines,
+    }
+}
+
+pub struct QualityAckMerge {
+    pub ok: bool,
+    pub error: str,
+    pub ledger_text: str,
+    pub added: u64,
+    pub updated: u64,
+    pub total: u64,
+    pub stale: u64,
+    pub bad_lines: u64,
+}
+
+priv fn hist_merge_one_ack(
+    mut ledger: HistAckLedger,
+    mut used: Vec<bool>,
+    kind: str,
+    sym_id: str,
+    mag: u64,
+    reason: str,
+    mut added: u64,
+    mut updated: u64,
+) {
+    let mk: str = hist_ack_map_key(kind, sym_id)
+    if ledger.index.lookup_str(mk) is Option.Some(ri) {
+        if ri < used.len() { used[ri] = true }
+        let changed: bool = false
+        if mag > ledger.records[ri].magnitude {
+            ledger.records[ri].magnitude = mag
+            changed = true
+        }
+        if reason.len() > 0u64 && ledger.records[ri].reason != reason {
+            ledger.records[ri].reason = reason.clone()
+            changed = true
+        }
+        if changed { updated += 1u64 }
+    } else {
+        let ri: u64 = ledger.records.len()
+        ledger.index.insert(mk, ri)
+        ledger.records.push(HistAckRecord {
+            kind: kind.clone(),
+            sym_id: sym_id.clone(),
+            magnitude: mag,
+            reason: reason.clone(),
+        })
+        used.push(true)
+        added += 1u64
+    }
+}
+
+/// Merge all current quality-delta findings into `existing_acks` at their current magnitudes
+/// (ratchet: existing acks are preserved and only raised when a finding worsens). Pure.
+pub fn quality_merge_acks(idx: Index, baseline_json: str, existing_acks: str, reason: str) -> QualityAckMerge {
+    let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
+    if parsed is Option.None {
+        return QualityAckMerge {
+            ok: false,
+            error: "bad-baseline".clone(),
+            ledger_text: "".clone(),
+            added: 0u64,
+            updated: 0u64,
+            total: 0u64,
+            stale: 0u64,
+            bad_lines: 0u64,
+        }
+    }
+    let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
+    let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
+    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let ledger: HistAckLedger = hist_parse_acks(existing_acks)
+    let used: Vec<bool> = Vec.filled(ledger.records.len(), false)
+    let clean_reason: str = reason.trim().clone()
+    let added: u64 = 0u64
+    let updated: u64 = 0u64
+    for r in fold.rows {
+        let m_mag: u64 = hist_metrics_mag(r)
+        if m_mag > 0u64 {
+            hist_merge_one_ack(mut ledger, mut used, "metrics", r.sym_id, m_mag, clean_reason, mut added, mut updated)
+        }
+        if r.d_needs > 0u64 {
+            hist_merge_one_ack(mut ledger, mut used, "needs_drift", r.sym_id, r.d_needs, clean_reason, mut added, mut updated)
+        }
+        if r.d_fails > 0u64 {
+            hist_merge_one_ack(mut ledger, mut used, "fails_drift", r.sym_id, r.d_fails, clean_reason, mut added, mut updated)
+        }
+        if r.new_dead > 0u64 {
+            hist_merge_one_ack(mut ledger, mut used, "dead_code", r.sym_id, r.cur_lines, clean_reason, mut added, mut updated)
+        }
+        if r.new_clone > 0u64 {
+            hist_merge_one_ack(mut ledger, mut used, "clone", r.sym_id, r.cur_lines, clean_reason, mut added, mut updated)
+        }
+    }
+    let stale: u64 = 0u64
+    for u in used {
+        if !u { stale += 1u64 }
+    }
+    let text: str = hist_render_acks(ledger.records)
+    QualityAckMerge {
+        ok: true,
+        error: "".clone(),
+        ledger_text: text,
+        added,
+        updated,
+        total: ledger.records.len(),
+        stale,
+        bad_lines: ledger.bad_lines,
+    }
+}
+
+/// Compare the current index quality snapshot with `baseline_json`, applying `.bleedwire_quality_acks`.
+/// Reports metric regressions plus Blood-native checks (`needs`/`fails` drift, newly introduced dead
+/// code and clones). Acknowledged findings at or below their acked magnitude are suppressed and
+/// disclosed via `acked` / `stale_acks` / `bad_acks`.
+pub fn quality_delta_with_acks_xml(idx: Index, baseline_json: str, acks_text: str) -> str {
     let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
     if parsed is Option.None {
         return "<quality-delta error='bad-baseline' count='0'/>\n"
     }
     let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
     let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
-    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let raw_fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let fold: HistDeltaFold = hist_apply_acks(move raw_fold, acks_text)
     let out: str = ""
-    out.push("<quality-delta schema='${HIST_DELTA_SCHEMA}' baseline='${HIST_QUALITY_SCHEMA}' baseline_count='${base_rows.len()}' current_count='${idx.defs.len()}' new_count='${fold.new_count}' removed_count='${fold.removed_count}' count='${fold.rows.len()}' counts_floor='1'>\n")
+    out.push("<quality-delta schema='${HIST_DELTA_SCHEMA}' baseline='${HIST_QUALITY_SCHEMA}' baseline_count='${base_rows.len()}' current_count='${idx.defs.len()}' new_count='${fold.new_count}' removed_count='${fold.removed_count}' count='${fold.rows.len()}' acked='${fold.acked_count}' stale_acks='${fold.stale_acks}' bad_acks='${fold.bad_acks}' counts_floor='1'>\n")
     for i in 0..fold.rows.len() {
         let r: HistDeltaRow = fold.rows[i]
-        out.push("<row p='${xml_escape(r.path)}' t='${r.kind}' n='${xml_escape(r.name)}' key='${xml_escape(r.key)}' d_lines='${r.d_lines}' d_cc='${r.d_cc}' d_fan_in='${r.d_fan_in}' d_fan_out='${r.d_fan_out}' d_has_test='${r.d_has_test}'/>\n")
+        out.push("<row p='${xml_escape(r.path)}' t='${r.kind}' n='${xml_escape(r.name)}' key='${xml_escape(r.key)}' kinds='${xml_escape(r.kinds)}' d_lines='${r.d_lines}' d_cc='${r.d_cc}' d_fan_in='${r.d_fan_in}' d_fan_out='${r.d_fan_out}' d_has_test='${r.d_has_test}' d_needs='${r.d_needs}' d_fails='${r.d_fails}' new_dead='${r.new_dead}' new_clone='${r.new_clone}'")
+        if r.added_needs.len() > 0u64 {
+            out.push(" added_needs='${xml_escape(r.added_needs)}'")
+        }
+        if r.added_fails.len() > 0u64 {
+            out.push(" added_fails='${xml_escape(r.added_fails)}'")
+        }
+        if r.clone_fp.len() > 0u64 {
+            out.push(" clone_fp='${xml_escape(r.clone_fp)}'")
+        }
+        out.push("/>\n")
     }
     out.push("</quality-delta>\n")
     out
 }
 
-/// JSON mirror of `quality_delta_xml`.
-pub fn quality_delta_json(idx: Index, baseline_json: str) -> str {
+/// JSON mirror of `quality_delta_with_acks_xml`.
+pub fn quality_delta_with_acks_json(idx: Index, baseline_json: str, acks_text: str) -> str {
     let parsed: Option<Vec<HistQualityRow>> = hist_parse_baseline(baseline_json)
     if parsed is Option.None {
         return "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"error\":\"bad-baseline\",\"count\":0,\"rows\":[]}\n"
     }
     let base_rows: Vec<HistQualityRow> = parsed ?? Vec.new()
     let cur_rows: Vec<HistQualityRow> = hist_quality_rows(idx)
-    let fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
-    let out: str = "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"baseline\":\"${HIST_QUALITY_SCHEMA}\",\"baseline_count\":${base_rows.len()},\"current_count\":${idx.defs.len()},\"new_count\":${fold.new_count},\"removed_count\":${fold.removed_count},\"count\":${fold.rows.len()},\"rows\":["
+    let raw_fold: HistDeltaFold = hist_compute_delta(cur_rows, base_rows)
+    let fold: HistDeltaFold = hist_apply_acks(move raw_fold, acks_text)
+    let out: str = "{\"schema\":\"${HIST_DELTA_SCHEMA}\",\"baseline\":\"${HIST_QUALITY_SCHEMA}\",\"baseline_count\":${base_rows.len()},\"current_count\":${idx.defs.len()},\"new_count\":${fold.new_count},\"removed_count\":${fold.removed_count},\"count\":${fold.rows.len()},\"acked\":${fold.acked_count},\"stale_acks\":${fold.stale_acks},\"bad_acks\":${fold.bad_acks},\"rows\":["
     for i in 0..fold.rows.len() {
         if i > 0u64 {
             out.push(",")
         }
         let r: HistDeltaRow = fold.rows[i]
-        out.push("{\"p\":${json_escape(r.path)},\"t\":${json_escape(r.kind)},\"n\":${json_escape(r.name)},\"key\":${json_escape(r.key)},\"d_lines\":${r.d_lines},\"d_cc\":${r.d_cc},\"d_fan_in\":${r.d_fan_in},\"d_fan_out\":${r.d_fan_out},\"d_has_test\":${r.d_has_test}}")
+        out.push("{\"p\":${json_escape(r.path)},\"t\":${json_escape(r.kind)},\"n\":${json_escape(r.name)},\"key\":${json_escape(r.key)},\"kinds\":[")
+        let kparts: Vec<str> = r.kinds.split(",")
+        for ki in 0..kparts.len() {
+            if ki > 0u64 { out.push(",") }
+            out.push(json_escape(kparts[ki]))
+        }
+        out.push("],\"d_lines\":${r.d_lines},\"d_cc\":${r.d_cc},\"d_fan_in\":${r.d_fan_in},\"d_fan_out\":${r.d_fan_out},\"d_has_test\":${r.d_has_test},\"d_needs\":${r.d_needs},\"d_fails\":${r.d_fails},\"added_needs\":${json_escape(r.added_needs)},\"added_fails\":${json_escape(r.added_fails)},\"new_dead\":${r.new_dead},\"new_clone\":${r.new_clone},\"clone_fp\":${json_escape(r.clone_fp)}}")
     }
     out.push("]}\n")
     out
+}
+
+/// Compare the current index quality snapshot with `baseline_json` (without an acks ledger), as XML.
+pub fn quality_delta_xml(idx: Index, baseline_json: str) -> str {
+    quality_delta_with_acks_xml(idx, baseline_json, "")
+}
+
+/// JSON mirror of `quality_delta_xml`.
+pub fn quality_delta_json(idx: Index, baseline_json: str) -> str {
+    quality_delta_with_acks_json(idx, baseline_json, "")
 }

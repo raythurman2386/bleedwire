@@ -26,7 +26,7 @@ sha256sum target/bleedwire
 ```
 
 - [ ] `check` prints `ok: check`.
-- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 214 passed, 0 failed across 31 test files at
+- [ ] Fresh tests pass with `BLOOD_NO_VERDICT_CACHE=1` (expected 260 passed, 0 failed across 35 test files at
       the current `0.1.0` snapshot; do not rely on the verdict cache). Optionally also run
       `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching`.
 - [ ] `blood lint .` (or each workspace package) reports `ok: 0 lint findings` (`blood-lint.json` allowlist is
@@ -72,7 +72,7 @@ including new verbs (`deps`, `clones`, `pack-signatures`, `graph-query`).
 
 Run against bleedwire's own source (the vendored parser package lives outside `src/`; the
 explicit exclude is harmless, leaving 81 indexed `.blood` files: 78 parsed sources plus 3
-`package.blood` manifests and 31 test files):
+`package.blood` manifests and 35 test files):
 
 ```sh
 X='--exclude=vendor/blood-syntax'

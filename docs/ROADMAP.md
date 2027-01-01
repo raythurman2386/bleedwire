@@ -1,22 +1,22 @@
 # bleedwire roadmap: to a complete, highly functional product
 
 Current baseline (see `docs/RESEARCH.md`, `docs/DOGFOOD.md`, `docs/COMMANDS.md`): pure-Blood
-CLI + MCP for Blood source trees — exact vendored compiler parser with M0 fallback, manifest
-awareness (`package.blood`/`workspace.blood`), external/unresolved split, weighted PageRank
-with edge provenance and `amb=` disclosure, Blood-aligned test planner, per-file BLAKE3 parse
-cache with prune/size/entry caps, universal row-level `--max-tokens` and `--offset`/`--limit`,
-quota-governed pack-task v2, 60+ flags, 42 read-only MCP tools (protocol negotiation,
-tools/list pagination, universal per-tool shaping), 38 batch verbs, git history,
-exact-parser-validated edit planning with call-site arity/HEAD contract checks and
-`--verify[=parse|check|test|all]`, 214 tests across 31 test files, 0 lint findings/warnings,
-and a four-package workspace split (pure core, host CLI, MCP, vendored parser) plus
-production-hardening work: clause-correct signatures, cache semantic validation,
-package-aware `--deps`, `prop`/sibling test planning, atomic stale-checked edits, subdirectory
-git paths, workspace-member scoping, non-call/type/field/variant refs and dependency-aware
-resolution, git-baseline `--quality-delta`, changed-set `--test-gate`, `--situ`,
-`.gitignore`/`.ignore`/`--no-ignore`, `--max-file-size`, `--cache-prune`/`--cache-max-*`,
-`--run-trace`, safe escaping, and startup-context MCP skipped/doctor tools. Still open:
-typed/K2 resolution, parallel parse, manifest/graph cache, HTTP MCP, evals/bench gates.
+CLI + MCP for Blood source trees — exact vendored compiler parser with M0 fallback, AST-assisted
+typed resolution (`param`/`let`/field/return/`Self`, `@derive` impl synthesis, cross-package
+`priv` visibility), manifest awareness (`package.blood`/`workspace.blood`), external/unresolved
+split, weighted PageRank with edge provenance and `amb=` disclosure, pure BM25F `--for` retrieval
+with `name-exact`/`subtoken+body` routing, unified Blood-aligned test planner across CLI/MCP/batch
+with `untested` obligations and exit `6` partial verdict, two-tier BLAKE3 cache (Tier 1 corpus
+graph cache + Tier 2 per-file parse cache `exact-first+m0-fallback/v4`) with parallel
+`std.tasks.par_map` and `--max-memory` (exit `5`), universal row-level `--max-tokens` and
+`--offset`/`--limit`, quota-governed pack-task v2, orthogonal `--quality-panel` families/presets
+and Blood-native `--quality-delta` checks + acks, 70+ flags (including `--help-task`, `--wrap`,
+`.bleedwirerc`), 42 read-only MCP tools, 38 batch verbs, git history, exact-parser-validated edit
+planning with call-site arity/HEAD contract checks, `--apply` rollback on `--verify` failure plus
+symlink/dirty/untracked guards, held-out Blood evals (`scripts/eval.sh`) and benchmark gates
+(`scripts/bench.sh`), **260 tests across 35 test files**, 0 lint findings/warnings, and a
+four-package workspace split (pure core, host CLI, MCP, vendored parser). Still open: compiler K2
+store integration, multi-file edit transactions, HTTP MCP, and platform release matrix.
 
 This roadmap is ordered by dependency and user value. Effort is relative (S = days, M = 1–2
 weeks, L = multi-week for one focused developer).
@@ -292,12 +292,8 @@ gates, and no known claim-vs-behavior discrepancies.
 6. **Phase 7 evals** — start instrumentation during Phase 2–3, gate every release from then on.
 
 Remaining high-value sequence from the current snapshot:
-1. Typed/K2-assisted resolution and real Blood planner alignment (including batch
-   `test-gate` parity with the CLI planner).
-2. Manifest/graph cache layer and parallel deterministic parse; benchmark gates on self /
-   `blood-ttfx` / monorepo.
-3. Multi-file edit transactions/backups and dirty/untracked edit guards; expanded
-   quality-delta kinds.
-4. `--wrap` recipes, `--doctor` toolchain/cache diagnostics beyond index/git, and optional
-   history MCP only if the `.Stdio` capability boundary is deliberately revised.
-5. Held-out Blood eval suite + documented benchmark numbers per release.
+1. Optional compiler K2-assisted resolution and `test_plan_k2` integration.
+2. Multi-file `--edit-plan` transactions and `--merge-scout`.
+3. `--doctor` toolchain/cache/parser-vendor diagnostics beyond index/git, shell completions, and
+   optional history MCP only if the `.Stdio` capability boundary is deliberately revised.
+4. Multi-platform release pipeline (Linux/macOS/Windows/WASM) and fuzz corpus.

@@ -309,3 +309,53 @@ test "history: git quality baseline and working-tree change collection" {
         assert missing_opt is Option.None && missing_err == "git-unavailable"
     }
 }
+
+test "history: pr-context and situ use blood_test_plan sibling parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if !git_available("") {
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bleedwire-hist-tg")
+        let root: str = "/tmp/bleedwire-hist-tg-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all("$root/src")?
+        defer {
+            std.sys.Fs.remove_tree(root) ?? ()
+        }
+        let a_path: str = "$root/src/a.blood"
+        let a_tests_path: str = "$root/src/a_tests.blood"
+        let far_path: str = "$root/src/far.blood"
+        let base_a: str = "pub fn leaf() -> u64 { 1u64 }\n"
+        let sib_text: str = "test \"sibling no call\" { assert true }\n"
+        let far_text: str = "pub fn mid() -> u64 { leaf() }\ntest \"far transitive\" { mid() }\n"
+        std.sys.write_text(a_path.clone(), base_a)?
+        std.sys.write_text(a_tests_path.clone(), sib_text)?
+        std.sys.write_text(far_path.clone(), far_text)?
+        assert git_output(root, ["init", "-q"]) is Option.Some(_)
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-q", "-m", "one"]) is Option.Some(_)
+        let h1: str = (git_output(root, ["rev-parse", "HEAD"]) ?? "").trim().clone()
+
+        let mod_a: str = "pub fn leaf() -> u64 { 2u64 }\n"
+        std.sys.write_text(a_path.clone(), mod_a)?
+        let wt_idx: Index = build([
+            SourceFile { path: a_path.clone(), text: mod_a.clone() },
+            SourceFile { path: a_tests_path.clone(), text: sib_text.clone() },
+            SourceFile { path: far_path.clone(), text: far_text.clone() },
+        ])
+        let sx: str = situ_xml(wt_idx.clone(), root, "")
+        assert sx.contains("tests='1'")
+        assert sx.contains("n='sibling no call'")
+        assert !sx.contains("n='far transitive'")
+        let sj: str = situ_json(wt_idx.clone(), root, "")
+        assert sj.contains("\"tests\":1") && sj.contains("\"n\":\"sibling no call\"")
+
+        assert git_output(root, ["add", "."]) is Option.Some(_)
+        assert git_output(root, ["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-q", "-m", "two"]) is Option.Some(_)
+        let px: str = pr_context_xml(wt_idx.clone(), root, h1.clone())
+        assert px.contains("tests='1'")
+        assert px.contains("n='sibling no call'")
+        assert !px.contains("n='far transitive'")
+        let pj: str = pr_context_json(wt_idx, root, h1)
+        assert pj.contains("\"tests\":1") && pj.contains("\"n\":\"sibling no call\"")
+    }
+}

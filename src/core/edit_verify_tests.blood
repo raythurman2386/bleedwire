@@ -281,3 +281,19 @@ test "edit-verify: outputs are deterministic" {
         assert false
     }
 }
+
+test "edit-verify: git porcelain status classifier distinguishes clean, dirty, and untracked" {
+    assert edit_classify_git_status("") is Option.None
+    assert edit_classify_git_status("\n") is Option.None
+    assert edit_classify_git_status("!! ignored.blood\n") is Option.None
+    assert (edit_classify_git_status("?? src/new.blood\n") ?? "") == "untracked-target"
+    assert (edit_classify_git_status("?? src/new.blood\r\n") ?? "") == "untracked-target"
+    assert (edit_classify_git_status(" M src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("M  src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("MM src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("A  src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("AM src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status(" D src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("R  src/old.blood -> src/a.blood\n") ?? "") == "dirty-target"
+    assert (edit_classify_git_status("UU src/a.blood\n") ?? "") == "dirty-target"
+}

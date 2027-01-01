@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Posting pipeline, balance reconciliation, and sliding-window normalization.
+namespace ledger
+
+/// Validate an entry and return its net cents after deducting the basis-point settlement fee.
+pub fn apply_fee_and_validate(entry: Entry, rate_bps: i64) -> i64 fails { LedgerError } {
+    let _ok: bool = validate_entry(entry)?
+    let fee: money.Money = compute_fee(entry.amount, rate_bps)
+    entry.amount.cents - fee.cents
+}
+
+/// Post a single entry into the ledger and return its signed net delta in cents.
+pub fn post_entry(entry: Entry, rate_bps: i64) -> i64 fails { LedgerError } {
+    let net: i64 = apply_fee_and_validate(entry, rate_bps)?
+    match entry.kind {
+        EntryKind.Debit => 0i64 - net,
+        EntryKind.Credit => net,
+        EntryKind.Fee => 0i64 - net,
+    }
+}
+
+/// Post a batch of entries sequentially and return the aggregate net balance delta in cents.
+pub fn post_batch(entries: [Entry], rate_bps: i64) -> i64 fails { LedgerError } {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let delta: i64 = post_entry(entries[i], rate_bps)?
+        total = total + delta
+        i += 1u64
+    }
+    total
+}
+
+/// Summarize raw signed entry amounts into a single total cent figure.
+pub fn summarize_entries(entries: [Entry]) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: Entry = entries[i]
+        let signed: i64 = match e.kind {
+            EntryKind.Debit => 0i64 - e.amount.cents,
+            EntryKind.Credit => e.amount.cents,
+            EntryKind.Fee => 0i64 - e.amount.cents,
+        }
+        sum = sum + signed
+        i += 1u64
+    }
+    sum
+}
+
+/// Reconcile a set of entries and return a formatted net balance string.
+pub fn reconcile_balances(entries: [Entry]) -> str {
+    let net_cents: i64 = summarize_entries(entries)
+    let formatted: str = money.format_cents(net_cents)
+    "net=${formatted}"
+}
+
+/// Clamp a window of debit observations between lower and upper thresholds.
+/// Intentional Type-2 structural clone of `normalize_credit_window`.
+pub fn normalize_debit_window(xs: [i64], floor_val: i64, ceil_val: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(xs.len())
+    let idx: u64 = 0u64
+    while idx < xs.len() {
+        let cur: i64 = xs[idx]
+        let clamped: i64 = if cur < floor_val {
+            floor_val
+        } else if cur > ceil_val {
+            ceil_val
+        } else {
+            cur
+        }
+        out.push(clamped)
+        idx += 1u64
+    }
+    out
+}
+
+/// Clamp a window of credit observations between min and max thresholds.
+/// Intentional Type-2 structural clone of `normalize_debit_window`.
+pub fn normalize_credit_window(ys: [i64], min_cap: i64, max_cap: i64) -> Vec<i64> {
+    let res: Vec<i64> = Vec.with_capacity<i64>(ys.len())
+    let pos: u64 = 0u64
+    while pos < ys.len() {
+        let val: i64 = ys[pos]
+        let bounded: i64 = if val < min_cap {
+            min_cap
+        } else if val > max_cap {
+            max_cap
+        } else {
+            val
+        }
+        res.push(bounded)
+        pos += 1u64
+    }
+    res
+}

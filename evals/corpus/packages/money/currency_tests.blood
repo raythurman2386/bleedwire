@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Unit tests for money arithmetic and formatting.
+namespace money
+
+test "money add same currency" {
+    let a: Money = Money.new(1250i64, Currency.Usd) catch { _ => Money { cents: 0i64, currency: Currency.Usd } }
+    let b: Money = Money.new(750i64, Currency.Usd) catch { _ => Money { cents: 0i64, currency: Currency.Usd } }
+    let sum: Money = a.add(b) catch { _ => Money { cents: 0i64, currency: Currency.Usd } }
+    assert(sum.cents == 2000i64)
+}
+
+test "money scale basis points" {
+    let principal: Money = Money { cents: 10000i64, currency: Currency.Eur }
+    let fee: Money = principal.scale_bps(250i64)
+    assert(fee.cents == 250i64)
+}
+
+test "format cents decimal string" {
+    assert(format_cents(1205i64) == "12.05")
+    assert(format_cents(-50i64) == "-0.50")
+}

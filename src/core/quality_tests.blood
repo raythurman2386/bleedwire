@@ -96,3 +96,100 @@ test "history: bad baseline renders an error answer" {
     let x2: str = quality_delta_xml(idx, bad)
     assert x2.contains("error='bad-baseline'")
 }
+
+test "history: quality delta detects Blood-native needs/fails drift, new dead code, and new clones" {
+    let base_src: str = "pub fn worker(x: u64) -> u64 needs { std.sys.Stdio } { x }\npriv fn old_dead() -> u64 { 1u64 }\ntest \"t\" { worker(1u64) }\n"
+    let base_idx: Index = build([SourceFile { path: "src/b.blood", text: base_src }])
+    let baseline: str = quality_snapshot_json(base_idx)
+
+    // Current introduces:
+    //  1) added `std.sys.Fs` in `needs` and `std.sys.IoError` in `fails` on `worker`
+    //  2) newly introduced dead private function `fresh_dead` (while `old_dead` was already dead)
+    //  3) newly introduced Type-2 clone pair `dup_a` and `dup_b`
+    let cur_src: str = "pub fn worker(x: u64) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } { x }\npriv fn old_dead() -> u64 { 1u64 }\npriv fn fresh_dead() -> u64 { 2u64 }\npub fn dup_a(a: u64) -> u64 {\n    let x: u64 = a + 1u64\n    let y: u64 = x * 2u64\n    if y > 10u64 { return y }\n    x + y\n}\npub fn dup_b(p: u64) -> u64 {\n    let u: u64 = p + 1u64\n    let v: u64 = u * 2u64\n    if v > 10u64 { return v }\n    u + v\n}\ntest \"t\" { worker(1u64) }\n"
+    let cur_idx: Index = build([SourceFile { path: "src/b.blood", text: cur_src }])
+
+    let x: str = quality_delta_xml(cur_idx, baseline)
+    assert x.contains("count='4'")
+    assert x.contains("n='worker'")
+    assert x.contains("kinds='needs_drift,fails_drift'")
+    assert x.contains("d_needs='1'")
+    assert x.contains("added_needs='std.sys.Fs'")
+    assert x.contains("d_fails='1'")
+    assert x.contains("added_fails='std.sys.IoError'")
+    assert x.contains("n='fresh_dead'")
+    assert x.contains("new_dead='1'")
+    assert !x.contains("n='old_dead'")
+    assert x.contains("n='dup_a'")
+    assert x.contains("n='dup_b'")
+    assert x.contains("new_clone='1'")
+
+    let j: str = quality_delta_json(cur_idx, baseline)
+    assert j.contains("\"count\":4")
+    assert j.contains("\"added_needs\":\"std.sys.Fs\"")
+    assert j.contains("\"added_fails\":\"std.sys.IoError\"")
+    assert j.contains("\"new_dead\":1")
+    assert j.contains("\"new_clone\":1")
+    assert !j.contains("\"n\":\"old_dead\"")
+}
+
+test "history: quality acks ledger suppresses acked findings, ratchets on worsening, and counts stale/bad acks" {
+    let base_src: str = "pub fn api(x: u64) -> u64 { x }\ntest \"t\" { api(1u64) }\n"
+    let base_idx: Index = build([SourceFile { path: "src/c.blood", text: base_src }])
+    let baseline: str = quality_snapshot_json(base_idx)
+
+    let cur_src: str = "pub fn api(x: u64) -> u64 needs { std.sys.Fs } {\n    if x > 0u64 { return x }\n    0u64\n}\npriv fn unused_helper() -> u64 { 1u64 }\ntest \"t\" { api(1u64) }\n"
+    let cur_idx: Index = build([SourceFile { path: "src/c.blood", text: cur_src }])
+
+    // Unacked: 2 rows (api with metrics+needs_drift, unused_helper with dead_code)
+    let raw: str = quality_delta_xml(cur_idx, baseline)
+    assert raw.contains("count='2'")
+    assert raw.contains("acked='0'")
+    assert raw.contains("stale_acks='0'")
+
+    // Merge acks into ledger
+    let merged: QualityAckMerge = quality_merge_acks(cur_idx, baseline, "", "accepted migration")
+    assert merged.ok
+    assert merged.added == 3u64
+    assert merged.total == 3u64
+    assert merged.ledger_text.contains("ack dead_code src/c.blood:fn:unused_helper 1 accepted migration")
+    assert merged.ledger_text.contains("ack metrics src/c.blood:fn:api ")
+    assert merged.ledger_text.contains("ack needs_drift src/c.blood:fn:api 1 accepted migration")
+
+    // With acks applied: 0 gating rows, 3 acked findings, 0 stale
+    let acked_xml: str = quality_delta_with_acks_xml(cur_idx, baseline, merged.ledger_text)
+    assert acked_xml.contains("count='0'")
+    assert acked_xml.contains("acked='3'")
+    assert acked_xml.contains("stale_acks='0'")
+    assert !acked_xml.contains("<row ")
+
+    // Ratchet check: worsening `api` by adding a second capability re-surfaces `needs_drift`
+    let worse_src: str = "pub fn api(x: u64) -> u64 needs { std.sys.Fs, std.sys.Env } {\n    if x > 0u64 { return x }\n    0u64\n}\npriv fn unused_helper() -> u64 { 1u64 }\ntest \"t\" { api(1u64) }\n"
+    let worse_idx: Index = build([SourceFile { path: "src/c.blood", text: worse_src }])
+    let worse_xml: str = quality_delta_with_acks_xml(worse_idx, baseline, merged.ledger_text)
+    assert worse_xml.contains("count='1'")
+    assert worse_xml.contains("acked='2'")
+    assert worse_xml.contains("n='api'")
+    assert worse_xml.contains("kinds='needs_drift'")
+
+    // Stale + malformed ack lines are disclosed honestly
+    let extra_acks: str = "${merged.ledger_text}ack dead_code src/gone.blood:fn:ghost 1 old\nnot_a_valid_ack_line\n"
+    let stale_xml: str = quality_delta_with_acks_xml(cur_idx, baseline, extra_acks)
+    assert stale_xml.contains("count='0'")
+    assert stale_xml.contains("acked='3'")
+    assert stale_xml.contains("stale_acks='1'")
+    assert stale_xml.contains("bad_acks='1'")
+    let stale_json: str = quality_delta_with_acks_json(cur_idx, baseline, extra_acks)
+    assert stale_json.contains("\"count\":0")
+    assert stale_json.contains("\"acked\":3")
+    assert stale_json.contains("\"stale_acks\":1")
+    assert stale_json.contains("\"bad_acks\":1")
+}
+
+test "history: quality delta remains backwards-compatible with legacy v1 baselines lacking Blood-native fields" {
+    let base_idx: Index = hist_test_base_index()
+    let legacy: str = "{\n\"schema\":\"bleedwire.quality/v1\",\n\"version\":1,\n\"count\":2,\n\"defs\":[\n{\"key\":\"src/a.blood\\tfn\\ttarget\",\"path\":\"src/a.blood\",\"kind\":\"fn\",\"name\":\"target\",\"lines\":1,\"approx_cc\":0,\"fan_in\":1,\"fan_out\":0,\"has_test\":1},\n{\"key\":\"src/a.blood\\ttest\\tt\",\"path\":\"src/a.blood\",\"kind\":\"test\",\"name\":\"t\",\"lines\":1,\"approx_cc\":0,\"fan_in\":0,\"fan_out\":1,\"has_test\":1}\n]}\n"
+    let x: str = quality_delta_xml(base_idx, legacy)
+    assert !x.contains("error=")
+    assert x.contains("count='0'")
+}

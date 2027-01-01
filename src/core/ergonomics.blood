@@ -1,0 +1,765 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Agent ergonomics: deterministic `--help-task` verb router, `--wrap=AGENT` integration recipes,
+/// and pure `.bleedwirerc` config parsing. Zero host capabilities (`caps: []`).
+namespace bleedwire
+
+// ---------------------------------------------------------------------------------------------
+// Shared pure string helpers
+
+priv fn erg_lower(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn erg_shell_quote(s: str) -> str {
+    let out: str = "'"
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\'' {
+            out.push("'\\''")
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out.push("'")
+    out
+}
+
+priv fn erg_root_arg(root: str) -> str {
+    let r: str = root.trim().clone()
+    if r.len() == 0u64 { return ".".clone() }
+    r
+}
+
+priv fn erg_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '/' || b == '-' || b == ':'
+}
+
+priv fn erg_strip_punct(tok: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = tok.len()
+    while start < end {
+        let b: u8 = tok.byte(start)
+        if b == '(' || b == '[' || b == '{' || b == '\'' || b == '"' || b == '`' || b == ',' || b == ';' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b: u8 = tok.byte(end - 1u64)
+        if b == '?' || b == '!' || b == '.' || b == ',' || b == ';' || b == ':' || b == ')' || b == ']' || b == '}' || b == '\'' || b == '"' || b == '`' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end { return "".clone() }
+    tok[start..end].clone()
+}
+
+priv fn erg_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b: u8 = s.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1u64 } else { break }
+        }
+        let start: u64 = i
+        while i < n {
+            let b: u8 = s.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+            i += 1u64
+        }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn erg_first_quoted(s: str, q: u8) -> Option<str> {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == q {
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            while j < n && s.byte(j) != q { j += 1u64 }
+            if j < n && j > start {
+                return Option<str>.Some(s[start..j].clone())
+            }
+            return Option<str>.None
+        }
+        i += 1u64
+    }
+    Option<str>.None
+}
+
+priv fn erg_is_stopword(low: str) -> bool {
+    if low == "a" || low == "an" || low == "the" || low == "this" || low == "that" || low == "it" || low == "its" { return true }
+    if low == "i" || low == "we" || low == "you" || low == "my" || low == "our" || low == "me" { return true }
+    if low == "is" || low == "are" || low == "was" || low == "were" || low == "be" || low == "do" || low == "does" || low == "did" { return true }
+    if low == "what" || low == "who" || low == "where" || low == "when" || low == "why" || low == "how" || low == "which" { return true }
+    if low == "if" || low == "in" || low == "of" || low == "to" || low == "on" || low == "at" || low == "by" || low == "for" || low == "from" || low == "with" || low == "about" || low == "into" || low == "against" || low == "between" || low == "and" || low == "or" { return true }
+    if low == "find" || low == "show" || low == "get" || low == "list" || low == "check" || low == "run" || low == "look" || low == "search" || low == "read" || low == "inspect" { return true }
+    if low == "calls" || low == "call" || low == "called" || low == "calling" || low == "callers" || low == "caller" || low == "callees" || low == "callee" { return true }
+    if low == "defined" || low == "define" || low == "definition" || low == "defs" || low == "declared" || low == "symbol" || low == "function" || low == "fn" || low == "method" || low == "struct" || low == "enum" || low == "trait" { return true }
+    if low == "test" || low == "tests" || low == "cover" || low == "covers" || low == "covering" || low == "breaks" || low == "break" || low == "change" || low == "changing" || low == "modify" || low == "edit" || low == "editing" || low == "delete" { return true }
+    if low == "code" || low == "dead" || low == "duplicate" || low == "duplicates" || low == "clone" || low == "clones" || low == "file" || low == "files" || low == "repo" || low == "project" || low == "codebase" || low == "workspace" { return true }
+    if low == "pr" || low == "review" || low == "branch" || low == "trace" || low == "panic" || low == "stack" || low == "rules" || low == "rule" || low == "architecture" || low == "arch" || low == "orient" || low == "task" || low == "all" || low == "any" || low == "body" || low == "source" || low == "impact" || low == "safe" || low == "uses" || low == "using" { return true }
+    false
+}
+
+priv fn erg_looks_like_symbol(tok: str) -> bool {
+    if tok.len() == 0u64 { return false }
+    if tok.contains("_") || tok.contains("::") || tok.contains("->") || tok.contains(".blood") || tok.contains("/") { return true }
+    let has_upper_after_0: bool = false
+    let has_lower: bool = false
+    for i in 0..tok.len() {
+        let b: u8 = tok.byte(i)
+        if b >= 'a' && b <= 'z' { has_lower = true }
+        if i > 0u64 && b >= 'A' && b <= 'Z' { has_upper_after_0 = true }
+    }
+    has_upper_after_0 && has_lower
+}
+
+priv fn erg_extract_after(tokens: Vec<str>, kw: str) -> Option<str> {
+    for i in 0..tokens.len() {
+        let low: str = erg_lower(erg_strip_punct(tokens[i].clone()))
+        if low == kw && i + 1u64 < tokens.len() {
+            let cand: str = erg_strip_punct(tokens[i + 1u64].clone())
+            if cand.len() > 0u64 && !erg_is_stopword(erg_lower(cand.clone())) {
+                return Option<str>.Some(cand)
+            }
+        }
+    }
+    Option<str>.None
+}
+
+priv fn erg_extract_target(query: str) -> str {
+    if erg_first_quoted(query, '`') is Option.Some(q) { return q }
+    if erg_first_quoted(query, '\'') is Option.Some(q) {
+        if q.len() + 2u64 < query.len() { return q }
+    }
+    if erg_first_quoted(query, '"') is Option.Some(q) {
+        if q.len() + 2u64 < query.len() { return q }
+    }
+    let tokens: Vec<str> = erg_split_ws(query)
+    // Prefer tokens with explicit symbol/path shape (camelCase, snake_case, path, ::, ->)
+    for t in tokens {
+        let clean: str = erg_strip_punct(t.clone())
+        if clean.len() > 0u64 && erg_looks_like_symbol(clean.clone()) && !erg_is_stopword(erg_lower(clean.clone())) {
+            return clean
+        }
+    }
+    // Next prefer token immediately after key action words
+    let anchors: Vec<str> = ["calls", "call", "calling", "callers", "callees", "cover", "covers", "covering", "change", "changing", "modify", "edit", "editing", "expand", "uses", "using", "against", "of", "for", "is", "about", "around"]
+    for kw in anchors {
+        if erg_extract_after(tokens, kw) is Option.Some(c) { return c }
+    }
+    // Fallback: last non-stopword identifier-like token
+    let last: str = ""
+    for t in tokens {
+        let clean: str = erg_strip_punct(t.clone())
+        if clean.len() > 0u64 && !erg_is_stopword(erg_lower(clean.clone())) {
+            let ok: bool = for i in 0..clean.len() {
+                if !erg_is_ident_byte(clean.byte(i)) { break false }
+            } else {
+                true
+            }
+            if ok { last = clean }
+        }
+    }
+    last
+}
+
+priv fn erg_has_trace_shape(query: str) -> bool {
+    let n: u64 = query.len()
+    let i: u64 = 0u64
+    while i + 7u64 < n {
+        if query[i..i + 7u64] == ".blood:" {
+            let d: u8 = query.byte(i + 7u64)
+            if d >= '0' && d <= '9' { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn erg_strip_orient_prefix(query: str) -> str {
+    let trimmed: str = query.trim().clone()
+    let low: str = erg_lower(trimmed.clone())
+    let prefixes: Vec<str> = ["orient on task ", "orient on ", "orient ", "work on task ", "work on "]
+    for p in prefixes {
+        if low.starts_with(p.clone()) && trimmed.len() > p.len() {
+            return trimmed[p.len()..trimmed.len()].trim().clone()
+        }
+    }
+    trimmed
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. `--help-task=QUERY` deterministic verb router
+
+pub struct TaskRoute {
+    pub query: str,
+    pub status: str,
+    pub intent: str,
+    pub confidence: str,
+    pub score: u64,
+    pub command: str,
+    pub reason: str,
+    pub target: str,
+}
+
+priv fn erg_mk_route(query: str, intent: str, confidence: str, score: u64, command: str, reason: str, target: str) -> TaskRoute {
+    TaskRoute {
+        query: query.clone(),
+        status: "recommend".clone(),
+        intent: intent.clone(),
+        confidence: confidence.clone(),
+        score,
+        command: command.clone(),
+        reason: reason.clone(),
+        target: target.clone(),
+    }
+}
+
+priv struct RouteCtx {
+    root_q: str,
+    query: str,
+    low: str,
+    target: str,
+}
+
+priv fn erg_route_trace_pr_arch(c: RouteCtx) -> Option<TaskRoute> {
+    if erg_has_trace_shape(c.query) || c.low.contains("trace panic") || c.low.contains("stack trace") || c.low.contains("stacktrace") || c.low.contains("backtrace") || c.low.contains("panic") || c.low.contains("from trace") || c.low.contains("from-trace") {
+        let arg: str = if c.target.contains("/") || c.target.contains(".txt") || c.target.contains(".log") { c.target.clone() } else { "TRACE_FILE".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --from-trace=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "from-trace", "high", 95u64, cmd, "panic/stack-trace intent maps frames to indexed symbols via --from-trace", c.target))
+    }
+    if c.low.contains("review pr") || c.low.contains("pr context") || c.low.contains("pr-context") || c.low.contains("pull request") || c.low.contains("pr against") || c.low.contains("diff against") || c.low.contains("review branch") {
+        let tokens: Vec<str> = erg_split_ws(c.query)
+        let base: str = erg_extract_after(tokens, "against") ?? (if c.target.len() > 0u64 { c.target.clone() } else { "main".clone() })
+        let cmd: str = "bleedwire ${c.root_q} --pr-context=${erg_shell_quote(base)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "pr-context", "high", 95u64, cmd, "PR review intent maps to --pr-context=<base> for changed symbols, blast radius, and tests", base))
+    }
+    if c.low.contains("architecture") || c.low.contains("arch rule") || c.low.contains("arch check") || c.low.contains("check arch") || c.low.contains("layering") || c.low.contains("boundary violation") || c.low.contains("dependency rule") {
+        let rules: str = if c.target.contains(".") || c.target.contains("/") { c.target.clone() } else { "arch.rules".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --arch=${erg_shell_quote(rules)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "arch-check", "high", 95u64, cmd, "architecture/boundary rule check maps to --arch=<rules-file>", rules))
+    }
+    Option<TaskRoute>.None
+}
+
+priv fn erg_route_quality_analysis(c: RouteCtx) -> Option<TaskRoute> {
+    if c.low.contains("dead code") || c.low.contains("dead-code") || c.low.contains("unused function") || c.low.contains("unused symbol") || c.low.contains("unused code") || c.low.contains("unreachable code") || c.low.contains("orphan") {
+        let cmd: str = "bleedwire ${c.root_q} --dead-code"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "dead-code", "high", 95u64, cmd, "dead/unused code intent maps directly to --dead-code", ""))
+    }
+    if c.low.contains("duplicate") || c.low.contains("clone") || c.low.contains("copy-paste") || c.low.contains("copy paste") || c.low.contains("similar function") {
+        let cmd: str = "bleedwire ${c.root_q} --clones"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "clones", "high", 95u64, cmd, "duplicate/clone detection intent maps directly to --clones", ""))
+    }
+    if c.low.contains("quality delta") || c.low.contains("quality-delta") || c.low.contains("regression") || c.low.contains("made worse") || c.low.contains("make worse") {
+        let cmd: str = "bleedwire ${c.root_q} --quality-delta"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "quality-delta", "high", 95u64, cmd, "quality regression check maps to --quality-delta", ""))
+    }
+    if c.low.contains("quality panel") || c.low.contains("quality-panel") || c.low.contains("code quality") || c.low.contains("tech debt") || c.low.contains("code smell") {
+        let cmd: str = "bleedwire ${c.root_q} --quality-panel"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "quality-panel", "high", 95u64, cmd, "codebase quality audit maps to --quality-panel", ""))
+    }
+    if c.low.contains("hotspot") || c.low.contains("churn") || c.low.contains("most changed") {
+        let cmd: str = "bleedwire ${c.root_q} --hotspots"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "hotspots", "high", 95u64, cmd, "git churn/hotspot analysis maps to --hotspots", ""))
+    }
+    if c.low.contains("cochange") || c.low.contains("co-change") || c.low.contains("changed together") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "PATH".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --cochange=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "cochange", "high", 90u64, cmd, "co-change coupling query maps to --cochange=<path>", c.target))
+    }
+    if c.low.contains("who owns") || c.low.contains("owner") || c.low.contains("blame") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "PATH".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --owners=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "owners", "high", 90u64, cmd, "file ownership query maps to --owners=<path>", c.target))
+    }
+    Option<TaskRoute>.None
+}
+
+priv fn erg_route_graph_nav(c: RouteCtx) -> Option<TaskRoute> {
+    if c.low.contains("what test") || c.low.contains("which test") || c.low.contains("tests cover") || c.low.contains("test cover") || c.low.contains("test-gate") || c.low.contains("test gate") || c.low.contains("tests for") || c.low.contains("affected test") || c.low.contains("tests to run") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "@changed".clone() }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 90u64 }
+        let cmd: str = "bleedwire ${c.root_q} --test-gate=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "test-gate", "high", score, cmd, "test coverage/selection intent maps to --test-gate", arg))
+    }
+    if c.low.contains("what breaks") || c.low.contains("break if") || c.low.contains("breaks if") || c.low.contains("blast radius") || c.low.contains("impact") || c.low.contains("safe to change") || c.low.contains("ripple") || c.low.contains("transitive caller") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let conf: str = if c.target.len() > 0u64 { "high" } else { "medium" }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 75u64 }
+        let cmd: str = "bleedwire ${c.root_q} --impact=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "impact", conf, score, cmd, "change blast-radius intent maps to --impact=<symbol>", c.target))
+    }
+    if c.low.contains("edit check") || c.low.contains("edit-check") || c.low.contains("contract change") || c.low.contains("edit safety") || c.low.contains("safe to edit") || c.low.contains("signature change") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let conf: str = if c.target.len() > 0u64 { "high" } else { "medium" }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 75u64 }
+        let cmd: str = "bleedwire ${c.root_q} --edit-check=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "edit-check", conf, score, cmd, "pre/post-edit contract check maps to --edit-check=<symbol>", c.target))
+    }
+    if c.low.contains("who calls") || c.low.contains("what calls") || c.low.contains("callers") || c.low.contains("called by") || c.low.contains("references to") || c.low.contains("referencing") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let conf: str = if c.target.len() > 0u64 { "high" } else { "medium" }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 75u64 }
+        let cmd: str = "bleedwire ${c.root_q} --callers=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "symbol-callers", conf, score, cmd, "caller-lookup wording maps to --callers=<symbol>", c.target))
+    }
+    if c.low.contains("callees") || c.low.contains("what does") && c.low.contains("call") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let conf: str = if c.target.len() > 0u64 { "high" } else { "medium" }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 75u64 }
+        let cmd: str = "bleedwire ${c.root_q} --callees=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "symbol-callees", conf, score, cmd, "callee-lookup wording maps to --callees=<symbol>", c.target))
+    }
+    if c.low.contains("defined") || c.low.contains("declared") || c.low.contains("definition of") || c.low.contains("find def") || c.low.contains("defs of") || c.low.contains("locate symbol") || c.low.contains("find symbol") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let conf: str = if c.target.len() > 0u64 { "high" } else { "medium" }
+        let score: u64 = if c.target.len() > 0u64 { 95u64 } else { 75u64 }
+        let cmd: str = "bleedwire ${c.root_q} --defs=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "symbol-defs", conf, score, cmd, "definition-lookup wording maps to --defs=<symbol>", c.target))
+    }
+    if c.low.contains("expand") || c.low.contains("show body") || c.low.contains("read body") || c.low.contains("implementation of") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { "SYMBOL".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --expand=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "symbol-expand", "high", 90u64, cmd, "symbol body inspection maps to --expand=<symbol>", c.target))
+    }
+    if c.low.contains("path between") || c.low.contains("path from") || c.low.contains("call chain") || c.low.contains("->") {
+        let arg: str = if c.target.contains("->") { c.target.clone() } else { "SRC->DST".clone() }
+        let cmd: str = "bleedwire ${c.root_q} --path=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "call-path", "high", 90u64, cmd, "shortest call-chain query maps to --path=SRC->DST", c.target))
+    }
+    Option<TaskRoute>.None
+}
+
+priv fn erg_route_misc(c: RouteCtx) -> Option<TaskRoute> {
+    if c.low.contains("doc drift") || c.low.contains("doc-drift") || c.low.contains("stale doc") || c.low.contains("outdated doc") {
+        let cmd: str = "bleedwire ${c.root_q} --doc-drift"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "doc-drift", "high", 90u64, cmd, "stale documentation check maps to --doc-drift", ""))
+    }
+    if c.low.contains("recall") || c.low.contains("search docs") || c.low.contains("documentation about") {
+        let cmd: str = "bleedwire ${c.root_q} --recall=${erg_shell_quote(c.query)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "recall", "high", 85u64, cmd, "documentation search maps to --recall=<query>", c.target))
+    }
+    if c.low.contains("dependency graph") || c.low.contains("package deps") || c.low.contains("module deps") || c.low.contains("cycles") {
+        let cmd: str = "bleedwire ${c.root_q} --deps"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "deps", "high", 90u64, cmd, "package/namespace dependency graph maps to --deps", ""))
+    }
+    if c.low.contains("doctor") || c.low.contains("health check") || c.low.contains("diagnose") {
+        let cmd: str = "bleedwire ${c.root_q} --doctor"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "doctor", "high", 90u64, cmd, "index/repo health check maps to --doctor", ""))
+    }
+    if c.low.contains("metrics") || c.low.contains("complexity") {
+        let cmd: str = "bleedwire ${c.root_q} --metrics"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "metrics", "high", 90u64, cmd, "file/symbol metrics query maps to --metrics", ""))
+    }
+    if c.low.contains("outline") {
+        let cmd: str = "bleedwire ${c.root_q} --outline"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "outline", "high", 90u64, cmd, "file outline query maps to --outline", ""))
+    }
+    if c.low.contains("tree") || c.low.contains("directory structure") {
+        let cmd: str = "bleedwire ${c.root_q} --tree"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "tree", "high", 90u64, cmd, "directory tree overview maps to --tree", ""))
+    }
+    if c.low.contains("exemplar") || c.low.contains("example of") || c.low.contains("how to write") {
+        let cmd: str = "bleedwire ${c.root_q} --exemplar=${erg_shell_quote(c.query)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "exemplar", "high", 85u64, cmd, "exemplar pattern lookup maps to --exemplar=<task>", c.target))
+    }
+    if c.low.contains("grep") || c.low.contains("literal string") || c.low.contains("find string") {
+        let arg: str = if c.target.len() > 0u64 { c.target.clone() } else { c.query.clone() }
+        let cmd: str = "bleedwire ${c.root_q} --grep=${erg_shell_quote(arg)}"
+        return Option<TaskRoute>.Some(erg_mk_route(c.query, "grep", "high", 85u64, cmd, "literal text search maps to --grep=<text>", arg))
+    }
+    Option<TaskRoute>.None
+}
+
+/// Deterministically route a natural-language task description to the exact `bleedwire` command.
+pub fn help_task_route(root: str, query: str) -> TaskRoute {
+    let trimmed: str = query.trim().clone()
+    let root_q: str = erg_shell_quote(erg_root_arg(root))
+    if trimmed.len() == 0u64 {
+        return TaskRoute {
+            query: "".clone(),
+            status: "abstain".clone(),
+            intent: "none".clone(),
+            confidence: "low".clone(),
+            score: 0u64,
+            command: "bleedwire ${root_q}",
+            reason: "empty task query; run default ranked map or pass a task description".clone(),
+            target: "".clone(),
+        }
+    }
+    let low: str = erg_lower(trimmed.clone())
+    let target: str = erg_extract_target(trimmed.clone())
+    let ctx: RouteCtx = RouteCtx { root_q: root_q.clone(), query: trimmed.clone(), low: low.clone(), target }
+    if erg_route_trace_pr_arch(ctx) is Option.Some(r) { return r }
+    if erg_route_quality_analysis(ctx) is Option.Some(r) { return r }
+    if erg_route_graph_nav(ctx) is Option.Some(r) { return r }
+    if erg_route_misc(ctx) is Option.Some(r) { return r }
+    let task_arg: str = erg_strip_orient_prefix(trimmed.clone())
+    let explicit_orient: bool = low.contains("orient") || low.contains("how does") || low.contains("understand") || low.contains("where to start") || low.contains("explore") || low.contains("task")
+    let conf: str = if explicit_orient { "high" } else { "medium" }
+    let score: u64 = if explicit_orient { 90u64 } else { 70u64 }
+    let reason: str = if explicit_orient {
+        "task orientation intent maps to --for=<task> for ranked signatures and entry points"
+    } else {
+        "general task query defaults to --for=<task> for ranked orientation"
+    }
+    let cmd: str = "bleedwire ${root_q} --for=${erg_shell_quote(task_arg)}"
+    erg_mk_route(trimmed, "orient-task", conf, score, cmd, reason, task_arg)
+}
+
+pub fn help_task_xml(root: str, query: str) -> str {
+    let r: TaskRoute = help_task_route(root, query)
+    let out: str = "<task-route schema='bleedwire.help-task/v1' status='${xml_escape(r.status)}' intent='${xml_escape(r.intent)}' confidence='${xml_escape(r.confidence)}' score='${r.score}' query='${xml_escape(r.query)}' target='${xml_escape(r.target)}'>\n"
+    out.push("  <choice intent='${xml_escape(r.intent)}' confidence='${xml_escape(r.confidence)}' score='${r.score}' reason='${xml_escape(r.reason)}'>\n")
+    out.push("    <run>${xml_escape(r.command)}</run>\n")
+    out.push("  </choice>\n")
+    out.push("</task-route>\n")
+    out
+}
+
+pub fn help_task_json(root: str, query: str) -> str {
+    let r: TaskRoute = help_task_route(root, query)
+    "{\"schema\":\"bleedwire.help-task/v1\",\"status\":${json_escape(r.status)},\"intent\":${json_escape(r.intent)},\"confidence\":${json_escape(r.confidence)},\"score\":${r.score},\"query\":${json_escape(r.query)},\"target\":${json_escape(r.target)},\"command\":${json_escape(r.command)},\"reason\":${json_escape(r.reason)}}\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. `--wrap=AGENT` integration recipes
+
+pub struct WrapRecipe {
+    pub ok: bool,
+    pub agent: str,
+    pub mode: str,
+    pub config_path: str,
+    pub config_format: str,
+    pub config_snippet: str,
+    pub rules_path: str,
+    pub rules_snippet: str,
+    pub cli_command: str,
+    pub summary: str,
+}
+
+pub fn wrap_supported_agents() -> Vec<str> {
+    ["claude".clone(), "codex".clone(), "opencode".clone(), "cursor".clone(), "generic".clone()]
+}
+
+pub fn wrap_is_known(raw: str) -> bool {
+    let a: str = erg_lower(raw.trim().clone())
+    if a.len() == 0u64 || a == "list" { return true }
+    a == "claude" || a == "codex" || a == "opencode" || a == "cursor" || a == "generic"
+}
+
+priv fn wrap_rules_body() -> str {
+    let out: str = "## bleedwire — deterministic call-graph & quality tool for Blood repos\n"
+    out.push("Reach for `bleedwire` BEFORE blind grep or whole-file reads.\n")
+    out.push("- Orient on a task: `bleedwire . --for=\"<task in words>\"` (ranked signatures) or `--pack-task=\"<task>\"`.\n")
+    out.push("- Locate symbols: `bleedwire . --defs=NAME` and read a single body with `--expand=NAME`.\n")
+    out.push("- Before changing a contract: `bleedwire . --edit-check=NAME`, `--callers=NAME`, or `--impact=NAME`.\n")
+    out.push("- Before finishing: `bleedwire . --test-gate=@changed` (or `--test-gate=NAME`) and `--quality-delta`.\n")
+    out.push("- Unsure which flag fits: `bleedwire --help-task=\"<question>\"`.\n")
+    out.push("- Epistemic contract: zero means \"none found\" (never \"none exists\"); `counts_floor='1'` counts are floors.\n")
+    out
+}
+
+priv fn wrap_mcp_json_standard() -> str {
+    "{\n  \"mcpServers\": {\n    \"bleedwire\": {\n      \"command\": \"bleedwire\",\n      \"args\": [\".\", \"--mcp\"]\n    }\n  }\n}\n"
+}
+
+pub fn wrap_recipe(raw: str) -> WrapRecipe {
+    let a: str = erg_lower(raw.trim().clone())
+    let rules: str = wrap_rules_body()
+    if a == "claude" {
+        return WrapRecipe {
+            ok: true,
+            agent: "claude".clone(),
+            mode: "cli-first".clone(),
+            config_path: ".mcp.json".clone(),
+            config_format: "json".clone(),
+            config_snippet: wrap_mcp_json_standard(),
+            rules_path: "CLAUDE.md".clone(),
+            rules_snippet: rules,
+            cli_command: "claude mcp add bleedwire -- bleedwire . --mcp".clone(),
+            summary: "Claude Code: call CLI directly via CLAUDE.md rules or register read-only MCP server".clone(),
+        }
+    }
+    if a == "codex" {
+        let toml: str = "[mcp_servers.bleedwire]\ncommand = \"bleedwire\"\nargs = [\".\", \"--mcp\"]\n"
+        return WrapRecipe {
+            ok: true,
+            agent: "codex".clone(),
+            mode: "cli-first".clone(),
+            config_path: "~/.codex/config.toml".clone(),
+            config_format: "toml".clone(),
+            config_snippet: toml,
+            rules_path: "AGENTS.md".clone(),
+            rules_snippet: rules,
+            cli_command: "bleedwire . --for=\"<task>\"".clone(),
+            summary: "OpenAI Codex CLI: add rules to AGENTS.md and optional MCP stanza to ~/.codex/config.toml".clone(),
+        }
+    }
+    if a == "opencode" {
+        let oc_json: str = "{\n  \"mcp\": {\n    \"bleedwire\": {\n      \"type\": \"local\",\n      \"command\": [\"bleedwire\", \".\", \"--mcp\"]\n    }\n  }\n}\n"
+        return WrapRecipe {
+            ok: true,
+            agent: "opencode".clone(),
+            mode: "cli-first".clone(),
+            config_path: "opencode.json".clone(),
+            config_format: "json".clone(),
+            config_snippet: oc_json,
+            rules_path: "AGENTS.md".clone(),
+            rules_snippet: rules,
+            cli_command: "bleedwire . --for=\"<task>\"".clone(),
+            summary: "OpenCode: add rules to AGENTS.md and local MCP entry to opencode.json".clone(),
+        }
+    }
+    if a == "cursor" {
+        let mdc: str = "---\ndescription: Use bleedwire for Blood codebase navigation, impact, and test selection\nalwaysApply: true\n---\n${rules}"
+        return WrapRecipe {
+            ok: true,
+            agent: "cursor".clone(),
+            mode: "mcp-first".clone(),
+            config_path: ".cursor/mcp.json".clone(),
+            config_format: "json".clone(),
+            config_snippet: wrap_mcp_json_standard(),
+            rules_path: ".cursor/rules/bleedwire.mdc".clone(),
+            rules_snippet: mdc,
+            cli_command: "bleedwire . --mcp".clone(),
+            summary: "Cursor: register read-only MCP in .cursor/mcp.json and paste rules into .cursor/rules/bleedwire.mdc".clone(),
+        }
+    }
+    if a == "generic" {
+        return WrapRecipe {
+            ok: true,
+            agent: "generic".clone(),
+            mode: "cli+mcp".clone(),
+            config_path: "mcp.json".clone(),
+            config_format: "json".clone(),
+            config_snippet: wrap_mcp_json_standard(),
+            rules_path: "AGENT_RULES.md".clone(),
+            rules_snippet: rules,
+            cli_command: "bleedwire . --for=\"<task>\"".clone(),
+            summary: "Generic agent: standard mcpServers JSON stanza plus concise CLI-first rules".clone(),
+        }
+    }
+    WrapRecipe {
+        ok: false,
+        agent: a,
+        mode: "".clone(),
+        config_path: "".clone(),
+        config_format: "".clone(),
+        config_snippet: "".clone(),
+        rules_path: "".clone(),
+        rules_snippet: "".clone(),
+        cli_command: "".clone(),
+        summary: "".clone(),
+    }
+}
+
+pub fn wrap_xml(raw: str) -> str {
+    let a: str = erg_lower(raw.trim().clone())
+    if a.len() == 0u64 || a == "list" {
+        let agents: Vec<str> = wrap_supported_agents()
+        let out: str = "<wrap-list schema='bleedwire.wrap/v1' count='${agents.len()}'>\n"
+        for name in agents {
+            let r: WrapRecipe = wrap_recipe(name)
+            out.push("  <agent name='${xml_escape(r.agent)}' mode='${xml_escape(r.mode)}' config_path='${xml_escape(r.config_path)}' config_format='${xml_escape(r.config_format)}' rules_path='${xml_escape(r.rules_path)}' summary='${xml_escape(r.summary)}'/>\n")
+        }
+        out.push("</wrap-list>\n")
+        return out
+    }
+    let r: WrapRecipe = wrap_recipe(a)
+    if !r.ok {
+        return "<wrap schema='bleedwire.wrap/v1' error='unknown-agent' agent='${xml_escape(raw.trim().clone())}' supported='claude,codex,opencode,cursor,generic'/>\n"
+    }
+    let out: str = "<wrap schema='bleedwire.wrap/v1' agent='${xml_escape(r.agent)}' mode='${xml_escape(r.mode)}' config_path='${xml_escape(r.config_path)}' config_format='${xml_escape(r.config_format)}' rules_path='${xml_escape(r.rules_path)}' cli_command='${xml_escape(r.cli_command)}' summary='${xml_escape(r.summary)}'>\n"
+    out.push("  <config path='${xml_escape(r.config_path)}' format='${xml_escape(r.config_format)}'>${xml_escape(r.config_snippet)}</config>\n")
+    out.push("  <rules path='${xml_escape(r.rules_path)}'>${xml_escape(r.rules_snippet)}</rules>\n")
+    out.push("</wrap>\n")
+    out
+}
+
+pub fn wrap_json(raw: str) -> str {
+    let a: str = erg_lower(raw.trim().clone())
+    if a.len() == 0u64 || a == "list" {
+        let agents: Vec<str> = wrap_supported_agents()
+        let out: str = "{\"schema\":\"bleedwire.wrap/v1\",\"count\":${agents.len()},\"agents\":["
+        for i in 0..agents.len() {
+            if i > 0u64 { out.push(",") }
+            let r: WrapRecipe = wrap_recipe(agents[i].clone())
+            out.push("{\"name\":${json_escape(r.agent)},\"mode\":${json_escape(r.mode)},\"config_path\":${json_escape(r.config_path)},\"config_format\":${json_escape(r.config_format)},\"rules_path\":${json_escape(r.rules_path)},\"summary\":${json_escape(r.summary)}}")
+        }
+        out.push("]}\n")
+        return out
+    }
+    let r: WrapRecipe = wrap_recipe(a)
+    if !r.ok {
+        return "{\"schema\":\"bleedwire.wrap/v1\",\"error\":\"unknown-agent\",\"agent\":${json_escape(raw.trim().clone())},\"supported\":[\"claude\",\"codex\",\"opencode\",\"cursor\",\"generic\"]}\n"
+    }
+    "{\"schema\":\"bleedwire.wrap/v1\",\"agent\":${json_escape(r.agent)},\"mode\":${json_escape(r.mode)},\"config_path\":${json_escape(r.config_path)},\"config_format\":${json_escape(r.config_format)},\"rules_path\":${json_escape(r.rules_path)},\"cli_command\":${json_escape(r.cli_command)},\"summary\":${json_escape(r.summary)},\"config_snippet\":${json_escape(r.config_snippet)},\"rules_snippet\":${json_escape(r.rules_snippet)}}\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. `.bleedwirerc` pure config parser
+
+pub struct RcConfig {
+    pub excludes: Vec<str>,
+    pub top_k: Option<u64>,
+    pub depth: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_file_size: Option<u64>,
+    pub cache_max_bytes: Option<u64>,
+    pub cache_max_entries: Option<u64>,
+    pub no_ignore: Option<bool>,
+    pub no_cache: Option<bool>,
+    pub quality_preset: Option<str>,
+    pub quality_cut: Option<u64>,
+    pub docs_dir: Option<str>,
+    pub warnings: Vec<str>,
+}
+
+priv fn rc_empty() -> RcConfig {
+    RcConfig {
+        excludes: Vec.new<str>(),
+        top_k: Option<u64>.None,
+        depth: Option<u64>.None,
+        max_bytes: Option<u64>.None,
+        max_tokens: Option<u64>.None,
+        max_file_size: Option<u64>.None,
+        cache_max_bytes: Option<u64>.None,
+        cache_max_entries: Option<u64>.None,
+        no_ignore: Option<bool>.None,
+        no_cache: Option<bool>.None,
+        quality_preset: Option<str>.None,
+        quality_cut: Option<u64>.None,
+        docs_dir: Option<str>.None,
+        warnings: Vec.new<str>(),
+    }
+}
+
+priv fn rc_parse_u64(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None
+    }
+}
+
+priv fn rc_parse_bool(s: str) -> Option<bool> {
+    let low: str = erg_lower(s.trim().clone())
+    if low == "true" || low == "1" || low == "yes" || low == "on" { return Option<bool>.Some(true) }
+    if low == "false" || low == "0" || low == "no" || low == "off" { return Option<bool>.Some(false) }
+    Option<bool>.None
+}
+
+priv fn rc_unquote(s: str) -> str {
+    let t: str = s.trim().clone()
+    if t.len() >= 2u64 {
+        let first: u8 = t.byte(0u64)
+        let last: u8 = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1u64..t.len() - 1u64].clone()
+        }
+    }
+    t
+}
+
+priv fn rc_find_eq(line: str) -> Option<u64> {
+    for i in 0..line.len() {
+        if line.byte(i) == '=' { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn rc_apply_kv(mut cfg: RcConfig, key: str, val: str, has_val: bool, line_no: u64) {
+    if key == "exclude" {
+        if val.len() > 0u64 { cfg.excludes.push(val.clone()) } else { cfg.warnings.push("line ${line_no}: empty exclude") }
+        return
+    }
+    if key == "no-ignore" {
+        if !has_val { cfg.no_ignore = Option<bool>.Some(true); return }
+        if rc_parse_bool(val.clone()) is Option.Some(b) { cfg.no_ignore = Option<bool>.Some(b) } else { cfg.warnings.push("line ${line_no}: invalid bool for no-ignore") }
+        return
+    }
+    if key == "no-cache" {
+        if !has_val { cfg.no_cache = Option<bool>.Some(true); return }
+        if rc_parse_bool(val.clone()) is Option.Some(b) { cfg.no_cache = Option<bool>.Some(b) } else { cfg.warnings.push("line ${line_no}: invalid bool for no-cache") }
+        return
+    }
+    if key == "quality-preset" {
+        let p: str = erg_lower(val.clone())
+        if p == "strict" || p == "default" || p == "lenient" {
+            cfg.quality_preset = Option<str>.Some(p)
+        } else {
+            cfg.warnings.push("line ${line_no}: invalid quality-preset")
+        }
+        return
+    }
+    if key == "docs-dir" {
+        if val.len() > 0u64 { cfg.docs_dir = Option<str>.Some(val.clone()) } else { cfg.warnings.push("line ${line_no}: empty docs-dir") }
+        return
+    }
+    if key == "top-k" || key == "depth" || key == "max-bytes" || key == "max-tokens" || key == "max-file-size" || key == "cache-max-bytes" || key == "cache-max-entries" || key == "quality-cut" {
+        let n_opt: Option<u64> = rc_parse_u64(val.clone())
+        if n_opt is Option.None {
+            cfg.warnings.push("line ${line_no}: invalid integer for ${key}")
+            return
+        }
+        let n: u64 = n_opt ?? 0u64
+        if key == "quality-cut" && n == 0u64 {
+            cfg.warnings.push("line ${line_no}: quality-cut must be > 0")
+            return
+        }
+        if key == "top-k" { cfg.top_k = Option<u64>.Some(n) }
+        else if key == "depth" { cfg.depth = Option<u64>.Some(n) }
+        else if key == "max-bytes" { cfg.max_bytes = Option<u64>.Some(n) }
+        else if key == "max-tokens" { cfg.max_tokens = Option<u64>.Some(n) }
+        else if key == "max-file-size" { cfg.max_file_size = Option<u64>.Some(n) }
+        else if key == "cache-max-bytes" { cfg.cache_max_bytes = Option<u64>.Some(n) }
+        else if key == "cache-max-entries" { cfg.cache_max_entries = Option<u64>.Some(n) }
+        else if key == "quality-cut" { cfg.quality_cut = Option<u64>.Some(n) }
+        return
+    }
+    cfg.warnings.push("line ${line_no}: unknown key ${key}")
+}
+
+/// Parse `.bleedwirerc` text (`key=value` or `--flag` lines, `#` comments, blank lines ignored).
+pub fn parse_bleedwirerc(text: str) -> RcConfig {
+    let cfg: RcConfig = rc_empty()
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let raw: str = lines[i].trim().clone()
+        if raw.len() == 0u64 || raw.byte(0u64) == '#' { continue }
+        let body: str = if raw.starts_with("--") { raw[2u64..raw.len()].trim().clone() } else { raw }
+        if body.len() == 0u64 { continue }
+        if rc_find_eq(body.clone()) is Option.Some(eq_pos) {
+            let k: str = erg_lower(body[0u64..eq_pos].trim().clone())
+            let v: str = rc_unquote(body[eq_pos + 1u64..body.len()].clone())
+            rc_apply_kv(mut cfg, k, v, true, i + 1u64)
+        } else {
+            let k: str = erg_lower(body.clone())
+            rc_apply_kv(mut cfg, k, "".clone(), false, i + 1u64)
+        }
+    }
+    cfg
+}

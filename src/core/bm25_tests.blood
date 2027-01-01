@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Unit tests for pure BM25 lexical-only `--for` retrieval, subtoken splitting,
+/// `name-exact` vs `subtoken+body` routing, and route disclosure.
+namespace bleedwire
+
+test "bm25 split_subtokens handles camelCase PascalCase snake_case acronyms and punctuation" {
+    let a: Vec<str> = split_subtokens("camelCaseIdentifier")
+    assert a.len() == 3u64 && a[0] == "camel" && a[1] == "case" && a[2] == "identifier"
+
+    let b: Vec<str> = split_subtokens("PascalCaseName")
+    assert b.len() == 3u64 && b[0] == "pascal" && b[1] == "case" && b[2] == "name"
+
+    let c: Vec<str> = split_subtokens("reconcile_net_balances")
+    assert c.len() == 3u64 && c[0] == "reconcile" && c[1] == "net" && c[2] == "balances"
+
+    let d: Vec<str> = split_subtokens("parseHTMLDoc")
+    assert d.len() == 3u64 && d[0] == "parse" && d[1] == "html" && d[2] == "doc"
+
+    let e: Vec<str> = split_subtokens("HTTPServer")
+    assert e.len() == 2u64 && e[0] == "http" && e[1] == "server"
+
+    let f: Vec<str> = split_subtokens("Money.scale_bps")
+    assert f.len() == 3u64 && f[0] == "money" && f[1] == "scale" && f[2] == "bps"
+
+    let g: Vec<str> = split_subtokens("src/core/parse_v2.blood")
+    assert g.len() == 5u64 && g[0] == "src" && g[1] == "core" && g[2] == "parse" && g[3] == "v2" && g[4] == "blood"
+}
+
+test "bm25_ln matches reference natural logarithm values" {
+    let l1: f64 = bm25_ln(1.0f64)
+    assert l1 > -0.0001f64 && l1 < 0.0001f64
+    let le: f64 = bm25_ln(2.718281828459045f64)
+    assert le > 0.9999f64 && le < 1.0001f64
+    let l10: f64 = bm25_ln(10.0f64)
+    assert l10 > 2.3024f64 && l10 < 2.3027f64
+    let lhalf: f64 = bm25_ln(0.5f64)
+    assert lhalf > -0.6933f64 && lhalf < -0.6930f64
+}
+
+test "bm25 query-shape router distinguishes name-exact from subtoken+body" {
+    let f: SourceFile = SourceFile {
+        path: "src/ledger.blood",
+        text: "pub struct Money { pub cents: i64 }\npub fn Money.scale_bps(m: Money, bps: i64) -> i64 { (m.cents * bps) / 10000i64 }\npub fn rankGraphTeleport(n: u64) -> u64 { n }\npub fn reconcile_balances(x: u64) -> u64 { x }\n",
+    }
+    let idx: Index = build([f])
+    assert bm25_route_for(idx, "reconcile_balances") == "name-exact"
+    assert bm25_route_for(idx, "Money.scale_bps") == "name-exact"
+    assert bm25_route_for(idx, "scale_bps") == "name-exact"
+    assert bm25_route_for(idx, "rankGraphTeleport") == "name-exact"
+    assert bm25_route_for(idx, "reconcile_") == "name-exact"
+    assert bm25_route_for(idx, "reconcile net balance summary") == "subtoken+body"
+    assert bm25_route_for(idx, "how does scale bps work") == "subtoken+body"
+    assert bm25_route_for(idx, "nonexistent") == "subtoken+body"
+    assert bm25_route_for(idx, "") == "subtoken+body"
+}
+
+test "bm25 lexical-only retrieval separates exact target from high-PageRank hub" {
+    // Build a graph where `hub_dispatch` has high PageRank (many callers) while
+    // `parse_invoice_tax` is an uncalled leaf with low PageRank.
+    let src: str = "pub fn hub_dispatch(x: u64) -> u64 { x + 1u64 }\npub fn caller_a() -> u64 { hub_dispatch(1u64) }\npub fn caller_b() -> u64 { hub_dispatch(2u64) }\npub fn caller_c() -> u64 { hub_dispatch(3u64) }\npub fn caller_d() -> u64 { hub_dispatch(4u64) }\npub fn caller_e() -> u64 { hub_dispatch(5u64) }\n/// Computes invoice tax rate for a line item.\npub fn parse_invoice_tax(amount: u64) -> u64 { hub_dispatch(amount) }\n"
+    let idx: Index = build([SourceFile { path: "src/billing.blood", text: src }])
+    let hub_id: u64 = find_defs(idx, "hub_dispatch")[0]
+    let target_id: u64 = find_defs(idx, "parse_invoice_tax")[0]
+    // Verify the hub really has strictly higher PageRank than the target.
+    assert idx.rank[hub_id] > idx.rank[target_id]
+
+    // Natural-language query via subtoken+body must rank the exact target #1 over the hub.
+    let nl_scores: Vec<f64> = rank_for(idx, "invoice tax rate")
+    let nl_top: Vec<u64> = ranked_ids(idx, nl_scores, 3u64, true)
+    assert nl_top[0] == target_id
+    assert nl_scores[target_id] > nl_scores[hub_id]
+
+    // Identifier query via name-exact must rank the exact target #1 and never let the hub win.
+    let id_scores: Vec<f64> = rank_for(idx, "parse_invoice_tax")
+    let id_top: Vec<u64> = ranked_ids(idx, id_scores, 3u64, true)
+    assert id_top[0] == target_id
+    assert id_scores[target_id] > id_scores[hub_id]
+}
+
+test "bm25 name-exact boosts exact match first and mentioners above unrelated defs" {
+    let src: str = "pub fn compute_fee(amount: u64) -> u64 { amount / 100u64 }\npub fn apply_settlement(amount: u64) -> u64 { compute_fee(amount) + amount }\npub fn unrelated_render(x: u64) -> u64 { x }\n"
+    let idx: Index = build([SourceFile { path: "src/fees.blood", text: src }])
+    let fee_id: u64 = find_defs(idx, "compute_fee")[0]
+    let caller_id: u64 = find_defs(idx, "apply_settlement")[0]
+    let unrel_id: u64 = find_defs(idx, "unrelated_render")[0]
+    assert bm25_route_for(idx, "compute_fee") == "name-exact"
+    let scores: Vec<f64> = rank_for(idx, "compute_fee")
+    assert scores[fee_id] > scores[caller_id]
+    assert scores[caller_id] > scores[unrel_id]
+}
+
+test "bm25 subtoken+body scores body tokens and demotes tests unless query mentions tests" {
+    let prod: SourceFile = SourceFile {
+        path: "src/money.blood",
+        text: "/// Formats integer cents into a decimal string.\npub fn format_cents(cents: i64) -> str {\n    let whole: i64 = cents / 100i64\n    if whole >= 0i64 { \"pos\" } else { \"neg\" }\n}\n",
+    }
+    let tests: SourceFile = SourceFile {
+        path: "src/money_tests.blood",
+        text: "test \"format cents decimal string\" {\n    let s: str = format_cents(125i64)\n    assert s.len() > 0u64\n}\n",
+    }
+    let idx: Index = build([prod, tests])
+    let fn_id: u64 = find_defs(idx, "format_cents")[0]
+    let test_id: u64 = find_defs(idx, "format cents decimal string")[0]
+
+    // Production task: test def is demoted so production fn wins top-1.
+    let prod_scores: Vec<f64> = rank_for(idx, "format integer cents decimal string")
+    assert prod_scores[fn_id] > prod_scores[test_id]
+
+    // Explicit test query: test def is NOT demoted.
+    let (_, ex_test) = bm25_explain_for(idx, "test format cents decimal string", 5u64)
+    let saw_undemoted: bool = false
+    for ex in ex_test {
+        if ex.def_id == test_id && ex.demote > 0.99f64 {
+            saw_undemoted = true
+        }
+    }
+    assert saw_undemoted
+}
+
+test "bm25 route disclosure appears in render_for and explain_rank XML and JSON" {
+    let f: SourceFile = SourceFile {
+        path: "src/parse.blood",
+        text: "/// Parses a widget token stream.\npub fn parseWidgetToken(x: u64) -> u64 { x }\npub fn other_fn() -> u64 { 0u64 }\n",
+    }
+    let idx: Index = build([f])
+
+    // name-exact route disclosure
+    let s1: Vec<f64> = rank_for(idx, "parseWidgetToken")
+    let x1: str = render_for(idx, "parseWidgetToken", s1, 5u64)
+    assert x1.contains("<for task='parseWidgetToken' top_k='5' route='name-exact'>")
+    let j1: str = render_for_json(idx, "parseWidgetToken", s1, 5u64)
+    let v1: std.json.Value = std.json.decode<std.json.Value>(j1)?
+    assert v1.get("route")? == std.json.Value.Str { value: "name-exact" }
+
+    // subtoken+body route disclosure
+    let s2: Vec<f64> = rank_for(idx, "widget token stream")
+    let x2: str = render_for(idx, "widget token stream", s2, 5u64)
+    assert x2.contains("<for task='widget token stream' top_k='5' route='subtoken+body'>")
+    let j2: str = render_for_json(idx, "widget token stream", s2, 5u64)
+    let v2: std.json.Value = std.json.decode<std.json.Value>(j2)?
+    assert v2.get("route")? == std.json.Value.Str { value: "subtoken+body" }
+
+    // explain-rank XML & JSON disclose route, method, and BM25 breakdown
+    let ex_xml: str = explain_rank_xml(idx, "parseWidgetToken", 5u64)
+    assert ex_xml.contains("route='name-exact'")
+    assert ex_xml.contains("method='bm25(k1=1.5,b=0.75,name*4,doc*2.5,sig*1.5,path*1,body*1)'")
+    assert ex_xml.contains("bm25='") && ex_xml.contains("boost='") && ex_xml.contains("demote='")
+    let ex_json: str = explain_rank_json(idx, "parseWidgetToken", 5u64)
+    let ev: std.json.Value = std.json.decode<std.json.Value>(ex_json)?
+    assert ev.get("route")? == std.json.Value.Str { value: "name-exact" }
+    assert ev.get("method")? == std.json.Value.Str { value: "bm25(k1=1.5,b=0.75,name*4,doc*2.5,sig*1.5,path*1,body*1)" }
+}

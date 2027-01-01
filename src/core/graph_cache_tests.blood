@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Pure unit tests for corpus graph cache keying/codec/validation and `--max-memory` helpers.
+namespace bleedwire
+
+priv fn gc_sample_files() -> Vec<SourceFile> {
+    let files: Vec<SourceFile> = Vec.new<SourceFile>()
+    files.push(SourceFile { path: "package.blood", text: "Package {\n    name: \"demo\"\n    src: \"src\"\n    entry: \"demo.main\"\n}\n" })
+    files.push(SourceFile { path: "src/a.blood", text: "namespace demo\n/// Adds.\npub fn add(x: u64, y: u64) -> u64 { x + y }\npub fn main() -> u64 { add(1u64, 2u64) }\n" })
+    files.push(SourceFile { path: "src/a_tests.blood", text: "test \"adds\" { main() }\n" })
+    files
+}
+
+test "graph_cache: key is deterministic, order-independent, and sensitive to manifest/source/mode" {
+    let files_a: Vec<SourceFile> = gc_sample_files()
+    let files_b: Vec<SourceFile> = Vec.new<SourceFile>()
+    files_b.push(files_a[2].clone())
+    files_b.push(files_a[0].clone())
+    files_b.push(files_a[1].clone())
+
+    let k1: str = graph_cache_key(files_a)
+    let k2: str = graph_cache_key(files_b)
+    assert cache_key_valid(k1)
+    assert k1 == k2
+
+    // Changing a manifest invalidates the graph cache key.
+    let files_mf: Vec<SourceFile> = gc_sample_files()
+    files_mf[0].text = "Package {\n    name: \"demo2\"\n    src: \"src\"\n    entry: \"demo.main\"\n}\n"
+    assert graph_cache_key(files_mf) != k1
+
+    // Changing a source file invalidates the graph cache key.
+    let files_src: Vec<SourceFile> = gc_sample_files()
+    files_src[1].text = "namespace demo\npub fn add(x: u64, y: u64) -> u64 { x }\n"
+    assert graph_cache_key(files_src) != k1
+
+    // Mode / format version changes invalidate the key.
+    assert graph_cache_key_with(files_a, GRAPH_CACHE_FORMAT_VERSION + 1u64, CACHE_PARSER_MODE) != k1
+    assert graph_cache_key_with(files_a, GRAPH_CACHE_FORMAT_VERSION, "other-mode/v0") != k1
+
+    let path: str = graph_cache_entry_path("/tmp/bw-cache", k1)
+    assert path.starts_with("/tmp/bw-cache/v1/graph/")
+    assert path.ends_with(".gcache")
+    assert graph_cache_entry_path("/tmp/bw-cache", "bad-key") == ""
+}
+
+test "graph_cache: encode/decode round-trip preserves Index bit-for-bit and rejects corruption" {
+    let files: Vec<SourceFile> = gc_sample_files()
+    let idx: Index = build(files.clone())
+    let encoded: str = encode_index_graph(idx)
+    assert encoded.starts_with(GRAPH_CACHE_MAGIC)
+
+    let dec_opt: Option<Index> = decode_index_graph(encoded, files)
+    assert dec_opt is Option.Some(_)
+    let dec: Index = dec_opt ?? idx
+    assert dec.files.len() == idx.files.len()
+    assert dec.defs.len() == idx.defs.len()
+    assert dec.sites.len() == idx.sites.len()
+    assert dec.rank.len() == idx.rank.len()
+    assert dec.unresolved == idx.unresolved && dec.ambiguous == idx.ambiguous
+    assert dec.external == idx.external && dec.capped == idx.capped && dec.type_refs == idx.type_refs
+    for i in 0..idx.files.len() {
+        assert dec.files[i].path == idx.files[i].path
+        assert dec.files[i].ns == idx.files[i].ns
+        assert dec.files[i].text == idx.files[i].text
+        assert dec.files[i].lines == idx.files[i].lines
+    }
+    for i in 0..idx.rank.len() {
+        assert std.f64.to_bits(dec.rank[i]) == std.f64.to_bits(idx.rank[i])
+    }
+    assert render_map(dec, dec.rank.clone(), 50u64, false) == render_map(idx, idx.rank.clone(), 50u64, false)
+    assert render_map_json(dec, dec.rank.clone(), 50u64) == render_map_json(idx, idx.rank.clone(), 50u64)
+
+    // Bad magic, truncation, trailing bytes, and mismatched file list are rejected.
+    assert decode_index_graph("bad-magic\n", files) is Option.None
+    assert decode_index_graph(encoded[0u64..encoded.len() - 1u64].clone(), files) is Option.None
+    assert decode_index_graph("${encoded}x", files) is Option.None
+    let wrong_files: Vec<SourceFile> = Vec.new<SourceFile>()
+    wrong_files.push(files[0].clone())
+    assert decode_index_graph(encoded, wrong_files) is Option.None
+}
+
+test "graph_cache: parse_memory_limit, parse_proc_vmrss_bytes, estimate_index_bytes, and refusals" {
+    assert parse_memory_limit("0") == Option.Some(0u64)
+    assert parse_memory_limit("4096") == Option.Some(4096u64)
+    assert parse_memory_limit("4096B") == Option.Some(4096u64)
+    assert parse_memory_limit("64K") == Option.Some(65536u64)
+    assert parse_memory_limit("64kb") == Option.Some(65536u64)
+    assert parse_memory_limit("512M") == Option.Some(512u64 * 1024u64 * 1024u64)
+    assert parse_memory_limit("2G") == Option.Some(2u64 * 1024u64 * 1024u64 * 1024u64)
+    assert parse_memory_limit("") is Option.None
+    assert parse_memory_limit("abc") is Option.None
+    assert parse_memory_limit("12X") is Option.None
+    assert parse_memory_limit("-10M") is Option.None
+
+    let sample_status: str = "Name:\tbleedwire\nVmPeak:\t   30000 kB\nVmRSS:\t   24576 kB\nThreads:\t4\n"
+    assert parse_proc_vmrss_bytes(sample_status) == Option.Some(24576u64 * 1024u64)
+    assert parse_proc_vmrss_bytes("Name:\tbleedwire\n") is Option.None
+
+    let idx: Index = build(gc_sample_files())
+    assert estimate_index_bytes(idx) > 0u64
+
+    let xml: str = memory_limit_xml(2048u64, 1024u64, "source-bytes")
+    assert xml.contains("code='memory-limit-exceeded'") && xml.contains("used_bytes='2048'") && xml.contains("limit_bytes='1024'")
+    let js: str = memory_limit_json(2048u64, 1024u64, "source-bytes")
+    assert js.contains("\"code\":\"memory-limit-exceeded\"") && js.contains("\"used_bytes\":2048") && js.contains("\"limit_bytes\":1024")
+}

@@ -41,7 +41,11 @@ priv fn run_report_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.Stdi
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     if o.mode == "quality-panel" {
-        let out: str = if o.json { quality_panel_json(idx) } else { quality_panel_xml(idx) }
+        let out: str = if o.json {
+            quality_panel_opts_json(idx, o.quality_preset, o.quality_cut, Map.new<str, u64>())
+        } else {
+            quality_panel_opts_xml(idx, o.quality_preset, o.quality_cut, Map.new<str, u64>())
+        }
         return Option<u8>.Some(emit_out(out, o, 0u8))
     }
     Option<u8>.None
@@ -274,6 +278,28 @@ priv fn emit_quality_delta_error(o: Opts, tag: str) -> u8 needs { std.sys.Stdio 
     1u8
 }
 
+priv fn run_quality_panel(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let churn: Map<str, u64> = Map.new()
+    if git_available(o.root) {
+        if hist_load_churn(o.root) is Option.Some(cd) {
+            for r in cd.rows {
+                churn.insert(r.path.clone(), r.commits)
+            }
+        }
+    }
+    let out: str = if o.json {
+        quality_panel_opts_json(idx, o.quality_preset, o.quality_cut, churn)
+    } else {
+        quality_panel_opts_xml(idx, o.quality_preset, o.quality_cut, churn)
+    }
+    emit_out(out, o, 0u8)
+}
+
+priv fn quality_acks_path(root: str) -> str {
+    if root.len() == 0u64 || root == "." { return ".bleedwire_quality_acks".clone() }
+    if root.ends_with("/") { "${root}.bleedwire_quality_acks" } else { "${root}/.bleedwire_quality_acks" }
+}
+
 priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let baseline: str = ""
     if o.query.len() == 0u64 {
@@ -301,8 +327,39 @@ priv fn run_quality_delta(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.
             return emit_quality_delta_error(o, "git-unavailable")
         }
     }
-    let out: str = if o.json { quality_delta_json(idx, baseline) } else { quality_delta_xml(idx, baseline) }
-    let base: u8 = if out.contains("error='bad-baseline'") || out.contains("\"error\":\"bad-baseline\"") { 1u8 } else if out.contains("d_lines=") || out.contains("\"d_lines\":") { 2u8 } else { 0u8 }
+    let acks_path: str = quality_acks_path(o.root)
+    let existing_acks: str = read_text_opt(acks_path) ?? ""
+    if o.quality_ack {
+        let m: QualityAckMerge = quality_merge_acks(idx, baseline, existing_acks, o.quality_ack_reason)
+        if !m.ok {
+            return emit_quality_delta_error(o, m.error)
+        }
+        if m.total > 0u64 && m.ledger_text != existing_acks {
+            let wrote: bool = try {
+                std.sys.write_text(acks_path, m.ledger_text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote {
+                return emit_quality_delta_error(o, "ack-write-failed")
+            }
+        }
+        let out_ack: str = if o.json {
+            "{\"schema\":\"bleedwire.quality-ack/v1\",\"path\":${json_escape(acks_path)},\"added\":${m.added},\"updated\":${m.updated},\"total\":${m.total},\"stale_acks\":${m.stale},\"bad_acks\":${m.bad_lines}}\n"
+        } else {
+            "<quality-ack schema='bleedwire.quality-ack/v1' path='${xml_escape(acks_path)}' added='${m.added}' updated='${m.updated}' total='${m.total}' stale_acks='${m.stale}' bad_acks='${m.bad_lines}'/>\n"
+        }
+        return emit_out(out_ack, o, 0u8)
+    }
+    let out: str = if o.json {
+        quality_delta_with_acks_json(idx, baseline, existing_acks)
+    } else {
+        quality_delta_with_acks_xml(idx, baseline, existing_acks)
+    }
+    let is_err: bool = out.contains("error='bad-baseline'") || out.contains("\"error\":\"bad-baseline\"")
+    let has_debt: bool = if o.json { !out.contains("\"rows\":[]") } else { out.contains("<row ") }
+    let base: u8 = if is_err { 1u8 } else if has_debt { 2u8 } else { 0u8 }
     emit_out(out, o, base)
 }
 
@@ -358,26 +415,8 @@ priv fn resolve_edit_payload(o: Opts) -> Option<str> needs { std.sys.Stdio, std.
     Option<str>.None
 }
 
-priv fn apply_edit_result(r: EditResult, expected: str) -> Option<str> needs { std.sys.Fs } {
-    let current_opt: Option<str> = try {
-        Option.Some(std.sys.Fs.read_text(r.path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
-    }
-    if current_opt is Option.None { return Option<str>.Some("stale-file") }
-    let current: str = current_opt ?? ""
-    if current != expected { return Option<str>.Some("stale-file") }
-    try {
-        let bytes: [u8] = r.new_text
-        std.sys.Fs.write_atomic(r.path, bytes)?
-        Option<str>.None
-    } catch {
-        std.sys.IoError { .. } => Option<str>.Some("write-failed")
-    }
-}
-
 priv fn emit_edit_error(o: Opts, tag: str) -> u8 needs { std.sys.Stdio } {
-    let msg: str = if o.json { "{\"error\":${json_escape(tag)}}\n" } else { "<edit error='${xml_escape(tag)}'/>\n" }
+    let msg: str = if o.json { edit_error_json(tag) } else { edit_error_xml(tag) }
     let _ = write_stdout(msg)
     1u8
 }
@@ -479,10 +518,24 @@ priv fn run_edit_mode(idx: Index, o: Opts, targets: Vec<u64>) -> u8 needs { std.
         return 1u8
     }
     if o.apply {
-        let apply_err: Option<str> = apply_edit_result(r, file_text)
-        if apply_err is Option.Some(tag) { return emit_edit_error(o, tag) }
-        if o.verify {
-            if !verify_written_edit_mode(r, o.verify_mode, o.root.clone()) { return emit_edit_error(o, "write-verify-failed") }
+        let apply_opts: EditApplyOpts = EditApplyOpts {
+            verify: o.verify,
+            verify_mode: o.verify_mode.clone(),
+            root: o.root.clone(),
+            force: o.force,
+        }
+        let outcome: EditApplyOutcome = edit_apply_with_rollback(r.clone(), file_text, apply_opts)
+        if !outcome.ok {
+            if outcome.verify_failed {
+                let msg: str = if o.json {
+                    edit_verify_failed_json(outcome.error.clone(), outcome.rolled_back)
+                } else {
+                    edit_verify_failed_xml(outcome.error.clone(), outcome.rolled_back)
+                }
+                let _ = write_stdout(msg)
+                return 1u8
+            }
+            return emit_edit_error(o, outcome.error)
         }
     }
     let out: str = if o.json { edit_result_json(r) } else { edit_result_xml(r) }
@@ -545,41 +598,48 @@ priv fn run_changed_test_gate(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, 
         let _ = write_stdout(msg2)
         return 1u8
     }
-    let tests: Vec<u64> = Vec.new()
-    let paths: Vec<TestPath> = Vec.new()
-    if o.all_reaching {
-        let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
-        tests = all_tests
-        paths = all_paths
-    } else {
-        tests = blood_test_plan(idx, targets, false)
+    let plan: TestGatePlan = blood_test_gate_plan(idx, targets.clone(), TestGateOpts {
+        all_reaching: o.all_reaching,
+        multi_target_ambiguous: false,
+    })
+    let files_with_defs: Map<str, u64> = Map.new()
+    for id in targets {
+        files_with_defs.insert(idx.defs[id].path.clone(), 1u64)
     }
+    let missing_changed_file: bool = for p in changed {
+        if files_with_defs.lookup_str(p) is Option.None {
+            break true
+        }
+    } else {
+        false
+    }
+    if missing_changed_file {
+        plan.partial = true
+        if plan.partial_reason.len() == 0u64 {
+            plan.partial_reason = "partial-changed"
+        }
+    }
+    let base: u8 = blood_test_gate_exit_code(plan)
     let out: str = if o.json {
-        render_tests_json_with_paths(idx, gate_name, tests.clone(), paths)
+        render_test_gate_plan_json(idx, gate_name, plan, o.all_reaching)
     } else {
-        render_tests_with_paths(idx, gate_name, tests.clone(), true, paths)
+        render_test_gate_plan(idx, gate_name, plan, o.all_reaching)
     }
-    let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
     emit_out(out, o, base)
 }
 
 priv fn run_check_target_mode(idx: Index, o: Opts, targets: Vec<u64>) -> Option<u8> needs { std.sys.Stdio } {
     if o.mode == "test-gate" {
-        let tests: Vec<u64> = Vec.new()
-        let paths: Vec<TestPath> = Vec.new()
-        if o.all_reaching {
-            let (all_tests, all_paths) = blood_test_plan_with_paths(idx, targets)
-            tests = all_tests
-            paths = all_paths
-        } else {
-            tests = blood_test_plan(idx, targets, false)
-        }
+        let plan: TestGatePlan = blood_test_gate_plan(idx, targets.clone(), TestGateOpts {
+            all_reaching: o.all_reaching,
+            multi_target_ambiguous: targets.len() > 1u64,
+        })
+        let base: u8 = blood_test_gate_exit_code(plan)
         let out: str = if o.json {
-            render_tests_json_with_paths(idx, o.query, tests.clone(), paths)
+            render_test_gate_plan_json(idx, o.query, plan, o.all_reaching)
         } else {
-            render_tests_with_paths(idx, o.query, tests.clone(), true, paths)
+            render_test_gate_plan(idx, o.query, plan, o.all_reaching)
         }
-        let base: u8 = if tests.len() > 0u64 { 4u8 } else { 0u8 }
         return Option<u8>.Some(emit_out(out, o, base))
     }
     if o.mode == "expand" {
@@ -830,6 +890,7 @@ priv fn run_knowledge_modes(idx: Index, o: Opts) -> Option<u8> needs { std.sys.S
 
 priv fn run_mode(idx: Index, o: Opts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if o.mode == "run-trace" { return run_trace_mode(idx, o) }
+    if o.mode == "quality-panel" { return run_quality_panel(idx, o) }
     if run_map_modes(idx, o) is Option.Some(code) { return code }
     if run_report_modes(idx, o) is Option.Some(code) { return code }
     if run_neighbor_modes(idx, o) is Option.Some(code) { return code }

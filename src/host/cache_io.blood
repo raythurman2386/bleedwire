@@ -94,22 +94,169 @@ pub fn parse_source_cached(path: str, src: str, cache_dir: Option<str>, stats: C
     (parse_source(path, src), st)
 }
 
-/// Cached build entry for the host: manifests are never parsed, other files go through
-/// `parse_source_cached` (cache root `None` = cache disabled), then `build_from_parsed`.
-pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: CacheStats) -> (Index, CacheStats) needs { std.sys.Fs } {
-    if cache_root is Option.None { return (build(files), stats) }
+/// Best-effort atomic store for the corpus graph cache (`<root>/v1/graph/...`).
+pub fn graph_cache_store(root: str, key: str, idx: Index) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = graph_cache_entry_path(root, key)
+    let suffix_len: u64 = key.len() + 7u64
+    let dir: str = path[0u64..path.len() - suffix_len].clone()
+    let data: str = encode_index_graph(idx)
+    let bytes: [u8] = data
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn graph_cache_load(root: str, key: str, files: [SourceFile]) -> Option<Index> needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return Option<Index>.None }
+    let path: str = graph_cache_entry_path(root, key)
+    let data: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option<Index>.None
+    }
+    decode_index_graph(data, files)
+}
+
+priv fn graph_cache_entry_present(root: str, key: str) -> bool needs { std.sys.Fs } {
+    if !cache_key_valid(key) { return false }
+    let path: str = graph_cache_entry_path(root, key)
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn parse_one_source(sf: SourceFile) -> Parsed {
+    parse_source(sf.path, sf.text)
+}
+
+priv fn empty_parsed_host() -> Parsed {
+    Parsed { defs: Vec.new<Def>(), refs: Vec.new<Ref>(), ns: "", exact: false }
+}
+
+/// Pure parallel deterministic parse of non-manifest files via `std.tasks.par_map`.
+/// Preserves exact input file order; manifest slots receive empty `Parsed`.
+pub fn parse_files_parallel(files: [SourceFile]) -> Vec<Parsed> needs { std.tasks.Tasks } {
     let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
-    let st: CacheStats = stats
+    let work_idx: Vec<u64> = Vec.new<u64>()
+    let work_src: Vec<SourceFile> = Vec.new<SourceFile>()
     for i in 0..files.len() {
-        if is_manifest_path(files[i].path) {
-            parsed.push(Parsed { defs: Vec.new<Def>(), refs: Vec.new<Ref>(), ns: "", exact: false })
-        } else {
-            let (p, st2) = parse_source_cached(files[i].path, files[i].text, cache_root, st)
-            st = st2
-            parsed.push(p)
+        parsed.push(empty_parsed_host())
+        if !is_manifest_path(files[i].path) {
+            work_idx.push(i)
+            work_src.push(SourceFile { path: files[i].path.clone(), text: files[i].text.clone() })
         }
     }
-    (build_from_parsed(files, parsed), st)
+    if work_src.len() > 0u64 {
+        let out: Vec<Parsed> = std.tasks.par_map(work_src, parse_one_source)
+        for m in 0..work_idx.len() {
+            parsed[work_idx[m]] = out[m].clone()
+        }
+    }
+    parsed
+}
+
+/// Cached build entry for the host:
+/// 1. When cache is disabled (`None` or empty), parses non-manifest files in parallel via
+///    `std.tasks.par_map` and builds the index deterministically.
+/// 2. When cache is enabled, first checks the content-keyed corpus manifest/graph cache
+///    (`<root>/v1/graph/...`). On hit, returns the validated `Index` directly without
+///    re-parsing manifests or rebuilding the graph.
+/// 3. On graph-cache miss/corruption, separates Fs parse-cache reads, parallel pure
+///    `std.tasks.par_map` over misses, and Fs parse-cache writes, then builds the index and
+///    atomically stores the corpus graph cache entry.
+pub fn build_with_cache(files: Vec<SourceFile>, cache_root: Option<str>, stats: CacheStats) -> (Index, CacheStats) needs { std.sys.Fs, std.tasks.Tasks } {
+    let root: str = match cache_root {
+        Option.Some(r) => r.clone(),
+        Option.None => "",
+    }
+    if root.len() == 0u64 {
+        let parsed: Vec<Parsed> = parse_files_parallel(files)
+        return (build_from_parsed(files, parsed), stats)
+    }
+
+    let st: CacheStats = stats
+    let non_manifest: u64 = 0u64
+    for i in 0..files.len() {
+        if !is_manifest_path(files[i].path) { non_manifest += 1u64 }
+    }
+
+    // Tier 1: corpus manifest + graph cache.
+    let gkey: str = graph_cache_key(files)
+    if graph_cache_load(root, gkey, files) is Option.Some(cached_idx) {
+        st.hits += non_manifest
+        return (cached_idx, st)
+    }
+    if graph_cache_entry_present(root, gkey) {
+        st.load_errors += 1u64
+    }
+
+    // Tier 2: per-file parse cache (single-file fast path via `parse_source_cached`;
+    // multi-file path separates Fs reads -> pure parallel `par_map` -> Fs writes).
+    let parsed: Vec<Parsed> = Vec.with_capacity<Parsed>(files.len())
+    if non_manifest <= 1u64 {
+        let root_opt: Option<str> = Option<str>.Some(root.clone())
+        for i in 0..files.len() {
+            if is_manifest_path(files[i].path) {
+                parsed.push(empty_parsed_host())
+            } else {
+                let (p, st2) = parse_source_cached(files[i].path, files[i].text, root_opt, st)
+                st = st2
+                parsed.push(p)
+            }
+        }
+        let idx: Index = build_from_parsed(files, parsed)
+        let _stored_graph: bool = graph_cache_store(root, gkey, idx)
+        return (idx, st)
+    }
+
+    let miss_idx: Vec<u64> = Vec.new<u64>()
+    let miss_keys: Vec<str> = Vec.new<str>()
+    let miss_src: Vec<SourceFile> = Vec.new<SourceFile>()
+    for i in 0..files.len() {
+        if is_manifest_path(files[i].path) {
+            parsed.push(empty_parsed_host())
+            continue
+        }
+        let key: str = cache_key(files[i].path, files[i].text)
+        let hit: Option<Parsed> = cache_load(root, key)
+        if hit is Option.Some(found) {
+            if cached_paths_match(found, files[i].path) {
+                st.hits += 1u64
+                parsed.push(found)
+                continue
+            }
+        }
+        if cache_entry_present(root, key) {
+            st.load_errors += 1u64
+        }
+        st.misses += 1u64
+        parsed.push(empty_parsed_host())
+        miss_idx.push(i)
+        miss_keys.push(key)
+        miss_src.push(SourceFile { path: files[i].path.clone(), text: files[i].text.clone() })
+    }
+
+    if miss_src.len() > 0u64 {
+        let miss_parsed: Vec<Parsed> = std.tasks.par_map(miss_src, parse_one_source)
+        for m in 0..miss_idx.len() {
+            let p: Parsed = miss_parsed[m].clone()
+            if cache_store(root, miss_keys[m], p) {
+                st.stores += 1u64
+            }
+            parsed[miss_idx[m]] = p
+        }
+    }
+
+    let idx: Index = build_from_parsed(files, parsed)
+    let _stored_graph: bool = graph_cache_store(root, gkey, idx)
+    (idx, st)
 }
 
 /// Outcome of pruning the bleedwire parse-cache version tree; `error` is empty on success.

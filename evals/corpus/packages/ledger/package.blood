@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Double-entry ledger validation, fee computation, posting, and reconciliation package.
+Package {
+    name: "ledger"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "money", source: .Path { path: "../money" } }
+    ]
+    test_deps: []
+}

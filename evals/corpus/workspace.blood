@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Held-out Blood evaluation workspace: a three-package financial ledger system
+/// used to measure bleedwire navigation, retrieval, test-gate, dead-code, and clone accuracy.
+Workspace {
+    toolchain: "0.0.30"
+    members: [
+        "packages/money",
+        "packages/ledger",
+        "packages/cli",
+    ]
+}

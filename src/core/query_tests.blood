@@ -282,23 +282,34 @@ test "query metrics computes lines complexity params fan and kind totals" {
 
 test "query quality-panel ranks by agreeing signals and discloses definitions" {
     let idx: Index = qt_corpus()
-    let x: str = quality_panel_xml(idx)
-    assert x.contains("<!-- bleedwire quality-panel signal definitions:")
-    assert x.contains("high_complexity = approximate cc >= 8")
-    assert x.contains("dead_candidate = in dead_defs")
-    assert x.contains("counts_floor='1'")
+    let x_def: str = quality_panel_xml(idx)
+    assert x_def.contains("<!-- bleedwire quality-panel schema=bleedwire.quality-panel/v1:")
+    assert x_def.contains("preset='default'")
+    assert x_def.contains("cut='2'")
+    assert x_def.contains("families='6'")
+    assert x_def.contains("available_families='5'")
+    assert x_def.contains("unavailable='historical'")
+    assert x_def.contains("counts_floor='1'")
+    // Under lenient (cut=1), single-family findings like dead_fn and type_user surface.
+    let x: str = quality_panel_opts_xml(idx, "lenient", 0u64, Map.new<str, u64>())
+    assert x.contains("preset='lenient'")
+    assert x.contains("cut='1'")
     assert x.contains("n='dead_fn'")
+    assert x.contains("families='coupling'")
     assert x.contains("signals='dead_candidate'")
     assert x.contains("n='type_user'")
+    assert x.contains("families='coupling,coverage'")
     assert x.contains("untested")
     // helper is reached by the test, so it must not be flagged untested.
-    assert !x.contains("n='helper'") || !x.contains("p='pkg/a.blood:9' count='1' signals='untested'")
-    let j: str = quality_panel_json(idx)
+    assert !x.contains("n='helper'") || !x.contains("p='pkg/a.blood:9' line='9' agreement='1' of='5' count='1' families='coverage'")
+    let j: str = quality_panel_opts_json(idx, "lenient", 0u64, Map.new<str, u64>())
     assert qt_json_balanced(j)
-    assert j.contains("\"signal_defs\":{")
+    assert j.contains("\"family_defs\":{")
+    assert j.contains("\"families\":[")
+    assert j.contains("\"agreement\":")
     assert j.contains("\"signals\":[")
-    assert quality_panel_xml(idx) == x
-    assert quality_panel_json(idx) == j
+    assert quality_panel_xml(idx) == x_def
+    assert quality_panel_opts_json(idx, "lenient", 0u64, Map.new<str, u64>()) == j
 }
 
 test "query affected matches path suffixes and resolves reaching tests" {
@@ -392,7 +403,7 @@ test "query renderers handle an empty index gracefully" {
 test "query props are test-like for quality-panel and excluded from exemplar and pack-task" {
     let a: str = "pub fn target() -> u64 { 1u64 }\npub fn lone() -> u64 { target() }\nprop \"target prop\" { target() }\n"
     let idx: Index = build([SourceFile { path: "p.blood", text: a }])
-    let q: str = quality_panel_xml(idx)
+    let q: str = quality_panel_opts_xml(idx, "lenient", 1u64, Map.new<str, u64>())
     assert q.contains("n='lone'")
     assert q.contains("signals='untested'")
     assert !q.contains("n='target'")
@@ -407,14 +418,76 @@ test "query props are test-like for quality-panel and excluded from exemplar and
 test "query quality-panel excludes entry main and container members from untested" {
     let a: str = "pub fn main() -> u64 { helper() }\npub fn helper() -> u64 { 1u64 }\ntrait T { fn op(x: Self) -> u64 }\nimpl T for u64 { fn op(x: u64) -> u64 { helper() } }\n"
     let idx: Index = build([SourceFile { path: "a.blood", text: a }])
-    let x: str = quality_panel_xml(idx)
+    let x: str = quality_panel_opts_xml(idx, "lenient", 1u64, Map.new<str, u64>())
     assert !x.contains("n='main'")
     assert !x.contains("n='op'")
     assert x.contains("n='helper'")
     assert x.contains("untested")
-    let j: str = quality_panel_json(idx)
+    let j: str = quality_panel_opts_json(idx, "lenient", 1u64, Map.new<str, u64>())
     assert qt_json_balanced(j)
     assert j.contains("excludes entry main and container members")
+}
+
+test "query quality-panel orthogonal families rank by agreement, surface joins, and honor presets/cuts" {
+    // `monster` fires 4 static families:
+    //  - structural (deep nesting + high cc)
+    //  - coverage (untested, calls leaf)
+    //  - lexical (doc_drift citing missing_ghost)
+    //  - duplication (identical Type-2 body to monster_clone)
+    // `two_fam` fires 2 static families (lexical doc_drift + coverage untested).
+    // `one_fam` fires 1 static family (coupling dead_candidate).
+    let src: str = "pub fn leaf(x: u64) -> u64 { x }\n/// Calls `missing_ghost` to process input.\npub fn monster(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {\n    if a > 0u64 {\n        if b > 0u64 {\n            if c > 0u64 {\n                if d > 0u64 && e > 0u64 {\n                    return leaf(a)\n                }\n            }\n        }\n    }\n    leaf(b)\n}\npub fn monster_clone(p: u64, q: u64, r: u64, s: u64, t: u64) -> u64 {\n    if p > 0u64 {\n        if q > 0u64 {\n            if r > 0u64 {\n                if s > 0u64 && t > 0u64 {\n                    return leaf(p)\n                }\n            }\n        }\n    }\n    leaf(q)\n}\n/// Mentions `other_missing_sym`.\npub fn two_fam(x: u64) -> u64 { leaf(x) }\npriv fn one_fam() -> u64 { 1u64 }\n"
+    let idx: Index = build([SourceFile { path: "src/m.blood", text: src }])
+
+    // Default preset (cut=2, no churn -> available_families=5, unavailable=historical)
+    let x_def: str = quality_panel_xml(idx)
+    assert x_def.contains("preset='default'")
+    assert x_def.contains("cut='2'")
+    assert x_def.contains("available_families='5'")
+    assert x_def.contains("unavailable='historical'")
+    assert x_def.contains("deep_untested='2'")
+    assert x_def.contains("n='monster'")
+    assert x_def.contains("agreement='4'")
+    assert x_def.contains("families='structural,coverage,lexical,duplication'")
+    assert x_def.contains("join='deep+untested,clone+untested'")
+    assert x_def.contains("n='two_fam'")
+    assert !x_def.contains("n='one_fam'")
+    assert x_def.contains("below_cut='2'")
+
+    // Agreement ordering: monster (4) must precede monster_clone (3) which must precede two_fam (2)
+    let p_mon: u64 = try { std.text.find(x_def, "n='monster'")? } catch { std.NotFound { .. } => 999999u64 }
+    let p_cln: u64 = try { std.text.find(x_def, "n='monster_clone'")? } catch { std.NotFound { .. } => 999999u64 }
+    let p_two: u64 = try { std.text.find(x_def, "n='two_fam'")? } catch { std.NotFound { .. } => 999999u64 }
+    assert p_mon < p_cln && p_cln < p_two
+
+    // With git churn supplied, historical family fires and available_families becomes 6!
+    let churn: Map<str, u64> = Map.new()
+    churn.insert("src/m.blood".clone(), 12u64)
+    let x_hist: str = quality_panel_opts_xml(idx, "default", 0u64, churn.clone())
+    assert x_hist.contains("available_families='6'")
+    assert !x_hist.contains("unavailable=")
+    assert x_hist.contains("agreement='5' of='6'")
+    assert x_hist.contains("historical")
+
+    // Strict preset excludes historical even when churn is supplied (enabled_n=5, available_families=5)
+    let x_strict: str = quality_panel_opts_xml(idx, "strict", 0u64, churn.clone())
+    assert x_strict.contains("preset='strict'")
+    assert x_strict.contains("enabled_n='5'")
+    assert x_strict.contains("available_families='5'")
+    assert !x_strict.contains("high_churn")
+
+    // Unreachable cut is disclosed honestly via cut_reachable='0'
+    let x_unreach: str = quality_panel_opts_xml(idx, "strict", 6u64, churn)
+    assert x_unreach.contains("cut='6'")
+    assert x_unreach.contains("cut_reachable='0'")
+    assert x_unreach.contains("risky='0'")
+
+    // JSON mirror is balanced and contains families + agreement + join
+    let j: str = quality_panel_json(idx)
+    assert qt_json_balanced(j)
+    assert j.contains("\"agreement\":4")
+    assert j.contains("\"deep_untested\":2")
+    assert j.contains("\"join\":\"deep+untested,clone+untested\"")
 }
 
 test "query affected maps manifests package directories and workspaces" {

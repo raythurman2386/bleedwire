@@ -66,9 +66,10 @@ After splitting the single flat package into the four-package workspace (`src/co
 files and pure/boundary tests separated:
 
 - `blood check .` → clean; `blood lint .` (and each package) → 0 findings and 0 warnings;
-  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **214 passed, 0 failed** (31 test
-  files: 21 core / 7 host / 3 MCP; pure core tests remain host-free; host/MCP tests split to
-  match module siblings).
+  `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → **260 passed, 0 failed** (35 test
+  files: 24 core / 8 host / 3 MCP; pure core tests remain host-free; host/MCP tests split to
+  match module siblings). Held-out Blood evals (`scripts/eval.sh`) and benchmark gates
+  (`scripts/bench.sh`) pass (`warm_map` ~11 ms, `for-retrieval` 10/10 top-1).
 - Self map (`src --exclude=vendor/blood-syntax`; vendor lives outside `src/`):
   81 files (78 parsed sources + 3 package manifests), 1,444 printable symbols, 7,886 edges,
   **2,068 unresolved / 7,376 external**, 0 ambiguous, 1 capped. `--dead-code` → **0**.
@@ -97,7 +98,8 @@ files and pure/boundary tests separated:
   `high_complexity` 268, `high_fan_out` 356, `long_body` 96, `untested` 0,
   `dead_candidate` 0. Untested did not regress; fan-out rose with non-call/type/field
   reference edges and the new shaping/verify/edit-check helpers.
-- `--metrics` → 1,444 defs, 26,489 lines, 6,922 approximate complexity (214 test definitions).
+- `--metrics` → historical baseline at 214-test snapshot was 1,444 defs, 26,489 lines, 6,922
+  approximate complexity (now 260 tests across 35 test files / 51 modules).
 - `--clones` → 62 clone groups; `--doc-drift` (with plausibility filter) → 75 candidates;
   `--deps` → **3 package modules, 3 edges, 1,189 calls, 0 cycles** (core ← host/MCP);
   `--external-surface` → 9,379 external call/dot references across 86 unique names.
@@ -105,7 +107,8 @@ files and pure/boundary tests separated:
   stores, second run 78 hits / 0 stores / 0 load errors, stdout byte-identical; corrupting one
   entry or injecting semantically invalid cache data (`Ref.from` out of range / forged path)
   self-heals; `--no-cache` stdout identical. Parser mode is
-  `exact-first+m0-fallback/v2` (format v1 unchanged); `--cache-prune` removes only `v1`;
+  `exact-first+m0-fallback/v4` (format v1 unchanged, plus Tier 1 corpus graph cache under
+  `v1/graph/` and parallel `std.tasks.par_map` on misses); `--cache-prune` removes only `v1`;
   `--cache-max-entries`/`--cache-max-bytes` evict oldest-mtime entries and report `evicted=`.
 - `--max-tokens`, `--offset`, and `--limit` shape/page every query verb's rows (complete
   XML/JSON with `shown`/`withheld`/`total`/`over_ceiling`/`offset`/`limit`; plain-text fallback

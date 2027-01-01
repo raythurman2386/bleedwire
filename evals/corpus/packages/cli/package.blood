@@ -1,0 +1,16 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Settlement CLI entry point for the held-out ledger workspace.
+Package {
+    name: "ledger.cli"
+    version: "0.1.0"
+    src: "."
+    entry: "ledger.cli.main"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "money", source: .Path { path: "../money" } }
+        Dep { name: "ledger", source: .Path { path: "../ledger" } }
+    ]
+    test_deps: []
+}

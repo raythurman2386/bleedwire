@@ -179,10 +179,11 @@ generated-from-`@derive` marks.
   refs split weight `1/fanout` across resolved targets (capped at 16) and outgoing weights are
   normalized per source; edge provenance (`call`/`dot`/`final-segment`/`impl`/`split`) is retained
   on sites.
-- `--for="task words"`: lowercase terms (split on non-word bytes, stopwords removed), lexical
-  score per def: name match ×4, doc ×2, signature ×1, path ×1; normalized as the teleport vector
-  for weighted personalized PageRank; top-k sorted by score, ties by (path, line, name, id).
-  `--explain-rank` exposes terms, base rank, lexical hits, seed and final score.
+- `--for="task words"`: pure lexical Okapi BM25F (`k1=1.5`, `b=0.75`, 5 weighted fields:
+  name×4, doc×2.5, sig×1.5, path×1, body×1; deliberately NOT fused with PageRank) with
+  camelCase/snake_case subtoken splitting (`src/core/bm25.blood`), `name-exact` vs
+  `subtoken+body` query-shape routing, mention anchoring, and test-file demotion.
+  `--explain-rank` exposes the route, terms, per-field BM25 scores, boosts/demotions, and hits.
 - Both are deterministic; no stray timestamps/order dependence (crawl sorted, defs source order,
   edges sorted by def id insertion, top-k ties by id).
 
@@ -195,10 +196,12 @@ generated-from-`@derive` marks.
   `unresolved`, `external`, `ambiguous`, `capped`, rows; tests, callers, etc.), with explicit
   `schema` fields on structured answers.
 - Exit codes: `0` answer, `1` no matching def / refusal / bad input / git error / invalid
-  `--pr-context` base / edit refusal (`parse-rejected`, `missing-payload`, ...), `2` unknown flag,
-  `--quality-delta` debt, or `--arch` violation, `3` `--max-tokens` shaped output withheld
-  rows or exceeded its ceiling (any verb), `4` `--test-gate` found tests to run. Batch precedence is
-  `1` > `4` > `0`.
+  `--pr-context` base / edit refusal (`parse-rejected`, `missing-payload`, `symlink-target`,
+  `dirty-target`, ...), `2` unknown flag, `--quality-delta` debt, or `--arch` violation, `3`
+  `--max-tokens` shaped output withheld rows or exceeded its ceiling (any verb), `4` `--test-gate`
+  found tests to run, `5` `--max-memory` exceeded (`memory-limit-exceeded`), `6` `--test-gate`
+  partial verdict (`untested > 0` or ambiguous target/graph with 0 tests selected). Batch
+  precedence is `1` > `4` > `0`.
 - `--max-tokens` and `--offset`/`--limit` apply universal row-level shaping/pagination to every
   query verb (whole rows omitted, complete XML/JSON envelope with
   `est_tokens`/`fit_bytes`/`shown`/`withheld`/`over_ceiling`/`offset`/`limit`), never raw
@@ -234,9 +237,9 @@ generated-from-`@derive` marks.
    visibility as written. Method candidates can be matched by final segment plus owner context.
 2. **Test gate matches Blood's workflow:** tests are `test "..."`/`prop` definitions, normally in
    sibling `*_tests.blood`; `blood test` computes reaching tests (sibling + 1-hop callers by
-   default, `--all-reaching`). The current `--test-gate` approximates those rules over the
-   heuristic graph (`blood_test_plan`); consuming the real compiler planner remains future work,
-   and batch/MCP `test-gate` still use legacy transitive reachability.
+   default, `--all-reaching`). `--test-gate` across CLI, MCP, `--batch`, and `history` now shares
+   `blood_test_plan` / `blood_test_gate_plan` (including `untested` impacted-symbol obligations
+   and exit `6` partial verdicts); consuming the real compiler K2 planner remains future work.
 3. **Quality signals pick Blood-native facts:** `needs`/`fails` rows and `requires`/`ensures`
    contracts, `@derive` artifacts, `linear`/`Copy` ownership kinds, layer/service architecture
    (`provide`, bundles, `caps`), wrapper functions (small call-through), cycle/SCCs, test-only
@@ -316,10 +319,13 @@ Implemented modules (all pure Blood 0.0.30, std-only, plus the vendored MIT synt
 Verification with Blood 0.0.30 (current wave snapshot):
 
 - `blood check .` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 214 tests passed, 0 failed across
-  31 test files (exact/M0 differential, manifests, cache format/self-heal/shaping/budget, new
-  analysis verbs, temp-git-repo history, validated edits, MCP stdio capture, batch, optimization
-  regressions, host CLI capture; pure core tests use no host capabilities)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test . --all-reaching` → 260 tests passed, 0 failed across
+  35 test files (186 core / 54 host / 20 MCP; exact/M0 differential, AST-typed resolution +
+  `@derive` + `priv` visibility, manifests, two-tier graph/parse cache + parallel `par_map`,
+  BM25F `--for` router, orthogonal quality-panel + Blood-native quality-delta acks, rollback edit
+  safety, ergonomics/config, MCP stdio capture, batch, host CLI capture; pure core tests use no
+  host capabilities); `scripts/eval.sh` (held-out Blood evals, `for-retrieval` 10/10 top-1) and
+  `scripts/bench.sh` all pass.
 - `blood lint .` (or each package `bleedwire`, `bleedwire.host`, `bleedwire.mcp`, `blood-syntax`)
   → 0 findings
 - release build `--release --opt 3 --lto full` → one ~3.4 MB binary
@@ -406,10 +412,11 @@ multi-file edit transactions.
   Multi-candidate refs are now weight-split (`1/fanout`, capped at 16) with provenance and `amb=`
   disclosure, but resolution is still name/type-hint based; typed resolution/K2 edges remain
   future work.
-- **Test semantics:** `--test-gate` now approximates Blood's planner (sibling tests + 1-hop test
-  callers by default, transitive with `--all-reaching`) over the heuristic graph, not the real
-  compiler planner (`compiler/drive/test_plan_k2`); batch/MCP `test-gate` still use legacy
-  transitive reachability, so exact agreement with `blood test` is not guaranteed.
+- **Test semantics:** `--test-gate` across CLI, MCP, `--batch`, and `history` shares Blood's
+  planner rules (`blood_test_plan` / `blood_test_gate_plan`: sibling tests + 1-hop callers by
+  default, transitive with `--all-reaching`, plus `untested` obligations and exit `6` partial
+  verdicts) over bleedwire's AST-assisted graph, not the compiler K2 planner
+  (`compiler/drive/test_plan_k2`).
 - **Generated code:** `@derive` impls are synthesized; decide whether to index generated members
   (mark `generated=1`) to keep callers complete while not polluting the map.
 - **Output compatibility:** strict XML-parity with ripwire's schema is not a goal; keeping

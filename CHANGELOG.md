@@ -60,6 +60,40 @@ behavior). The `0.1.0` line targets Blood `0.0.30`.
   protocol-version negotiation (`2025-03-26`/`2025-06-18`), `all_reaching` + witness paths on
   `bleedwire_test_gate`, and matching integer/annotation schemas.
 
+### Added — P0/P1/P2 alignment wave (ripwire parity & Blood-native depth)
+
+- **P0-1 (Resolution & visibility):** AST-assisted typed resolution from exact-parser param,
+  `let`, field, return, and `Self` hints; synthesized `@derive` impl definitions (`generated=1`);
+  cross-package `priv` visibility enforcement; cache parser mode bumped to
+  `exact-first+m0-fallback/v4`.
+- **P0-2 (`--test-gate` parity, untested obligation & exit `6`):** Migrated `--batch` `test-gate`
+  and `history` (`--pr-context`/`--situ`) from legacy `reaching_tests` to `blood_test_plan` /
+  `blood_test_gate_plan`; added `untested` impacted-symbol obligation (capped at 25, ranked by
+  fan-in/cc/depth) and exit `6` partial verdict when no tests fire but untested obligations,
+  ambiguous targets/graph, or def-less changed files remain.
+- **P0-3 (Edit `--apply` safety):** Added automatic rollback on `--verify` failure
+  (`write-verify-failed`), symlink target refusal (`lstat`), and git dirty/untracked target guards
+  (overridable with `--force`).
+- **P1-4 (Pure BM25F `--for` retrieval):** Replaced PPR-fused `--for` with pure lexical Okapi
+  BM25F (`k1=1.5`, `b=0.75`, 5 weighted fields: name×4, doc×2.5, sig×1.5, path×1, body×1),
+  camelCase/snake_case subtoken splitting, `name-exact` vs `subtoken+body` query-shape routing,
+  mention anchoring, test-file demotion, and route disclosure in `--for` and `--explain-rank`.
+- **P1-5 (Scale, graph cache & memory guard):** Added Tier 1 content-keyed corpus manifest/graph
+  cache (`<root>/v1/graph/...gcache`, bit-exact `f64`), parallel deterministic parsing via
+  `std.tasks.par_map` (`PoolTasks`, `.Scheduler` cap on host only), and `--max-memory=BYTES|MB`
+  guard (exit `5`, `memory-limit-exceeded`).
+- **P1-6 (`--quality-panel` & `--quality-delta` depth):** Evolved `--quality-panel` to 6
+  orthogonal evidence families with `--quality-preset=strict|default|lenient` and
+  `--quality-cut=N`; expanded `--quality-delta` with Blood-native `needs`/`fails` contract drift,
+  dead-code, and clone checks plus `.bleedwire_quality_acks` / `--quality-ack[=REASON]`.
+- **P2-7 (Evals & benchmarks):** Added held-out Blood eval suite (`evals/`, `scripts/eval.sh`)
+  and CI benchmark regression gates (`scripts/bench.sh`).
+- **P2-8 (Agent ergonomics):** Added zero-index `--help-task=QUERY` verb router
+  (`bleedwire.help-task/v1`), `--wrap[=claude|codex|opencode|cursor|generic|list]` integration
+  recipes (`bleedwire.wrap/v1`), and `.bleedwirerc` project config loader with `--no-config`.
+- **Quality:** 260 tests passing across 35 test files (186 core / 54 host / 20 MCP), 0 lint
+  findings, all eval and benchmark gates green.
+
 ### Added — follow-up hardening
 
 - Universal output shaping and pagination: `--max-tokens` now trims whole rows for every

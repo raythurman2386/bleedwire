@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 bleedwire contributors
+// SPDX-License-Identifier: MIT
+/// Settlement runner wiring batch posting, reconciliation, and window clamping.
+namespace ledger.cli
+
+/// Run end-to-end settlement over a batch of entries and return a status line.
+pub fn run_settlement(entries: [ledger.Entry], rate_bps: i64) -> str fails { ledger.LedgerError } {
+    let settled_cents: i64 = ledger.post_batch(entries, rate_bps)?
+    let summary: str = ledger.reconcile_balances(entries)
+    let sample: Vec<i64> = Vec.new()
+    sample.push(settled_cents)
+    let _d: Vec<i64> = ledger.normalize_debit_window(sample.view_of(), -100000i64, 100000i64)
+    let _c: Vec<i64> = ledger.normalize_credit_window(sample.view_of(), -100000i64, 100000i64)
+    let _s: i64 = ledger.shadowed_demo(settled_cents)
+    let formatted: str = money.format_cents(settled_cents)
+    "settled=${formatted} ${summary}"
+}
+
+/// Entry point for the held-out ledger CLI package.
+pub fn main() -> i32 {
+    let items: Vec<ledger.Entry> = Vec.new()
+    items.push(ledger.Entry {
+        id: 1u64,
+        account: "treasury",
+        kind: ledger.EntryKind.Credit,
+        amount: money.Money { cents: 25000i64, currency: money.Currency.Usd },
+    })
+    let _report: str = run_settlement(items.view_of(), 50i64) catch { _ => "error" }
+    0i32
+}

@@ -182,6 +182,7 @@ priv fn ex_emit_fn_header(
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     if own.len() > 0u64 {
         let short: str = final_segment(own.clone())
@@ -215,12 +216,16 @@ priv fn ex_emit_fn(
     fails_row: blood.FailsRow, body: blood.SurfaceExprId, mut st: ExactState,
 ) {
     let own: str = ex_emit_fn_header(tree, src, path, ns, item, parent, container_type, ctx, body, mut st)
+    if ret is Option.Some(rty) {
+        st.defs[st.cur_from].ret_type = ex_type_hint(tree, rty, own.clone())
+    }
     ex_walk_fn_sig(tree, item, generics, params, ret, needs_row, fails_row, own.clone(), mut st)
     let seen_hints: Set<u32> = Set.new<u32>()
     ex_scan_hints(tree, body, own, mut st.cur_env, mut seen_hints)
     st.stamp += 1u32
     ex_walk_expr(tree, mut st, body)
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
 }
 
@@ -237,12 +242,17 @@ priv fn ex_emit_sig(
     let doc2: str = if ctx.doc.len() > 0u64 { ctx.doc.clone() } else { ctx.mdocs.lookup_str(item.name.clone()) ?? "" }
     let id: u64 = ex_push_def(mut st, item.name.clone(), "fn", ctx.line, ns, parent, ctx.end_line, ctx.vis.clone(), doc2, is_method, sig, own.clone(), ctx.span_lo, ctx.span_hi, ctx.attrs.clone())
     st.defs[id].path = path.clone()
+    if ret is Option.Some(rty) {
+        st.defs[id].ret_type = ex_type_hint(tree, rty, own.clone())
+    }
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_fn_sig(tree, item, generics, params, ret, needs_row, fails_row, own, mut st)
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
 }
 
@@ -272,11 +282,13 @@ priv fn ex_emit_struct(
     st.cur_from = id
     st.cur_owner = item.name.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_generics(tree, item.generics, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
     ex_attr_exprs(tree, item.attrs, mut st)
     ex_emit_struct_fields(tree, path, ns, item, fields, ctx, mut st)
+    ex_emit_attr_derives(tree, path, ns, item, ctx, mut st)
 }
 
 priv fn ex_emit_struct_fields(
@@ -293,9 +305,11 @@ priv fn ex_emit_struct_fields(
         let fend: u64 = ex_span_end_line(st, f.span)
         let fdef: u64 = ex_push_def(mut st, full, "field", fline, ns, item.name, fend, fvis, fdoc, false, f.name, "", fspan_lo, fspan_hi, ex_attrs_paths_field(f.attrs))
         st.defs[fdef].path = path.clone()
+        st.defs[fdef].ret_type = ex_type_hint(tree, f.ty, item.name)
         st.cur_from = fdef
         st.cur_owner = item.name.clone()
         st.cur_env = Map.new<str, str>()
+        st.cur_elem_env = Map.new<str, str>()
         st.cur_locals = Set.new<str>()
         ex_walk_type(tree, f.ty, mut st)
         if f.default is Option.Some(d) {
@@ -319,6 +333,7 @@ priv fn ex_emit_enum(
     ex_walk_contracts(tree, item.contracts, mut st)
     ex_attr_exprs(tree, item.attrs, mut st)
     ex_emit_enum_variants(tree, path, ns, item, variants, ctx, mut st)
+    ex_emit_attr_derives(tree, path, ns, item, ctx, mut st)
 }
 
 priv fn ex_emit_enum_variants(
@@ -344,6 +359,7 @@ priv fn ex_emit_enum_variants(
             let fend: u64 = ex_span_end_line(st, f.span)
             let fdef: u64 = ex_push_def(mut st, ffull, "field", fline, ns, vfull, fend, ex_vis(f.vis), fdoc, false, f.name, "", fspan_lo, fspan_hi, ex_attrs_paths_field(f.attrs))
             st.defs[fdef].path = path.clone()
+            st.defs[fdef].ret_type = ex_type_hint(tree, f.ty, item.name)
             st.cur_from = fdef
             st.cur_owner = item.name.clone()
             ex_walk_type(tree, f.ty, mut st)
@@ -375,9 +391,11 @@ priv fn ex_emit_const(
     let sig: str = ex_slice_trim(src, ctx.kw_start, body_hi)
     let id: u64 = ex_push_def(mut st, item.name.clone(), "const", ctx.line, ns, parent, ctx.end_line, ctx.vis.clone(), ctx.doc.clone(), false, sig, "", ctx.span_lo, ctx.span_hi, ctx.attrs.clone())
     st.defs[id].path = path.clone()
+    st.defs[id].ret_type = ex_type_hint(tree, ty, container_type.clone())
     st.cur_from = id
     st.cur_owner = container_type.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_type(tree, ty, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
@@ -409,6 +427,7 @@ priv fn ex_emit_test_header(
     st.cur_from = id
     st.cur_owner = own.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     if own.len() > 0u64 {
         let short: str = final_segment(own.clone())
@@ -435,6 +454,7 @@ priv fn ex_emit_test_body(
     st.stamp += 1u32
     ex_walk_expr(tree, mut st, body)
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
 }
 
@@ -502,10 +522,12 @@ priv fn ex_emit_layer(
     st.cur_from = id
     st.cur_owner = item.name.clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_layer_sig(tree, item, params, services, needs_row, fails_row, mut st)
     ex_walk_layer_members(tree, src, path, ns, item, members, mut st, id)
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
 }
 
@@ -618,13 +640,119 @@ priv fn ex_emit_derived_impl(
     let for_name: str = ex_type_path(tree, for_ty)
     let trait_name: str = ex_type_path(tree, trait_ty)
     let disp: str = "impl ${trait_name} for ${for_name}"
-    let id: u64 = ex_push_def(mut st, disp.clone(), "impl", ctx.line, ns, parent, ctx.end_line, ctx.vis.clone(), ctx.doc.clone(), false, "".clone(), for_name.clone(), ctx.span_lo, ctx.span_hi, ctx.attrs.clone())
+    let attrs: Vec<str> = ctx.attrs.clone()
+    if !attrs.contains("derive") { attrs.push("derive".clone()) }
+    let id: u64 = ex_push_def(mut st, disp.clone(), "impl", ctx.line, ns, parent, ctx.end_line, ctx.vis.clone(), ctx.doc.clone(), false, "@derive ${disp}", for_name.clone(), ctx.span_lo, ctx.span_hi, attrs)
     st.defs[id].path = path.clone()
+    st.defs[id].generated = true
     st.cur_from = id
     st.cur_owner = for_name.clone()
     ex_walk_generics(tree, generics, mut st)
     ex_walk_type(tree, trait_ty, mut st)
     ex_walk_type(tree, for_ty, mut st)
+    let dctx: ExDeriveCtx = ExDeriveCtx {
+        path: path.clone(), ns: ns.clone(), type_name: for_name, vis: ctx.vis.clone(),
+        line: ctx.line, end_line: ctx.end_line, span_lo: ctx.span_lo, span_hi: ctx.span_hi,
+    }
+    ex_emit_derived_std_methods(dctx, trait_name, disp, mut st)
+}
+
+// ---- @derive(...) impl & method synthesis
+
+priv struct ExDeriveCtx {
+    path: str,
+    ns: str,
+    type_name: str,
+    vis: str,
+    line: u64,
+    end_line: u64,
+    span_lo: u64,
+    span_hi: u64,
+}
+
+priv fn ex_derive_traits(tree: blood.Surface, attrs: Vec<blood.SurfaceAttr>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for a in attrs {
+        if a.path == "derive" {
+            for arg in a.args {
+                let name: str = ex_expr_path_name(tree, arg.value)
+                if name.len() > 0u64 && !out.contains(name) {
+                    out.push(name)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct ExDerivedMethod {
+    parent_impl: str,
+    mname: str,
+    sig: str,
+    ret_type: str,
+}
+
+priv fn ex_push_derived_method(dctx: ExDeriveCtx, m: ExDerivedMethod, mut st: ExactState) {
+    let attrs: Vec<str> = ["derive".clone()]
+    let id: u64 = ex_push_def(mut st, m.mname, "fn", dctx.line, dctx.ns, m.parent_impl, dctx.end_line, dctx.vis, "".clone(), true, m.sig, dctx.type_name, dctx.span_lo, dctx.span_hi, attrs)
+    st.defs[id].path = dctx.path.clone()
+    st.defs[id].ret_type = m.ret_type.clone()
+    st.defs[id].generated = true
+    st.cur_from = id
+    st.cur_owner = dctx.type_name.clone()
+    let short_ty: str = final_segment(dctx.type_name)
+    if short_ty.len() > 0u64 && short_ty.byte(0u64) >= 'A' && short_ty.byte(0u64) <= 'Z' {
+        ex_add_ref(mut st, short_ty, "type", dctx.line, "", "", dctx.span_lo, dctx.span_hi)
+    }
+}
+
+priv fn ex_emit_derived_std_methods(dctx: ExDeriveCtx, trait_name: str, parent_impl: str, mut st: ExactState) {
+    let short_trait: str = final_segment(trait_name)
+    let short_ty: str = final_segment(dctx.type_name)
+    if short_trait == "Eq" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "eq", sig: "@derive fn eq(a: ${short_ty}, b: ${short_ty}) -> bool", ret_type: "bool" }, mut st)
+    } else if short_trait == "Ord" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "cmp", sig: "@derive fn cmp(a: ${short_ty}, b: ${short_ty}) -> Ordering", ret_type: "Ordering" }, mut st)
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "unordered", sig: "@derive fn unordered(v: ${short_ty}) -> bool", ret_type: "bool" }, mut st)
+    } else if short_trait == "Hash" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "hash", sig: "@derive fn hash(v: ${short_ty}) -> u64", ret_type: "u64" }, mut st)
+    } else if short_trait == "Show" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "show", sig: "@derive fn show(v: ${short_ty}) -> str", ret_type: "str" }, mut st)
+    } else if short_trait == "Clone" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "clone", sig: "@derive fn clone(v: ${short_ty}) -> ${short_ty}", ret_type: short_ty.clone() }, mut st)
+    } else if short_trait == "Default" {
+        ex_push_derived_method(dctx, ExDerivedMethod { parent_impl: parent_impl.clone(), mname: "default", sig: "@derive fn default() -> ${short_ty}", ret_type: short_ty.clone() }, mut st)
+    }
+}
+
+priv fn ex_emit_attr_derives(
+    tree: blood.Surface, path: str, ns: str, item: blood.SurfaceItem, ctx: ExItemCtx, mut st: ExactState,
+) {
+    let traits: Vec<str> = ex_derive_traits(tree, item.attrs)
+    if traits.len() == 0u64 { return }
+    let short_ty: str = final_segment(item.name)
+    let empty_s: str = ""
+    let dctx: ExDeriveCtx = ExDeriveCtx {
+        path: path.clone(), ns: ns.clone(), type_name: item.name.clone(), vis: ctx.vis.clone(),
+        line: ctx.line, end_line: ctx.end_line, span_lo: ctx.span_lo, span_hi: ctx.span_hi,
+    }
+    for t in traits {
+        let disp: str = "impl ${t} for ${item.name}"
+        let attrs: Vec<str> = ["derive".clone()]
+        let id: u64 = ex_push_def(mut st, disp, "impl", ctx.line, ns, empty_s, ctx.end_line, ctx.vis, empty_s, false, "@derive ${disp}", item.name, ctx.span_lo, ctx.span_hi, attrs)
+        st.defs[id].path = path.clone()
+        st.defs[id].generated = true
+        st.cur_from = id
+        st.cur_owner = item.name.clone()
+        if short_ty.len() > 0u64 && short_ty.byte(0u64) >= 'A' && short_ty.byte(0u64) <= 'Z' {
+            ex_add_ref(mut st, short_ty, "type", ctx.line, "", "", ctx.span_lo, ctx.span_hi)
+        }
+        let short_t: str = final_segment(t)
+        if short_t.len() > 0u64 && short_t.byte(0u64) >= 'A' && short_t.byte(0u64) <= 'Z' {
+            ex_add_ref(mut st, short_t, "type", ctx.line, "", "", ctx.span_lo, ctx.span_hi)
+        }
+        ex_emit_derived_std_methods(dctx, t, disp, mut st)
+    }
 }
 
 // ---- bundle / alias
@@ -666,6 +794,7 @@ priv fn ex_emit_alias(
     st.cur_from = id
     st.cur_owner = "".clone()
     st.cur_env = Map.new<str, str>()
+    st.cur_elem_env = Map.new<str, str>()
     st.cur_locals = Set.new<str>()
     ex_walk_type(tree, ty, mut st)
     ex_walk_contracts(tree, item.contracts, mut st)
@@ -734,12 +863,46 @@ priv fn ex_insert_field_type(mut st: ExactState, owner: str, field: str, hint: s
     }
 }
 
-priv fn ex_collect_field_types(tree: blood.Surface, mut st: ExactState) {
-    for it in tree.items { ex_collect_item_field_types(tree, it, mut st) }
-    for it in tree.members { ex_collect_item_field_types(tree, it, mut st) }
+priv fn ex_insert_fn_ret(mut st: ExactState, owner: str, name: str, ret: str) {
+    if name.len() == 0u64 || ret.len() == 0u64 { return }
+    let leaf: str = final_segment(name.clone())
+    if owner.len() > 0u64 {
+        st.fn_ret_types.insert("${owner}.${leaf}", ret.clone())
+        let short: str = final_segment(owner)
+        if short != owner { st.fn_ret_types.insert("${short}.${leaf}", ret.clone()) }
+    } else if contains_dot(name.clone()) {
+        st.fn_ret_types.insert(name.clone(), ret.clone())
+        let pfx: str = prefix_before_last_dot(name.clone())
+        let short_p: str = final_segment(pfx)
+        st.fn_ret_types.insert("${short_p}.${leaf}", ret.clone())
+    } else {
+        st.fn_ret_types.insert(name.clone(), ret.clone())
+    }
 }
 
-priv fn ex_collect_item_field_types(tree: blood.Surface, it: blood.SurfaceItem, mut st: ExactState) {
+priv fn ex_collect_derived_ret_types(tree: blood.Surface, it: blood.SurfaceItem, mut st: ExactState) {
+    let traits: Vec<str> = ex_derive_traits(tree, it.attrs)
+    let short_ty: str = final_segment(it.name)
+    for t in traits {
+        let st_name: str = final_segment(t)
+        if st_name == "Eq" { ex_insert_fn_ret(mut st, it.name, "eq", "bool") }
+        else if st_name == "Ord" {
+            ex_insert_fn_ret(mut st, it.name, "cmp", "Ordering")
+            ex_insert_fn_ret(mut st, it.name, "unordered", "bool")
+        }
+        else if st_name == "Hash" { ex_insert_fn_ret(mut st, it.name, "hash", "u64") }
+        else if st_name == "Show" { ex_insert_fn_ret(mut st, it.name, "show", "str") }
+        else if st_name == "Clone" { ex_insert_fn_ret(mut st, it.name, "clone", short_ty) }
+        else if st_name == "Default" { ex_insert_fn_ret(mut st, it.name, "default", short_ty) }
+    }
+}
+
+priv fn ex_collect_field_types(tree: blood.Surface, mut st: ExactState) {
+    for it in tree.items { ex_collect_item_field_types(tree, it, "", mut st) }
+    for it in tree.members { ex_collect_item_field_types(tree, it, "", mut st) }
+}
+
+priv fn ex_collect_item_field_types(tree: blood.Surface, it: blood.SurfaceItem, owner: str, mut st: ExactState) {
     match it.kind {
         .Struct { fields } => {
             st.struct_names.insert(it.name.clone(), it.name.clone())
@@ -751,6 +914,7 @@ priv fn ex_collect_item_field_types(tree: blood.Surface, it: blood.SurfaceItem, 
                 let h: str = ex_type_hint(tree, f.ty, it.name)
                 ex_insert_field_type(mut st, it.name, f.name, h)
             }
+            ex_collect_derived_ret_types(tree, it, mut st)
         },
         .Enum { variants } => {
             let short_enum: str = final_segment(it.name.clone())
@@ -768,6 +932,31 @@ priv fn ex_collect_item_field_types(tree: blood.Surface, it: blood.SurfaceItem, 
                     if vshort != vfull { ex_insert_field_type(mut st, vshort, f.name, h) }
                     ex_insert_field_type(mut st, v.name, f.name, h)
                 }
+            }
+            ex_collect_derived_ret_types(tree, it, mut st)
+        },
+        .Fn { ret, .. } | .Sig { ret, .. } => {
+            let own: str = if contains_dot(it.name) { prefix_before_last_dot(it.name) } else { owner.clone() }
+            if ret is Option.Some(rty) {
+                let r: str = ex_type_hint(tree, rty, own.clone())
+                ex_insert_fn_ret(mut st, own, it.name.clone(), r)
+            }
+        },
+        .Const { ty, .. } => {
+            let h: str = ex_type_hint(tree, ty, owner.clone())
+            if h.len() > 0u64 { st.const_types.insert(it.name.clone(), h) }
+        },
+        .Impl { for_ty, members, .. } => {
+            let for_name: str = ex_type_path(tree, for_ty)
+            for mid in members {
+                let mem: blood.SurfaceItem = tree.members[mid.index()]
+                ex_collect_item_field_types(tree, mem, for_name, mut st)
+            }
+        },
+        .Trait { members, .. } | .Service { members, .. } | .Layer { members, .. } => {
+            for mid in members {
+                let mem: blood.SurfaceItem = tree.members[mid.index()]
+                ex_collect_item_field_types(tree, mem, it.name, mut st)
             }
         },
         _ => ()
